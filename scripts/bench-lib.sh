@@ -29,6 +29,8 @@ small_commit() {
   [ "$after" != "$before" ] && echo "$after"
 }
 tracks() { [ "$(git -C "$1" rev-parse -q --verify refs/remotes/origin/main)" = "$2" ]; }
+holds() { [ "$(git -C "$1" rev-parse -q --verify HEAD)" = "$2" ]; }
+serves() { [ "$(git ls-remote "$1" refs/heads/main 2>/dev/null | cut -f1)" = "$2" ]; }
 
 limited() {
   if command -v timeout >/dev/null; then timeout "$OP_TIMEOUT" "$@"; else perl -e 'alarm shift; exec @ARGV or exit 127' "$OP_TIMEOUT" "$@"; fi
@@ -192,6 +194,8 @@ pushed_mib() { echo $(( $1 * (283 + 78) / 100 + 1 )); }
 room() {
   local dir=$1 here=$2 grove=$3 peak=$4 extra=$5 h g f anon host max problems=
   h=$(here_disk "$dir"); g=$(grove_disk)
+  [[ $h =~ ^[0-9]+\ [0-9]+$ ]] || { printf "not enough room:\n  could not read the free disk in %s\n" "$(existing "$dir")" >&2; return 1; }
+  [[ $g =~ ^[0-9]+\ [0-9]+$ ]] || { printf "not enough room:\n  could not read the free disk beside grove's data\n" >&2; return 1; }
   if [ "${h% *}" = "${g% *}" ] && [ $(( ${h#* } - ${g#* } )) -le $(( ${h% *} / 100 )) ] && [ $(( ${g#* } - ${h#* } )) -le $(( ${h% *} / 100 )) ]; then
     f=${h#* }; [ "$f" -ge $((here + grove)) ] || problems="$problems\n  $((here + grove)) MiB of disk needed on the one filesystem here and beside grove's data, $f free"
   else

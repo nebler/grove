@@ -83,14 +83,15 @@ timed() {
 }
 
 measure_server() {
-  local s=$1 i main='' rc
+  local s=$1 i main='' rc c1 TIP=''
+  SRC_TIP=$(git -C "$SRC" rev-parse "$BRANCH^{commit}")
   echo "== $s"
   for i in $(seq 1 "$BIG_RUNS"); do
     local d0='' g name=express-$i
     mk "$s" "$name" || { rec "$s" "create failed" "$i" 1 exit; continue; }
     [ "$s" = grove ] && d0=$(kib_now)
     sampler_start "$(container "$s")" "$W/mem"
-    timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$URL" "$BRANCH:refs/heads/main"; rc=$?
+    CHECK=(serves "$URL" "$SRC_TIP"); timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$URL" "$BRANCH:refs/heads/main"; rc=$?
     sampler_stop
     [ $rc = 0 ] || { rmrepo "$s" "$name"; continue; }
     rec "$s" "push, whole repository: container anon peak ($SAMPLED)" "$i" "$(peak_of "$W/mem")" MiB
@@ -109,13 +110,14 @@ measure_server() {
   done
   [ -n "$main" ] || { echo "no repository was pushed to $s" | tee -a "$OUT/status.txt"; return; }
   use "$s" "$main"
+  TIP=$SRC_TIP
   if [ "$s" = grove ]; then
     api "$NS/$main" info > "$OUT/grove-info.json"
     b=$(field storedBytes < "$OUT/grove-info.json"); rec grove "disk: stored (logical)" 1 "$(is_count "$b" && echo $(( b >> 20 )))" MiB
   else
     for i in $(seq 1 "$RUNS"); do
       git ls-remote "$URL" >/dev/null
-      timed git "clone, before git gc" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
+      CHECK=(holds "$W/c" "$TIP"); timed git "clone, before git gc" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
     done
     "$CLI" exec "$GC" git -C "/srv/git/$main.git" gc -q
     rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sb "/srv/git/$main.git" | awk '{ print int($1 / 1048576) }')" MiB
@@ -124,7 +126,7 @@ measure_server() {
   for i in $(seq 1 "$RUNS"); do timed "$s" "ls-remote" "$i" git ls-remote "$URL"; done
   for i in $(seq 1 "$RUNS"); do
     git ls-remote "$URL" >/dev/null
-    timed "$s" "clone, awake" "$i" git clone -q "$URL" "$W/c"
+    CHECK=(holds "$W/c" "$TIP"); timed "$s" "clone, awake" "$i" git clone -q "$URL" "$W/c"
     [ "$s" = grove ] && rec grove "clone: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms
     rm -rf "$W/c"
   done
@@ -133,7 +135,7 @@ measure_server() {
     for i in $(seq 1 "$RUNS"); do
       local new
       if new=$(small_commit "$W/work" "$i"); then
-        CHECK=(tracks "$W/work" "$new"); timed "$s" "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
+        CHECK=(tracks "$W/work" "$new"); timed "$s" "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main && TIP=$new
         CHECK=(tracks "$W/fetcher" "$new")
         timed "$s" "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin &&
           { [ "$s" != grove ] || rec grove "fetch: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms; }
@@ -167,19 +169,24 @@ measure_server() {
     sampler_start "$(container "$s")" "$W/mem"
     c0=$(cpu_ms "$(container "$s")"); t=$(now)
     for k in $(seq 1 "$CONC"); do limited git clone -q "$URL" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
-    for k in "${pids[@]}"; do wait "$k" || failed=$((failed + 1)); done
-    rec "$s" "$CONC clones at once: total" "$i" "$(ms_since "$t")" ms
-    rec "$s" "$CONC clones at once, server cpu" "$i" $(( $(cpu_ms "$(container "$s")") - c0 )) ms
+    for k in "${pids[@]}"; do wait "$k"; done
+    t=$(ms_since "$t"); c1=$(cpu_ms "$(container "$s")")
     sampler_stop
-    rec "$s" "$CONC clones at once: container anon peak ($SAMPLED)" "$i" "$(peak_of "$W/mem")" MiB
-    [ $failed = 0 ] || rec "$s" "$CONC clones at once: $failed clones failed" "$i" $failed clones
+    for k in $(seq 1 "$CONC"); do holds "$W/cc$k" "$TIP" || failed=$((failed + 1)); done
+    if [ $failed = 0 ]; then
+      rec "$s" "$CONC clones at once: total" "$i" "$t" ms
+      rec "$s" "$CONC clones at once, server cpu" "$i" $(( c1 - c0 )) ms
+      rec "$s" "$CONC clones at once: container anon peak ($SAMPLED)" "$i" "$(peak_of "$W/mem")" MiB
+    else
+      rec "$s" "$CONC clones at once: $failed clones failed" "$i" $failed clones
+    fi
     rm -rf "$W"/cc*
   done
 
   if [ "$s" = grove ]; then
     for i in $(seq 1 "$SLEEP_RUNS"); do
       pause "$IDLE"
-      timed grove "clone, after $IDLE s idle" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
+      CHECK=(holds "$W/c" "$TIP"); timed grove "clone, after $IDLE s idle" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
     done
   fi
   rmrepo "$s" "$main"

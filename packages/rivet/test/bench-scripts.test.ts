@@ -39,7 +39,7 @@ case "$*" in
   *MemAvailable*) echo "\${FAKE_MEM_AVAILABLE:-99999}"; exit 0 ;;
   *memory.max*) echo "\${FAKE_MEM_MAX:-max}"; exit 0 ;;
   *memory.stat*) echo "\${FAKE_ANON-100}"; exit 0 ;;
-  *"df -Pk"*) echo "\${FAKE_DISK:-999999 999999}"; exit 0 ;;
+  *"df -Pk"*) echo "\${FAKE_DISK-999999 999999}"; exit 0 ;;
 esac
 exit 1
 `;
@@ -190,6 +190,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       [{ FAKE_MEM_AVAILABLE: "600" }, /MiB of memory needed on grove's machine, 600 available/],
       [{ FAKE_MEM_MAX: "900" }, /MiB of memory needed in grove's container at its peak, its limit is 900/],
       [{ FAKE_DISK: "76000 5", PATH: fakeDf(76000, 5) }, /MiB of disk needed on the one filesystem here and beside grove's data, 5 free/],
+      [{ FAKE_DISK: "" }, /could not read the free disk beside grove's data/],
     ] as const) {
       const refused = await run("bench.sh", ["--plan"], { ...server, ...short });
 
