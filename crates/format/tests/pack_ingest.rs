@@ -394,16 +394,18 @@ fn a_pack_that_holds_an_object_twice_is_refused_as_git_index_pack_strict_refuses
         z: &z,
     };
     let pack = write_pack(&[entry, entry], false);
+    let once = write_pack(&[entry], false);
 
     assert_eq!(
         ingest_all(&pack, &BTreeMap::new(), usize::MAX).err(),
         Some(IngestError::Duplicate(id))
     );
     assert_eq!(
-        Git::new()
-            .index_pack_strict(&pack)
-            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
-        Err(true)
+        (
+            Git::new().index_pack_strict(&once).is_ok(),
+            Git::new().index_pack_strict(&pack).is_ok()
+        ),
+        (true, false)
     );
 }
 
