@@ -5,6 +5,7 @@ import { gzipSync } from "node:zlib";
 import { Db } from "../src/db.js";
 import { FLUSH, pkt } from "../src/format/requests.js";
 import { commandsOf, gitHttp } from "../src/git-http.js";
+import { PushBody } from "../src/http-body.js";
 import { pushMeter, unmetered } from "../src/meter.js";
 import { PackWriter } from "../src/packs.js";
 import { Repository } from "../src/repository.js";
@@ -184,5 +185,34 @@ describe("a push's body between the socket and the stream", () => {
     const { push } = await gitHttp(repo, request, { read: true, write: true });
 
     assert.deepEqual([push?.unpack, at >= zipped.length], ["push is over the limit of 0.03125 MiB", true]);
+  });
+
+  it("takes a gzip body's pieces from the host only as it inflates them, a few ahead at most", async () => {
+    const zipped = gzipSync(randomBytes(8 << 20));
+    let pulled = 0;
+
+    const wire = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (pulled * 65536 >= zipped.length) return ctl.close();
+
+        ctl.enqueue(new Uint8Array(zipped.subarray(pulled * 65536, (pulled + 1) * 65536)));
+        pulled++;
+      },
+    }, { highWaterMark: 0 });
+
+    // SAFETY: Node supports duplex: "half" for streaming request bodies.
+    const body = new PushBody(new Request("http://x/r.git/git-receive-pack", { method: "POST", headers: { "content-encoding": "gzip" }, body: wire, duplex: "half" } as RequestInit), 64 << 20, { totalMs: 60_000 });
+    const chunks = body.chunks();
+    let inflated = 0;
+
+    while (inflated < 1 << 20) inflated += (await chunks.next()).value?.length ?? Infinity;
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const ahead = pulled - Math.ceil(inflated / 65536);
+
+    await chunks.return(undefined);
+    await body.close();
+    assert.ok(ahead <= 4, `${ahead} pieces taken ahead of what was inflated`);
   });
 });
