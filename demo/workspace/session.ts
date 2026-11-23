@@ -15,6 +15,12 @@ type Repo = ReturnType<Client["repo"]["get"]>;
 
 export class DemoError extends Error {}
 
+export type Action = { kind: "fork" } | { kind: "continue"; repo: string; oid: string } | { kind: "keep"; name: string };
+
+export interface Done {
+  message: string;
+}
+
 interface Fork {
   from: string;
   at: string;
@@ -53,6 +59,9 @@ export class Session {
   readonly #made = new Map<string, { plan: PlanName; step: number }>();
   #rewinds = 0;
   #rounds = 0;
+  #version = 0;
+  #queue: Promise<void> = Promise.resolve();
+  #last: { key: string; outcome: Promise<Done> } | null = null;
 
   constructor(endpoint: string, stepMs: number) {
     this.#client = createClient<Registry>(endpoint);
@@ -69,9 +78,38 @@ export class Session {
     this.#work(line, 0);
   }
 
-  async continueFrom(oid: string): Promise<string> {
+  act(action: Action, version: number): Promise<Done> {
+    const key = JSON.stringify([action, version]);
+
+    if (this.#last?.key === key) return this.#last.outcome;
+
+    const outcome = this.#queue.then(() => this.#run(action, version));
+
+    this.#last = { key, outcome };
+    this.#queue = outcome.then(() => undefined, () => undefined);
+
+    return outcome;
+  }
+
+  async #run(action: Action, version: number): Promise<Done> {
+    if (version !== this.#version) throw new DemoError(`refused: the session has changed since this was sent (it was sent at version ${version}, the session is at ${this.#version}); look again and retry`);
+
+    try {
+      switch (action.kind) {
+        case "fork": return await this.#fork();
+        case "continue": return await this.#continueFrom(action.repo, action.oid);
+        case "keep": return await this.#keep(action.name);
+      }
+    } finally {
+      this.#version += 1;
+    }
+  }
+
+  async #continueFrom(repo: string, oid: string): Promise<Done> {
     const line = this.#unforked();
     const made = this.#made.get(oid);
+
+    if (repo !== line.name) throw new DemoError(`${repo} is not the session's repository; ${line.name} is`);
 
     if (!(await line.repo.log("main", ALL)).some((c) => c.oid === oid) || made === undefined) throw new DemoError(`${oid} is not on the session's line`);
 
@@ -92,20 +130,25 @@ export class Session {
     line.plan = made.plan;
     this.#work(line, made.step + 1);
 
-    return saved;
+    return { message: `${line.name} goes on from ${oid.slice(0, 7)}; its newer line is kept as branch ${saved}` };
   }
 
-  async fork(): Promise<void> {
+  async #fork(): Promise<Done> {
     const from = this.#unforked();
-    const at = from.tip;
-
-    if (at === null) throw new DemoError("the session has no commit to fork from yet");
 
     await this.#halt(from);
 
+    const at = from.tip;
+
+    if (at === null) {
+      this.#work(from, from.next);
+
+      throw new DemoError("the session has no commit to fork from yet");
+    }
+
     const round = ++this.#rounds;
 
-    this.forks = await Promise.all(FORK_PLANS.map(async (plan) => {
+    const forks = await Promise.allSettled(FORK_PLANS.map(async (plan) => {
       const started = performance.now();
       const forked = await this.#ns().fork(from.name, `try${round}-${plan}`, { defaultBranchOnly: false });
       const callMs = Math.round(performance.now() - started);
@@ -116,12 +159,27 @@ export class Session {
       return line;
     }));
 
-    this.lines.push(...this.forks);
+    const made = forks.flatMap((f) => (f.status === "fulfilled" ? [f.value] : []));
+    const failed = forks.flatMap((f) => (f.status === "rejected" ? [f.reason instanceof Error ? f.reason.message : String(f.reason)] : []));
 
-    for (const f of this.forks) this.#work(f, 0);
+    this.lines.push(...made);
+
+    if (failed.length > 0) {
+      for (const f of made) f.role = "fork not kept";
+
+      this.#work(from, from.next);
+
+      throw new DemoError(`the fork failed: ${failed.join("; ")}`);
+    }
+
+    this.forks = made;
+
+    for (const f of made) this.#work(f, 0);
+
+    return { message: `forked ${from.name} at ${at.slice(0, 7)} into ${made.map((f) => f.name).join(", ")}` };
   }
 
-  async keep(name: string): Promise<void> {
+  async #keep(name: string): Promise<Done> {
     const kept = this.forks.find((f) => f.name === name);
 
     if (kept === undefined) throw new DemoError(`${name} is not one of the forks`);
@@ -130,10 +188,12 @@ export class Session {
 
     for (const f of this.forks) f.role = "fork not kept";
 
-    kept.role = "session";
     this.#session().role = "earlier session";
+    kept.role = "session";
     this.current = kept;
     this.forks = [];
+
+    return { message: `${name} is now the session` };
   }
 
   async state() {
@@ -160,6 +220,7 @@ export class Session {
 
     return {
       namespace: this.namespace,
+      version: this.#version,
       session: sessionView,
       forks: forkViews,
       branches: Object.entries(info.refs).map(([ref, oid]) => ({ name: ref.replace("refs/heads/", ""), oid })),
