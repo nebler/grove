@@ -91,13 +91,10 @@ const byLocation = (a: Sendable, b: Sendable) => (a.packed?.pack ?? 0) - (b.pack
 async function readyToSend(d: Db, run: Entry[], found: Map<string, Sendable>, bases: Map<string, string | undefined>): Promise<Map<string, PackEntry>> {
   const loose = run.filter((e) => !found.get(e.oid)?.packed);
   const packed = run.flatMap((e) => found.get(e.oid)?.packed ? [found.get(e.oid) ?? missing(e.oid)] : []);
-  const objects = await d.lookUpToSend("objects", loose.flatMap((e) => (e.base === undefined ? [e.oid] : [])));
-  const deltas = await d.lookUpToSend("deltas", loose.flatMap((e) => (e.base === undefined ? [] : [e.oid])));
-  const ready = new Map<string, PackEntry>([...objects.ready, ...deltas.ready].map((e) => [e.oid, e]));
+  const objects = await d.lookUpToSend(loose.map((e) => e.oid));
+  const ready = new Map<string, PackEntry>(objects.ready.map((e) => [e.oid, e]));
 
   for await (const o of d.objectsToSend(objects.later)) ready.set(o.oid, o);
-
-  for (const [oid, delta] of await d.deltas(deltas.later)) ready.set(oid, { oid, ...delta });
 
   for await (const e of d.packedToSend(packed, bases)) ready.set(e.oid, e);
 

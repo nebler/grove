@@ -305,24 +305,6 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     }
   });
 
-  it("a directory whose tree is missing, its id a delta's row: git refuses the repository and a push is refused; gc counts the id reached and keeps the row", async () => {
-    const { sql, repo, put, ref, objects } = await handMade();
-    const m = "9".repeat(40);
-    const t = await put("tree", treeOf([["40000", "m", m]]));
-    const c = await put("commit", commitOf(`tree ${t}`));
-
-    await ref(c);
-    await sql.execute("INSERT INTO deltas (oid, base, size, z) VALUES (?, ?, 1, ?)", m, t, deflateSync(Buffer.from("x")));
-
-    const deltaLeft = async () => (await sql.execute("SELECT oid FROM deltas WHERE oid = ?", m)).length === 1;
-    const grove = await outcome(sql, repo, [t]);
-
-    assert.deepEqual(
-      { git: gitLists(objects, [c]), push: await lands(objects, c), grove, delta: await deltaLeft() },
-      { git: "refuses", push: false, grove: [true], delta: true },
-    );
-  });
-
   it("a ref at a tag with a line git cannot read: git refuses the repository and a push is refused; gc refuses (walk.bad_tag) and deletes nothing", async () => {
     const { sql, repo, gone, put, ref, objects } = await handMade();
     const body = Buffer.from("tag v\n\nm\n");
@@ -576,8 +558,8 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
     assert.deepEqual(await refused(() => failing_(cut), rust()), said("walk.bad_tree"));
   });
 
-  it("a database that fails as the walk reads it, as gc pages the objects, and as it pages the deltas", async () => {
-    for (const bad of ["SELECT j.value AS oid, o.type", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
+  it("a database that fails as the walk reads it and as gc pages the objects", async () => {
+    for (const bad of ["SELECT j.value AS oid, o.type", "SELECT oid AS k, oid, size, type FROM objects"]) {
       assert.deepEqual(await refused(() => failing_(), rust(), (sql) => failing(sql, bad)), { came: "refused: Error: disk I/O error", warned: [] }, bad);
     }
   });
@@ -586,7 +568,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
     const QUERIES = {
       refs: "SELECT name, oid FROM refs WHERE name > ?",
       objects: "SELECT oid AS k, oid, size, type FROM objects",
-      deltas: "SELECT oid AS k, oid, size FROM deltas",
       quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine",
       lookup: "SELECT j.value AS oid, o.type",
       body: "SELECT oid, type, size, hex(z) AS compressedHex FROM objects",
@@ -619,7 +600,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
     async function large(): Promise<Sql> {
       const made = await failing_();
       const main = (await made.repo.refs()).get("refs/heads/main") ?? "";
-      const mainTree = (await made.repo.readCommit(main))?.tree ?? "";
       const files = (tag: string) => Array.from({ length: 2000 }, (_, i): [string, string, string] => ["100644", `${tag}${String(i).padStart(4, "0")}`, hashObject("blob", Buffer.from(`${tag}${i}`))]);
       const sub = await made.put("tree", treeOf(files("g")));
       const root = await made.put("tree", treeOf([...files("f"), ["40000", "sub", sub]]));
@@ -629,7 +609,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
       for (let i = 0; i < 2001; i++) {
         await made.sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", `refs/tags/n${String(i).padStart(4, "0")}`, main);
         await stored(made.sql, "blob", Buffer.from(`quarantined ${i}\n`));
-        await made.sql.execute("INSERT INTO deltas (oid, base, size, z) VALUES (?, ?, 1, ?)", hashObject("blob", Buffer.from(`delta ${i}`)), mainTree, deflateSync(Buffer.from("x")));
       }
 
       return made.sql;

@@ -20,14 +20,9 @@ export interface GcResult {
 
 const PAGES = {
   objects: "SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ?",
-  deltas: `SELECT oid AS k, oid, size FROM deltas WHERE oid > ? AND NOT EXISTS
-    (SELECT 1 FROM objects WHERE objects.oid = deltas.oid) ORDER BY oid LIMIT ?`,
-  danglingDeltas: `SELECT oid AS k, oid, size FROM deltas WHERE oid > ? AND NOT EXISTS
-    (SELECT 1 FROM objects WHERE objects.oid = deltas.base) ORDER BY oid LIMIT ?`,
   quarantine: `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ? ORDER BY oid LIMIT ?`,
   orphans: `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ?
     AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.oid = quarantine.oid)
-    AND NOT EXISTS (SELECT 1 FROM deltas WHERE deltas.oid = quarantine.oid)
     AND NOT EXISTS (SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(quarantine.oid)) ORDER BY oid LIMIT ?`,
 };
 
@@ -230,12 +225,6 @@ async function planCollection(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: numbe
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
 
-    for await (const page of pages(sql, PAGES.deltas)) {
-      const verdicts = marking.ids(page.map((r) => r.oid));
-
-      plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
-    }
-
     for await (const page of packPages(sql)) {
       plan.hold(page.length);
 
@@ -343,7 +332,7 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
     const oids = batch.map((r) => r.oid);
 
     await d.transaction(async (tx) => {
-      for (const table of ["objects", "deltas", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(oids.length)})`, ...oids);
+      for (const table of ["objects", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(oids.length)})`, ...oids);
     });
   }
 
@@ -352,12 +341,6 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
   const empty = await sql.execute<{ id: number }>("SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id)");
 
   for (const pack of [...plan.idlePacks, ...empty.map((p) => p.id)]) await deletePack(d, pack);
-
-  for await (const page of pages(sql, PAGES.danglingDeltas)) {
-    for (const batch of deleteBatches(page)) {
-      await d.transaction((tx) => tx.run(`DELETE FROM deltas WHERE oid IN (${marks(batch.length)})`, ...batch.map((r) => r.oid)));
-    }
-  }
 
   await d.transaction(async (tx) => {
     await deleteMeta(tx, "gcNeeded");

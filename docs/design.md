@@ -85,8 +85,7 @@ at any step leaves every live object readable; it puts all dead objects back int
 deleting any. A crash during deletion then leaves no published object whose dependencies GC has
 removed. If the plan contains deletions, GC sets `gcNeeded` before deleting those rows. It deletes
 a pack's index rows before its chunks, so a crash between leaves chunks no row reaches, which the
-next gc deletes. GC removes deltas whose bases are gone before clearing the marker, so wake
-recovery finds deltas left by an interrupted deletion. The `clean` mark (Fetch, below) changes only in
+next gc deletes. The `clean` mark (Fetch, below) changes only in
 the transaction that changes what it describes, and gc forgets it before its first write and sets it
 only in its last, so a crash at any step leaves it unset or true. A make (create,
 fork, clone) that fails or loses its runner is abandoned. Its incarnation becomes a tombstone
@@ -184,8 +183,7 @@ memory, refused before it is trusted".
 | `packs` | id, state (`quarantine`, `live`, `dead`), bytes | one a push: the pack as it arrived. In quarantine while its push stores and checks it, live once a move it carries lands, dead if none does, until gc deletes it |
 | `pack_chunks` | pack, seq, 256 KiB of the pack | the pack's bytes, header and trailer included, never updated: deleted whole with their pack. A table with rowids (below) |
 | `located` | pack, at, oid, type, size, len, base_at or base | one row an entry: where it lies in its pack, and, for a delta, the entry it was resolved from (`base_at`) or the id outside the pack it was resolved against (`base`, a thin pack's) |
-| `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, what repositories made before stored packs hold, and what gc stores whole when a delta's base dies |
-| `deltas` | oid, base, delta, compressed | the delta an older push brought for a loose object, so a fetch can send it as one; no write adds rows |
+| `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's base dies |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
 | `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query |
@@ -328,9 +326,8 @@ and tells the pusher that the pack could not be stored.
    the next is read. A packed entry's stream is sent as it is, whole or as the delta it arrived
    as, unless the plan sends a packed delta whole (its base is neither sent nor the client's, or its
    chain is past 50), when it is resolved and deflated; a delta whose base comes later goes as a
-   `REF_DELTA`, which git resolves wherever in the pack its base is. Loose objects and their old
-   deltas come as before, one query for the objects and one for the deltas bring the small ones'
-   bytes, the larger are read 8 MiB a query.
+   `REF_DELTA`, which git resolves wherever in the pack its base is. Loose objects go whole: one
+   query brings the small ones' bytes, the larger are read 8 MiB a query.
    A selection sends more or fails, never less than the wants reach and the common commits do
    not: its walk of the wants stops only at a commit a common commit reaches, the commit-time
    cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
@@ -341,8 +338,7 @@ and tells the pusher that the pack could not be stored.
    header does not parse is left out, and the fetch goes on.
 
 **The clean clone.** `meta.clean` says that every object a ref reaches is stored once, loose or in a
-live pack, and nothing else is published: no object stored twice, nothing unreachable, no old
-`deltas`. A fetch takes the stored copy when it has no common commits, the client speaks
+live pack, and nothing else is published: no object stored twice, nothing unreachable. A fetch takes the stored copy when it has no common commits, the client speaks
 `ofs-delta`, its wants include the object of every ref (as `git clone` asks; a fetch of some
 branches, or of `refs/heads/` and `refs/tags/` alone in a repository with other refs, walks), and,
 read in one transaction (`Db.storedCopy`), the repository is marked clean and has nothing in
@@ -366,7 +362,7 @@ When the mark changes, all in the transaction of the change, so a crash never le
   (a move refused) keeps the mark but makes the stored copy refuse until gc, by the `quarantine` test
   of the snapshot. A push stopped before its refs leaves a pack in quarantine, which no snapshot reads.
 - gc forgets the mark, if set, before its first write, and its last transaction sets it if nothing is
-  left in quarantine, in `deltas` or in a pack no push published, and no object is stored twice. gc
+  left in quarantine or in a pack no push published, and no object is stored twice. gc
   makes that so: it deletes the index rows of every entry whose object is stored loose or in an older
   live pack (a copy), and stores whole first what leans on a copy, as on a dead entry.
 - A fork's database is its source's, mark and all, and as true for it; a seal that keeps the default
@@ -405,7 +401,7 @@ seals. A source over the clone cap fails with INVALID_INPUT and nothing is left 
 clone whose request fails starts over once, on a new incarnation.
 
 **gc** (`gc.ts`), holding the lock alone
-1. Mark: walk from every ref; every other object, delta and packed entry is dead
+1. Mark: walk from every ref; every other object and packed entry is dead
    (`format/marked.ts`, driving the Rust core's `walk::Reach` over everything and its `mark`). A
    marking that fails (a commit, tree or tag it cannot read; the walk past 256 MiB; a stored commit,
    tree or tag that trees name only as a file, which the walk never reads) stops gc here, before its
@@ -428,7 +424,7 @@ clone whose request fails starts over once, on a new incarnation.
    transaction), then the pack's row. gc never changes a chunk, so a fork, whose pages are its
    source's until written, copies only the rows it deletes.
 7. Clear the `gcNeeded` mark and, in the same transaction, set `clean` if nothing is left in
-   quarantine, in `deltas` or in a pack no push published, and no object is stored twice.
+   quarantine or in a pack no push published, and no object is stored twice.
 
 The host asks `needsGc` on start and after every write: a ref moved off its history, anything in
 quarantine, or a pack no push published. grove-rivet schedules a gc 10 minutes after a write, 1 s after a wake or a seal,
@@ -736,10 +732,8 @@ or values whose byte count overflows safe integers).
   refs do not show it has). Reads take one row for it, and clones walk until gc deletes the copy's
   row; its bytes stay until its pack goes.
 - **The clean clone wants every ref.** A fetch that leaves out a ref (a single branch, or `git clone`
-  of a repository with refs outside `refs/heads/` and `refs/tags/`), a client without `ofs-delta`, and
-  a repository made before stored packs (its `deltas`) walk.
-- **Repositories made before stored packs** keep their loose rows: they are read and sent as before,
-  whole or as their old deltas, until a conversion (not built) packs them.
+  of a repository with refs outside `refs/heads/` and `refs/tags/`) and a client without `ofs-delta`
+  walk.
 - **A file read on a pushed repository resolves delta chains.** Measured by `bench:workspace` on this
   Mac, warm, under a load of 4 to 5: a small file at the tip 0.71 ms against 0.24 ms loose (0.64 ms on
   main in the same hour), a diff of 100 commits 48 ms against 21 ms (49 ms on main). A chain's index

@@ -193,7 +193,7 @@ Every core error carries `blame` (`CodedError`):
 `mark` drives `ReachWalk` (`Scope::Everything`) unmetered while gc holds the repository lock alone:
 
 1. Hands refs in pages of 2,000, steps 400 ids at a time (`lookUp`), answers blobs without reading them (`b`), inflates commits/trees/tags into `Answers` (up to `RUN_BYTES`), and marks absent ids missing.
-2. Pages stored objects, loose and each live pack's index rows (with `type`, asked via `walk.mark`), deltas, the outside bases packed deltas name, and quarantine (asked via `walk.reached`).
+2. Pages stored objects, loose and each live pack's index rows (with `type`, asked via `walk.mark`), the outside bases packed deltas name, and quarantine (asked via `walk.reached`).
 3. The Rust walk has a 256 MiB cap (`GC_WALK_BYTES`, about 8 million objects). The pending changes keep packed IDs and sizes in JavaScript under a separate 256 MiB cap.
 4. Fails closed before any write: corrupt objects (`walk.bad_*`), a stored commit/tree/tag named only as a file (`walk.unfollowed`), or hitting `GC_WALK_BYTES` (`walk.too_large`) abort gc leaving every table and `gcNeeded` unchanged. A `defaultBranchOnly` fork or clone runs gc during `seal` and fails its make if gc refuses.
 

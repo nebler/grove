@@ -132,7 +132,6 @@ describe("limits charged where bytes are read", () => {
 
     await assert.rejects(drain(512 << 10), /inflates to over 0.5 MiB/);
     await drain(2 << 20);
-    await assert.rejects(dbOf(memorySql(), meterOf({ bytes: 99 })).deltas([{ oid: commit, stored: 100 }]), LimitError);
   });
 
   it("delta results are charged before they are made: 35 deltas copying one 30 MiB base pass 1 GiB", async () => {
