@@ -104,7 +104,7 @@ describe("a push's body between the socket and the stream", () => {
     assert.deepEqual(Buffer.from(stored?.hex ?? "", "hex"), Buffer.alloc(100_000, 1));
   });
 
-  it("answers read-backs from the 14 MiB of blocks it holds, the newest written or read, and fetches an older block's row once", async () => {
+  it("answers read-backs from the 14 MiB of blocks it holds, the newest written or read, and fetches older blocks' rows once, 4 to a query", async () => {
     const sql = memorySql();
 
     await new Repository(sql).init({ defaultBranch: "main" });
@@ -130,7 +130,7 @@ describe("a push's body between the socket and the stream", () => {
 
     for (const [at = 0, len = 0] of reads) seen.push([(await writer.read(at, len)).equals(written.subarray(at, at + len)), queries]);
 
-    assert.deepEqual(seen, [[true, 0], [true, 0], [true, 1], [true, 1], [true, 1]]);
+    assert.deepEqual(seen, [[true, 0], [true, 0], [true, 2], [true, 2], [true, 2]]);
   });
 
   it("counts a gzip body's own bytes against the limit, though they inflate to little or nothing", async () => {

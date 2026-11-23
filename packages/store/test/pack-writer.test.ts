@@ -5,7 +5,7 @@ import { Db } from "../src/db.js";
 import { Meter, unmetered } from "../src/meter.js";
 import { PackWriter } from "../src/packs.js";
 import { Repository } from "../src/repository.js";
-import type { Sql } from "../src/sql.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { memorySql } from "./sqlite.js";
 
 const BLOCK = 256 << 10;
@@ -15,13 +15,21 @@ async function writerOn(meter: Meter) {
 
   await new Repository(sql).init({ defaultBranch: "main" });
 
-  const seen = { selects: 0 };
+  const rows: number[] = [];
+  const seen = { selects: 0, rows, text: 0 };
 
   const counted: Sql = {
-    execute: (q, ...p) => {
+    execute: async <R extends Row>(q: string, ...p: SqlValue[]) => {
       if (/^SELECT .*pack_chunks/s.test(q)) seen.selects++;
 
-      return sql.execute(q, ...p);
+      const found = await sql.execute<R>(q, ...p);
+
+      if (q.startsWith("SELECT seq, hex")) {
+        seen.rows.push(found.length);
+        seen.text = Math.max(seen.text, found.reduce((n, r) => n + String(r["hex"]).length, 0));
+      }
+
+      return found;
     },
     transaction: (fn) => sql.transaction(fn),
   };
@@ -51,31 +59,20 @@ describe("a push's pack writer", () => {
     assert.deepEqual(await writer.read(128 * BLOCK - 1, 2), written.subarray(128 * BLOCK - 1, 128 * BLOCK + 1));
   });
 
-  it("charges the rows a read-back fetches before it selects them: no room refuses with nothing selected", async () => {
-    const { writer, seen } = await writerOn(new Meter({ bytes: 0, items: 0, reach: 0 }));
-
-    await writer.append(randomBytes(132 * BLOCK));
-
-    const refused = await writer.read(0, 1).then(() => "read", (e: Error) => e.message);
-
-    assert.deepEqual([refused, seen.selects], ["the request inflates to over 0 MiB", 0]);
-  });
-
-  it("fetches the neighbours of a missed block only as far as the meter has room, and charges each", async () => {
-    const meter = new Meter({ bytes: 2 * BLOCK, items: 0, reach: 0 });
+  it("fetches what it does not hold in queries of at most 4 rows, 2 MiB of text, and charges the push's meter nothing", async () => {
+    const meter = new Meter({ bytes: 0, items: 0, reach: 0 });
     const { writer, seen } = await writerOn(meter);
     const written = randomBytes(132 * BLOCK);
 
     await writer.append(written);
 
-    const first = await writer.read(10, 100);
-    const second = await writer.read(BLOCK + 10, 100);
-    const leftAfterTwo = meter.left("bytes");
-    const third = await writer.read(2 * BLOCK + 10, 100).then(() => "read", (e: Error) => e.message);
+    const one = await writer.read(10, 100);
+    const afterOne = [...seen.rows];
+    const twelve = await writer.read(20 * BLOCK, 12 * BLOCK);
 
     assert.deepEqual(
-      [first.equals(written.subarray(10, 110)), second.equals(written.subarray(BLOCK + 10, BLOCK + 110)), seen.selects, leftAfterTwo, third],
-      [true, true, 1, 0, "the request inflates to over 0.5 MiB"],
+      [one.equals(written.subarray(10, 110)), afterOne, twelve.equals(written.subarray(20 * BLOCK, 32 * BLOCK)), seen.rows.slice(1), seen.text <= 2 << 20, meter.left("bytes")],
+      [true, [4], true, [4, 4, 4], true, 0],
     );
   });
 

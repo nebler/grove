@@ -47,7 +47,7 @@ Rivet costs far more than on this Mac. Counting the queries a push sends while s
 | a window of the last 32 MiB | 0 | 2,817, 4,846 ms |
 | a window of the last 64 MiB | 0 | 0, 4,696 ms |
 | 16 MiB of blocks last written or read, 4 rows a query (chosen) | 0 | 2, 4,620–4,697 ms |
-| the same, 56 blocks and the query's text in the 16 MiB, rows charged first | 0 | 3, 3,087–3,205 ms (the row above, rerun in that session: 2, 3,062–3,065 ms) |
+| the same, 56 blocks and the query's text in the 16 MiB | 0 | 3, 3,087–3,205 ms (the row above, rerun in that session: 2, 3,062–3,065 ms) |
 
 Express's pack is 9.5 MiB, so any window holds nearly all of it. Workerd's read-backs are of bases
 the stream's cache let go, and the cache already holds the ones it used last, so they reach far back

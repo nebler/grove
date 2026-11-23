@@ -202,4 +202,44 @@ describe("a push read as it arrives", () => {
     assert.deepEqual(await tried(firstPass + readBack - 1), { unpack: `the request inflates to over ${(firstPass + readBack - 1) / 2 ** 20} MiB`, reads: 0 });
     assert.deepEqual(await tried(64 << 20), { unpack: "ok", reads: 10 });
   });
+
+  it("lands a pack of exactly 64 MiB, git-valid, whose eleven deltas read a 20 MiB base back again and again, with the default limits and meter", async () => {
+    const base = randomBytes(20 << 20);
+    const entries = [blobEntry(base)];
+    let at = 12 + (entries[0] ?? []).reduce((n, b) => n + b.length, 0);
+
+    for (let i = 0; i < 11; i++) {
+      const copies = Array.from({ length: base.length / 65536 }, (_, n) => [0x8c, (n * 65536 >>> 16) & 255, (n * 65536 >>> 24) & 255]).flat();
+      const delta = Buffer.from([...varint(base.length), ...varint(base.length + 1), ...copies, 1, i]);
+      const entry = [entryHead(6, delta.length), ofsBytes(at - 12), deflateSync(delta)];
+
+      entries.push(entry);
+      at += entry.reduce((n, b) => n + b.length, 0);
+    }
+
+    entries.push(blobEntry(randomBytes(32 << 20)));
+
+    const filler = (n: number) => [entryHead(3, n), deflateSync(Buffer.alloc(n, 77), { level: 0 })];
+    const room = (64 << 20) - pack(entries).length;
+    let size = room - 1000;
+
+    for (let tries = 0; tries < 10; tries++) size += room - filler(size).reduce((n, b) => n + b.length, 0);
+
+    const last = Buffer.alloc(size, 77);
+    const sent = pack([...entries, filler(size)]);
+    const git = new Git();
+
+    try {
+      git.bytes(sent, "index-pack", "--strict", "--stdin");
+
+      const sql = memorySql();
+      const repo = await repoOn(sql);
+      const r = await repo.receive(inPieces(sent, 64 << 10), [{ name: "refs/tags/t", expect: null, to: hashObject("blob", last) }]);
+      const [stored] = await sql.execute<{ bytes: number }>("SELECT sum(length(z)) AS bytes FROM pack_chunks");
+
+      assert.deepEqual([sent.length, r.unpack, stored?.bytes], [64 << 20, "ok", 64 << 20]);
+    } finally {
+      git.remove();
+    }
+  });
 });

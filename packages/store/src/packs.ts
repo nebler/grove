@@ -124,7 +124,7 @@ export class PackWriter {
     const parts: Buffer[] = [];
 
     for (let seq = first; seq <= last; seq++) {
-      const block = this.#blocks.get(seq) ?? (await this.#stored(seq, last));
+      const block = this.#blocks.get(seq) ?? (await this.#stored(seq));
       const start = seq === first ? at % CHUNK_BYTES : 0;
 
       this.#blocks.delete(seq);
@@ -171,18 +171,12 @@ export class PackWriter {
     throw new Error(`none of the ${this.#blocks.size} blocks a push holds is stored yet`);
   }
 
-  async #stored(seq: number, last: number): Promise<Buffer> {
+  async #stored(seq: number): Promise<Buffer> {
     if (seq >= this.#rows) throw new Error(`block ${seq} of a pack is neither held nor stored`);
 
     let to = seq;
 
-    while (to + 1 < this.#rows && to + 1 <= Math.max(last, seq + READ_BACK_ROWS - 1) && !this.#blocks.has(to + 1)) to++;
-
-    const needed = Math.min(to, last) - seq + 1;
-    const room = Math.floor(this.#d.meter.left("bytes") / CHUNK_BYTES);
-
-    to = seq + Math.max(needed, Math.min(room, to - seq + 1)) - 1;
-    this.#d.meter.charge("bytes", (to - seq + 1) * CHUNK_BYTES);
+    while (to + 1 < this.#rows && to + 1 < seq + READ_BACK_ROWS && !this.#blocks.has(to + 1)) to++;
 
     const rows = await this.#d.packRows(await this.pack(), seq, to);
 
