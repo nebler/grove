@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 import { FLUSH, pkt } from "../src/format/requests.js";
-import { commandsOf } from "../src/git-http.js";
+import { commandsOf, gitHttp } from "../src/git-http.js";
 import { pushMeter } from "../src/meter.js";
+import { Repository } from "../src/repository.js";
 import { blobEntry, pack } from "./packs.js";
+import { memorySql } from "./sqlite.js";
 
 const ZERO = "0".repeat(40);
 
@@ -79,4 +82,33 @@ describe("a push's body between the socket and the stream", () => {
     assert.ok(copied <= 2 * (1024 + 65520), `${copied} bytes copied`);
   });
 
+  it("counts a gzip body's own bytes against the limit, though they inflate to little or nothing", async () => {
+    const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1024, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 } });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const raw = Buffer.concat([pkt(`${ZERO} ${ZERO} refs/heads/main\0report-status\n`), FLUSH]);
+    const zipped = gzipSync(raw);
+    const named = Buffer.from(zipped.subarray(0, 10));
+
+    named[3] = 8;
+
+    const longName = Buffer.concat([named, Buffer.alloc(2048, 65), Buffer.from([0]), zipped.subarray(10)]);
+    const once = await gitHttp(repo, new Request("http://x/r.git/git-receive-pack", { method: "POST", headers: { "content-encoding": "gzip" }, body: longName }), { read: true, write: true });
+    let sent = 0;
+
+    const endless = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        ctl.enqueue(sent === 0 ? named : new Uint8Array(4096).fill(65));
+        sent += sent === 0 ? named.length : 4096;
+      },
+    });
+
+    // SAFETY: Node supports duplex: "half" for streaming request bodies.
+    const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", headers: { "content-encoding": "gzip" }, body: endless, duplex: "half" } as RequestInit);
+    const never = await gitHttp(repo, request, { read: true, write: true });
+
+    assert.deepEqual([once.push?.unpack, never.push?.unpack], ["push is over the limit of 0.0009765625 MiB", "push is over the limit of 0.0009765625 MiB"]);
+    assert.ok(sent <= 1024 + 2 * 4096 + 16 * 4096, `${sent} bytes read of a body that inflates to nothing`);
+  });
 });

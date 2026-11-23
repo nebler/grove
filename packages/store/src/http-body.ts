@@ -355,12 +355,16 @@ export class PushBody {
     }
   }
 
-  async *#wireChunks(): AsyncGenerator<Uint8Array> {
-    for (let chunk = await this.#next(); chunk; chunk = await this.#next()) yield chunk;
+  async *#wireUpToMax(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* this.#plain();
+    } catch (e) {
+      if (!(e instanceof TooLargeError)) throw e;
+    }
   }
 
   async *#gunzipped(): AsyncGenerator<Uint8Array> {
-    const source = Readable.from(this.#wireChunks());
+    const source = Readable.from(this.#wireUpToMax());
     const gunzip = createGunzip();
     let inflated = 0;
 
@@ -383,7 +387,11 @@ export class PushBody {
 
         yield chunk;
       }
+
+      if (this.#over) throw this.#tooLarge();
     } catch (e) {
+      if (this.#over) throw new TooLargeError(this.#max);
+
       if (e instanceof TooLargeError || e instanceof BodyTimeoutError) throw e;
 
       throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
