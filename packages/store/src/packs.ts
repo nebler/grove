@@ -385,7 +385,10 @@ export class PackReader {
           k = keyOf(n.packed.pack, n.packed.baseAt);
           n.base = k;
 
-          if (!nodes.has(k)) deeper.push({ k, pack: n.packed.pack, at: n.packed.baseAt });
+          const cached = nodes.has(k) ? undefined : this.#cache.objects.get(k);
+
+          if (cached) nodes.set(k, { packed: { pack: n.packed.pack, at: n.packed.baseAt, len: 0, baseAt: null, base: null }, size: cached.length, data: cached, waiting: 0, kept: true });
+          else if (!nodes.has(k)) deeper.push({ k, pack: n.packed.pack, at: n.packed.baseAt });
         }
       }
 

@@ -151,6 +151,28 @@ describe("reads of packed objects", () => {
     }
   });
 
+  it("a read of a delta whose base an earlier read left in the object cache asks for no index rows of its chain", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    let asked = 0;
+
+    try {
+      editedVersions(git, "f.txt", 41);
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const cold = await newRepo(spied(sql, (q) => (asked += Number(q.includes("JOIN located l ON l.pack")))));
+      const [newer, older] = [git.run("rev-parse", "main~39"), git.run("rev-parse", "main~40")];
+
+      await cold.read(newer, "f.txt");
+      asked = 0;
+      assert.deepEqual(await cold.read(older, "f.txt"), git.bytes(Buffer.alloc(0), "show", `${older}:f.txt`));
+      assert.equal(asked, 0);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a fetch that walks reads each of its pack's 81 chunks once, in the order they are stored, though the pack holds its blobs far from the walk's order", async () => {
     const git = new Git();
     const sql = memorySql();
