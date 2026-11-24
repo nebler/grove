@@ -1,13 +1,12 @@
-import { CHECK_BYTES } from "../src/limits.js";
+import { CHECK_BYTES, READ_BATCH_IDS } from "../src/limits.js";
 import { existsSync } from "node:fs";
 import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
 import { addon, checksOf } from "../src/format/addon.js";
 import { type NewChecks, checks, rustChecks } from "../src/format/checked.js";
-import type { ObjectType } from "../src/format/objects.js";
-import { decompress } from "../src/format/zlib.js";
 import { unmetered } from "../src/meter.js";
 import { type RefResult, moveRefs } from "../src/refs.js";
+import { chunks } from "../src/sql.js";
 import { Git } from "../test/oracle.js";
 import { newRepo } from "../test/repos.js";
 import { memorySql } from "../test/sqlite.js";
@@ -63,12 +62,23 @@ async function make(to: string) {
 async function loaded(from: string) {
   const sql = memorySql({ from });
   const [tip] = await sql.execute<{ v: string }>("SELECT v FROM meta WHERE k = 'tip'");
+  const [pack] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+
+  if (tip === undefined || pack === undefined) throw new Error("the store has no tip or no pack");
+
+  await sql.execute("UPDATE packs SET state = 'quarantine' WHERE id = ?", pack.id);
+
   const pushed = new PushedObjects();
-  const rows = await sql.execute<{ oid: string; type: ObjectType; size: number; z: Uint8Array }>("SELECT oid, type, size, z FROM objects");
+  const d = new Db(sql, unmetered());
+  const rows = await sql.execute<{ oid: string }>("SELECT lower(hex(oid)) AS oid FROM located WHERE pack = ? ORDER BY at", pack.id);
 
-  for (const r of rows) pushed.add(r.oid, r.type, r.type === "blob" ? Buffer.alloc(0) : decompress(Buffer.from(r.z), r.size));
+  pushed.pack = pack.id;
 
-  return { sql, tip: tip?.v ?? "", pushed, objects: rows.length };
+  for (const part of chunks(rows.map((r) => r.oid), READ_BATCH_IDS)) {
+    for await (const o of d.bodies(await d.lookUpForCheck(part, pack.id))) pushed.add(o.oid, o.type, o.data);
+  }
+
+  return { sql, tip: tip.v, pushed, objects: rows.length };
 }
 
 async function moved(from: string, checks: NewChecks): Promise<RefResult[]> {
