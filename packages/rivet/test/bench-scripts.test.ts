@@ -558,6 +558,27 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
     ].join("\n"));
   });
 
+  it("a perf recording that ends with a failure is a failed step though it wrote data, and one stopped by its interrupt is not", () => {
+    const bin = join(dir, "partial-perf");
+
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "perf"), `#!/usr/bin/perl
+if ($ARGV[0] eq "report") { print "grove  libnode.so\\n"; exit 0; }
+my ($out) = map { $ARGV[$_ + 1] } grep { $ARGV[$_] eq "-o" } 0 .. $#ARGV;
+open(my $f, ">", $out) or exit 9; print $f "partial"; close($f);
+$SIG{INT} = sub { exit $ENV{FAKE_PERF_STATUS} };
+sleep 1 while 1;
+`);
+    chmodSync(join(bin, "perf"), 0o755);
+
+    const script = `. scripts/perf.sh; W=$(mktemp -d); OUT=$W; C=x; sh -c "trap '' USR2; sleep 8" & gp=$!; sleep 0.2; profile_one clone "$1" "$gp" >/dev/null 2>&1; kill "$gp"; grep perf "$W/failed_steps"; rm -r "$W"`;
+    const recorded = (status: string) => spawnSync("bash", ["-c", script, "x", join(dir, "src")], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${failingPodman()}`, FAKE_PERF_STATUS: status },
+    }).stdout;
+
+    assert.deepEqual([recorded("1"), recorded("130"), recorded("0")], ["clone: perf record (exit 1)\n", "", ""]);
+  });
+
   it("dev.sh sh and bench-server.sh refuse a target the caller did not name, and touch nothing", async () => {
     const fakes = join(dir, "remote-fakes");
 

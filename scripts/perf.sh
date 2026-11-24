@@ -268,7 +268,8 @@ profile_one() {
   threads "$C" > "$W/t1" || failed_step "$what: thread CPU after"
   { echo "cpu s	process	thread"; thread_diff "$W/t0" "$W/t1"; } > "$OUT/$what-threads.tsv" || failed_step "$what: thread CPU"
   if [ -n "${PERFPID:-}" ]; then
-    kill -INT "$PERFPID"; wait "$PERFPID" 2>/dev/null
+    kill -INT "$PERFPID"; wait "$PERFPID" 2>/dev/null; rc=$?
+    case $rc in 0|130) ;; *) failed_step "$what: perf record (exit $rc)" ;; esac
     if [ -s "$OUT/$what.perf.data" ]; then
       perf report -i "$OUT/$what.perf.data" --stdio --sort comm,dso 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25 > "$OUT/$what-perf-dso.txt" || failed_step "$what: perf report by library"
       perf report -i "$OUT/$what.perf.data" --stdio --sort dso,sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 > "$OUT/$what-perf-sym.txt" || failed_step "$what: perf report by symbol"
