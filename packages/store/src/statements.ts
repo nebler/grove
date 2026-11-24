@@ -1,4 +1,4 @@
-import { GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
+import { GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
 import type { Row, SqlValue } from "./sql.js";
 
@@ -57,6 +57,7 @@ const one = () => 1;
 const NUMBER = 0;
 const ID = 40;
 const TYPE = 6;
+const STATE = 10;
 
 const SCHEMA = {
   objectsTable: "CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
@@ -157,6 +158,62 @@ export const STATEMENTS = {
   }),
   packLive: write({ text: "UPDATE packs SET state = 'live' WHERE id = ?", params: (id: number) => [id] }),
   packsDead: write({ text: "UPDATE packs SET state = 'dead' WHERE id IN (SELECT value FROM json_each(?))", params: (ids: number[]) => [JSON.stringify(ids)] }),
+  gcObjectsAfter: page<{ k: string; oid: string; size: number; type: ObjectType }, [after: string]>({
+    text: `SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { k: ID, oid: ID, size: NUMBER, type: TYPE },
+  }),
+  gcQuarantineAfter: page<{ k: string; oid: string; size: number }, [after: string]>({
+    text: `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ? ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { k: ID, oid: ID, size: NUMBER },
+  }),
+  gcOrphansAfter: page<{ k: string; oid: string; size: number }, [after: string]>({
+    text: `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ?
+    AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.oid = quarantine.oid)
+    AND NOT EXISTS (SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(quarantine.oid)) ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { k: ID, oid: ID, size: NUMBER },
+  }),
+  gcEntriesAfter: page<{ at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; elsewhere: number }, [pack: number, after: number]>({
+    text: `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
+        EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid)))
+          OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = l.oid AND b.pack < l.pack) AS elsewhere
+      FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (pack, after) => [pack, after], most: () => GC_PAGE_ROWS,
+    columns: { at: NUMBER, oid: ID, type: TYPE, size: NUMBER, len: NUMBER, baseAt: NUMBER, base: ID, elsewhere: NUMBER },
+  }),
+  gcPacksAfter: page<{ id: number; state: string; rows: number }, [after: number]>({
+    text: `SELECT id, state, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs WHERE id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER, state: STATE, rows: NUMBER },
+  }),
+  emptyLivePacks: page<{ id: number }, []>({
+    text: `SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: none, most: () => GC_PAGE_ROWS, columns: { id: NUMBER },
+  }),
+  quarantineIds: write({ text: "INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)", params: (oids: string[]) => [JSON.stringify(oids)] }),
+  deleteEntriesAt: write({ text: "DELETE FROM located WHERE pack = ? AND at IN (SELECT value FROM json_each(?))", params: (pack: number, ats: number[]) => [pack, JSON.stringify(ats)] }),
+  restoreObjects: write({
+    text: "INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES {values}",
+    values: { tuple: "(?, ?, ?, ?)", most: GC_DELETE_BATCH_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
+    params: (rows) => rows.flat(),
+  }),
+  forgetObjects: write({ text: "DELETE FROM objects WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
+  forgetQuarantine: write({ text: "DELETE FROM quarantine WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
+  forgetParents: write({ text: "DELETE FROM parents WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
+  forgetSpecial: write({ text: "DELETE FROM special WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
+
+  deleteRef: write({ text: "DELETE FROM refs WHERE name = ?", params: (name: string) => [name] }),
+  setRef: write({ text: "INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", params: (name: string, oid: string) => [name, oid] }),
+
+  forgetVerdicts: write({ text: "DELETE FROM special", params: none }),
+  keepVerdict: write({ text: "INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", params: (oid: string, kind: string, problem: string | null) => [oid, kind, problem] }),
+  publishIds: write({ text: "DELETE FROM quarantine WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
+  quarantineRestOfPack: write({
+    text: `INSERT OR IGNORE INTO quarantine (oid) SELECT lower(hex(l.oid)) FROM located l WHERE l.pack = ?
+      AND l.oid NOT IN (SELECT unhex(value) FROM json_each(?))
+      AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid)))
+      AND NOT EXISTS (SELECT 1 FROM located v JOIN packs p ON p.id = v.pack AND p.state = 'live' WHERE v.oid = l.oid)`,
+    params: (pack: number, checked: string) => [pack, checked],
+  }),
+  packDead: write({ text: "UPDATE packs SET state = 'dead' WHERE id = ?", params: (id: number) => [id] }),
 };
 
 export { TABLES };

@@ -19,7 +19,7 @@ type Of<K extends Declared["kind"]> = { [N in Name]: Catalogue[N]["kind"] extend
 
 type ArgsOf<N extends Name> = Parameters<Catalogue[N]["params"]>;
 
-type RowOf<N extends Name> = Catalogue[N] extends { readonly row?: infer R } ? R : never;
+export type RowOf<N extends Name> = Catalogue[N] extends { readonly row?: infer R } ? R : never;
 
 const width = (v: SqlValue) => (typeof v === "string" || v instanceof Uint8Array ? v.length : 0);
 

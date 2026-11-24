@@ -3,7 +3,7 @@ import { type Tx } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
-import { chunks, marks } from "./sql.js";
+import { chunks } from "./sql.js";
 import { walkBody, setMeta } from "./storage.js";
 
 export type { Want };
@@ -43,7 +43,7 @@ const RUST_VERDICTS = "rust";
 async function ensureRustVerdicts(d: Tx) {
   if ((await d.meta(VERDICTS_BY)) === RUST_VERDICTS) return;
 
-  await d.sql.writeText("DELETE FROM special");
+  await d.sql.write("forgetVerdicts");
   await setMeta(d, VERDICTS_BY, RUST_VERDICTS);
 }
 
@@ -75,7 +75,7 @@ export function storeOf(d: Tx, pushed: PushedObjects | undefined, unpublished: M
     },
     blob: async (oid) => (await d.objectForCheck(oid, pushed?.pack))?.data ?? null,
     keep: async (oid: string, kind: SpecialFile, problem: string | null) => {
-      await d.sql.writeText("INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
+      await d.sql.write("keepVerdict", oid, kind, problem);
     },
   };
 }
@@ -83,7 +83,7 @@ export function storeOf(d: Tx, pushed: PushedObjects | undefined, unpublished: M
 export async function publish(d: Tx, oids: string[], parents: Iterable<[string, string][]>) {
   for (const rows of parents) await d.putParents(rows);
 
-  for (const part of chunks(oids, READ_BATCH_IDS)) await d.sql.writeText(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
+  for (const part of chunks(oids, READ_BATCH_IDS)) await d.sql.write("publishIds", part);
 }
 
 export async function publishPacks(d: Tx, checked: string[], pushed: PushedObjects | undefined, unpublished: Map<string, number>): Promise<Set<number>> {
@@ -101,15 +101,12 @@ export async function publishPacks(d: Tx, checked: string[], pushed: PushedObjec
   const json = packs.size ? JSON.stringify(checked) : "[]";
 
   for (const pack of packs) {
-    await d.sql.writeText(`INSERT OR IGNORE INTO quarantine (oid) SELECT lower(hex(l.oid)) FROM located l WHERE l.pack = ?
-      AND l.oid NOT IN (SELECT unhex(value) FROM json_each(?))
-      AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid)))
-      AND NOT EXISTS (SELECT 1 FROM located v JOIN packs p ON p.id = v.pack AND p.state = 'live' WHERE v.oid = l.oid)`, pack, json);
+    await d.sql.write("quarantineRestOfPack", pack, json);
   }
 
-  for (const pack of packs) await d.sql.writeText("UPDATE packs SET state = 'live' WHERE id = ?", pack);
+  for (const pack of packs) await d.sql.write("packLive", pack);
 
-  if (own !== undefined && !packs.has(own)) await d.sql.writeText("UPDATE packs SET state = 'dead' WHERE id = ?", own);
+  if (own !== undefined && !packs.has(own)) await d.sql.write("packDead", own);
 
   return packs;
 }
