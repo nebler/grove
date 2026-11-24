@@ -115,6 +115,7 @@ describe("reads of packed objects", () => {
 
       const sent = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset");
       const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+
       const streamed = async (bytes: number) => {
         const meter = meterOf({ bytes });
         const parts: Buffer[] = [];

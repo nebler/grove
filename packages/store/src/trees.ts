@@ -98,7 +98,12 @@ function* below(dir: Dir): Generator<Dir> {
   yield dir;
 }
 
-export function objectsMade(root: Dir, max: number): { tree: string; made: Set<string> } {
+export interface Made {
+  tree: string;
+  made: Set<string>;
+}
+
+export function objectsMade(root: Dir, max: number): Made {
   const made = new Set<string>();
   const ids = new Map<Dir, string | null>();
 
