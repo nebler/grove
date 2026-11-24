@@ -51,6 +51,14 @@ images it would pull, what bench.sh makes) and runs the room check below, and sy
 restarts nothing. It needs no instance, so it can be run before the first run; grove's answer and
 its test limits are checked when the run starts, after the restart that sets them.
 
+Each part starts on a fresh instance: before it, bench.sh stops the container, empties grove's data
+(`GROVE_DIR/data`, which it checks is the container's `/root/.rivetkit` before it removes anything)
+and starts it again, so a part's memory and disk are its own and not what the parts before it left.
+Each part's section of `summary.md` says so and gives the container's anon memory and grove's and
+the engine's RSS at the part's start, beside its peaks. The plan counts grove's disk as the largest
+part's rather than the sum, and a minute for each restart (an allowance, not a measurement; the
+summary gives each restart's time).
+
 Besides that container and directory, the full run's restart (`scripts/dev.sh restart`) runs two
 throwaway `--rm` containers to build the addon and install the dependencies, pulls
 `rust:1.99.1-slim-bookworm` and `node:22-bookworm-slim` into Podman's storage if they are not there,
@@ -76,7 +84,10 @@ script without one stops at once and names it. `EXPRESS_REPO` and `WORKERD_REPO`
 the branches' current tips, so a rerun repeats the workloads, not these numbers. It stops before it
 starts if disk, memory, grove's limits, a source or a name it needs (`GIT_CONTAINER`, a namespace) is
 not right; a reading it cannot make (a source's size, the free disk, the memory, grove's log) is a
-refusal with its reason, never a guess. A failed operation or a missing figure makes the run exit 1
+refusal with its reason, never a guess. On a laptop the parts run one after another in the quickstart instance, which bench.sh does not own
+and does not restart: each part's section says what ran before it in the same instance and how much
+data grove held at its start, and its memory figures include what those parts left. For a part's own
+figures there, run it alone on a new instance (`scripts/quickstart.sh down`, then `up`). A failed operation or a missing figure makes the run exit 1
 and `summary.md` list it, cleanup failures included. `summary.md` is written once the run has made
 its results and work directories, on every exit after that, an interrupt included, unless its own
 disk fails; a run stopped by its checks before that writes nothing and says why. `BENCH_SMOKE=1` runs one of everything

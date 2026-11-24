@@ -59,6 +59,7 @@ EXPRESS_URL=${EXPRESS_URL:-https://github.com/expressjs/express.git}; EXPRESS_BR
 WORKERD_URL=${WORKERD_URL:-https://github.com/cloudflare/workerd.git}; WORKERD_BRANCH=${WORKERD_BRANCH:-main}
 OUT=${BENCH_OUT:-$HOME/grove-bench-$(date +%Y%m%d-%H%M%S)}
 GC=${GIT_CONTAINER:-grove-perf-git}
+FRESH=${BENCH_FRESH_DATA:-}
 IMAGE=localhost/grove-perf-git
 NEED_PUSH_BYTES=$((128 << 20)); NEED_OBJECTS=250000; NEED_INFLATED_BYTES=$((8 << 30))
 LIMITS_COMMAND="GROVE_TEST_MAX_PUSH_BYTES=$NEED_PUSH_BYTES GROVE_TEST_MAX_OBJECTS=$NEED_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES=$NEED_INFLATED_BYTES"
@@ -109,7 +110,13 @@ needs() {
 }
 plan_part() {
   local here=$1 grove=$2 peak=$3 extra=$4 s=$5
-  need_grove=$((need_grove + grove)); minutes=$((minutes + (s + 59) / 60))
+  minutes=$((minutes + (s + 59) / 60))
+  if [ -n "$FRESH" ]; then
+    [ "$grove" -le "$need_grove" ] || need_grove=$grove
+    minutes=$((minutes + 1))
+  else
+    need_grove=$((need_grove + grove))
+  fi
   [ "$here" -le "$need_here" ] || need_here=$here
   [ "$peak" -le "$need_peak" ] || need_peak=$peak
   [ "$extra" -le "$need_extra" ] || need_extra=$extra
@@ -125,6 +132,11 @@ describe() {
   echo "  work trees under ${TMPDIR:-/tmp}"
   [ "$to_fetch" = 0 ] || echo "  clones of the sources it lacks, in ${BENCH_SOURCES:-a temporary directory, removed}"
   echo "  $OUT, the results, kept"
+  if [ -n "$FRESH" ]; then
+    echo "before each part, $C is stopped, its data in $FRESH emptied, and started again: each part's figures are its own"
+  else
+    echo "the parts run one after another on $C as it stands: each part starts with what the parts before it left, and the summary says what that was"
+  fi
   echo "it needs, from the sizes of the sources and the peaks measured before (docs/benchmarks.md): $need_here MiB of disk here, $need_grove MiB beside grove's data,"
   echo "  grove's container allowed $need_peak MiB, and the machine that much less what the container holds now, plus $need_extra MiB$( [ "$to_fetch" = 0 ] || echo "; $to_fetch MiB of that disk is for the sources")"
   echo "it takes: about $minutes minutes on a 4-vCPU server like docs/benchmarks.md's$( [ "$to_fetch" = 0 ] || echo ", plus fetching the sources"); longer on a laptop"
@@ -172,6 +184,12 @@ precheck() {
 if [ -n "${BENCH_PRECHECK:-}" ]; then precheck; exit 0; fi
 
 find_cli || exit 1
+if [ -n "$FRESH" ]; then
+  [ "$C" != grove ] || { echo "BENCH_FRESH_DATA empties grove's data; $C is the main instance" >&2; exit 2; }
+  mount=$("$CLI" container inspect -f '{{range .Mounts}}{{if eq .Destination "/root/.rivetkit"}}{{.Source}}{{end}}{{end}}' "$C" 2>/dev/null)
+  real=$(cd "$FRESH" 2>/dev/null && pwd -P) && [ -n "$mount" ] && [ "$(cd "$mount" 2>/dev/null && pwd -P)" = "$real" ] || {
+    echo "BENCH_FRESH_DATA=$FRESH is not $C's data (its /root/.rivetkit is ${mount:-not a directory of this machine}); bench.sh empties only the data of the container it restarts" >&2; exit 2; }
+fi
 if { has git || has cloudflare; } && "$CLI" container inspect "$GC" >/dev/null 2>&1; then
   echo "a container named $GC exists already; the run removes only what it creates: remove it, or set GIT_CONTAINER to a free name" >&2
   exit 2
@@ -222,10 +240,13 @@ cloudflare_table() {
   echo "| push, whole repository | $(seconds "$(m grove "push, whole repository")") | $(seconds "$(m git "push, whole repository")") | 27 s |"
   echo "| clone, awake | $(seconds "$(m grove "clone, awake")") | $(seconds "$(m git "clone, awake")") | 8 s |"
   echo "| clone after $PERF_IDLE s idle | $(seconds "$(m grove "clone, after $PERF_IDLE s idle")") | | |"
+  echo "| container anon at the start of the part | $(start_of cloudflare 3) | | |"
+  echo "| grove process RSS / engine process RSS at the start of the part | $(start_of cloudflare 4) / $(start_of cloudflare 5) | | |"
   echo "| container anon peak during the push ($SAMPLED) | $(mib "$(m grove "push, whole repository: container anon peak ($SAMPLED)")") | $(mib "$(m git "push, whole repository: container anon peak ($SAMPLED)")") | 40 MB peak, scope not published |"
   echo "| grove process RSS 5 s after the push | $(mib "$(m grove "5 s after a push: grove process RSS")") | | |"
   echo "| engine process RSS 5 s after the push | $(mib "$(m grove "5 s after a push: engine process RSS")") | | |"
   echo
+  echo "The part started on $(start_of cloudflare 2)."
   echo "Cloudflare's figures are from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, not measured here."
 }
 summary() {
@@ -240,11 +261,15 @@ summary() {
   echo; echo "## Status"; echo
   if [ -s "$OUT/status.txt" ]; then echo "The run failed; its figures are partial:"; echo; sed 's/^/- /' "$OUT/status.txt"; else echo "Every part ran and every figure is present."; fi
   for part in git sessions forks cloudflare; do
-    [ -f "$OUT/$part/table.md" ] || continue
+    on=$(started_on "$part")
+    [ -f "$OUT/$part/table.md" ] || [ -n "$on" ] || continue
     echo; echo "## $part"; echo
-    cat "$OUT/$part/table.md"
+    [ -z "$on" ] || { echo "$on"; echo; }
+    [ ! -f "$OUT/$part/table.md" ] || cat "$OUT/$part/table.md"
   done
 }
+start_of() { local v; v=$(awk -F'\t' -v p="$1" -v f="$2" '$1 == p { print $f }' "$OUT/starts.tsv" 2>/dev/null); echo "${v:-missing}"; }
+started_on() { awk -F'\t' -v p="$1" '$1 == p { print "Started on " $2 ". At the start: container anon " $3 ", grove process RSS " $4 ", engine process RSS " $5 "." }' "$OUT/starts.tsv" 2>/dev/null; }
 on_finish() {
   [ -z "$TMP_SOURCES" ] || rm -rf "$TMP_SOURCES" || echo "could not remove $TMP_SOURCES" >> "$W/finish.txt"
   sed 's/^/cleanup: /' "$W/finish.txt" >> "$OUT/status.txt"
@@ -295,6 +320,39 @@ if [ "$to_fetch" != 0 ]; then
     { printf 'not enough room once the sources were fetched: %s\n' "$(printf '%s\n' "$short" | sed 1d | tr -s '\n ' ' ')" | tee -a "$OUT/status.txt" >&2; exit 1; }
 fi
 
+starts() { local v; v=$("$CLI" logs "$C" 2>&1) || return 1; printf '%s\n' "$v" | awk '/^grove: git on / { n++ } END { print n + 0 }'; }
+fresh_instance() {
+  local before n t i
+  if ! { t=$(now) && before=$(starts); }; then echo "could not read the clock or $C's log"; return 1; fi
+  "$CLI" stop -t 30 "$C" >/dev/null 2>&1 || { echo "could not stop $C"; return 1; }
+  find "$FRESH" -mindepth 1 -delete || { echo "could not empty $FRESH"; return 1; }
+  "$CLI" start "$C" >/dev/null 2>&1 || { echo "could not start $C"; return 1; }
+  for ((i = 0; i < 180; i++)); do
+    if n=$(starts) && [ "$n" -gt "$before" ] && curl -s -o /dev/null "http://127.0.0.1:$P/" && probe=$(api bench-probe exists) && [ "$probe" = false ]; then
+      elapsed "$t"; return
+    fi
+    pause 1
+  done
+  echo "$C did not answer within 180 s of its start"; return 1
+}
+reading() { local v; if v=$("$@" 2>/dev/null) && num "$v" >/dev/null; then echo "$v MiB"; else echo missing; fi; }
+RAN=
+begin_part() {
+  local part=$1 how ms kib anon g e
+  if [ -n "$FRESH" ]; then
+    echo "== $part: restarting $C with its data emptied"
+    ms=$(fresh_instance) || { echo "$part not run: no fresh instance: $ms" | tee -a "$OUT/parts.txt" "$OUT/status.txt" >&2; return 1; }
+    how="a fresh instance: $C restarted with its data ($FRESH) emptied, answering $(( (ms + 999) / 1000 )) s after it was stopped"
+  else
+    if kib=$(data_kib); then kib="$kib KiB"; else kib=missing; echo "missing: $part: grove's data at the start" >> "$OUT/status.txt"; fi
+    if [ -z "$RAN" ]; then how="the instance as it stood before this run, holding $kib of grove's data"
+    else how="the instance as it stood, after this run's$RAN, holding $kib of grove's data"; fi
+  fi
+  anon=$(reading anon_mib "$C"); g=$(reading grove_rss); e=$(reading engine_rss)
+  [ "$anon" != missing ] && [ "$g" != missing ] && [ "$e" != missing ] || echo "missing: $part: memory at the start" >> "$OUT/status.txt"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$part" "$how" "$anon" "$g" "$e" >> "$OUT/starts.tsv"
+  RAN="$RAN $part"
+}
 part_done() {
   local part=$1 rc=$2
   if [ "$rc" = 0 ] && [ -f "$OUT/$part/table.md" ]; then echo "$part ok" >> "$OUT/parts.txt"; return; fi
@@ -302,6 +360,7 @@ part_done() {
 }
 run_perf() {
   local part=$1 repo=$2 branch=$3 rc; shift 3
+  begin_part "$part" || return 0
   echo "== $part"
   env "$@" GROVE_CONTAINER="$C" GROVE_PORT="$P" GIT_CONTAINER="$GC" IDLE="$PERF_IDLE" PERF_REPO="$repo" PERF_BRANCH="$branch" PERF_OUT="$OUT/$part" \
     "$HERE/perf.sh" measure > "$OUT/$part.log" 2>&1; rc=$?
@@ -310,6 +369,7 @@ run_perf() {
 }
 run_sessions() {
   local rc
+  begin_part "$1" || return 0
   echo "== $1"
   env GROVE_CONTAINER="$C" GROVE_PORT="$P" IDLE="$SESS_IDLE" OP_TIMEOUT="${USER_OP_TIMEOUT:-900}" SESSIONS="$SESSIONS" AT_ONCE="$AT_ONCE" COMMITS="$COMMITS" \
     FORKS="$FORKS" FORK_WRITES="$FORK_WRITES" FORK_AT_ONCE="$FORK_AT_ONCE" PERF_REPO="$EXPRESS_SRC" PERF_BRANCH="$EXPRESS_BRANCH" SESS_OUT="$OUT/$1" \

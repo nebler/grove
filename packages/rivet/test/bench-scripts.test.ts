@@ -15,8 +15,11 @@ const FAKE_CLI = `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
   "container inspect grove-perf-git") [ -z "$FAKE_NO_GIT" ]; exit ;;
+  *".Destination"*) echo "$FAKE_DATA_MOUNT"; exit 0 ;;
+  "stop "*) exit 0 ;;
+  "start "*) echo start >> "$FAKE_STATE.starts"; exit 0 ;;
   "container inspect "*|"image inspect "*) exit 0 ;;
-  "logs "*) [ -z "$FAKE_LOGS_DOWN" ] || exit 1; [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
+  "logs "*) [ -z "$FAKE_LOGS_DOWN" ] || exit 1; echo "grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git"; sed 's|.*|grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git|' "$FAKE_STATE.starts" 2>/dev/null; [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
   "rm -f "*|"rmi -f "*) [ -z "$FAKE_RM_FAILS" ]; exit ;;
   *" exists") for a; do ns=$last; last=$a; done; if grep -qx "$ns" "$FAKE_STATE.ns" 2>/dev/null; then echo true; else echo false; fi; exit "\${FAKE_EXISTS_STATUS:-0}" ;;
   *"api.ts "*" create "*|*"api.ts "*" fork "*) echo '{ "token": "secret-api-token", "forkMs": 5 }'; exit "\${FAKE_API_STATUS:-0}" ;;
@@ -41,6 +44,8 @@ case "$*" in
   *" sampler /tmp/grove-bench-sampling-"*) [ -n "$FAKE_NO_SAMPLES" ] || echo "\${FAKE_ANON-100}"; [ -z "$FAKE_SAMPLER_FAILS" ] || exit 1; exit 0 ;;
   *"cat /proc/meminfo"*) [ -n "\${FAKE_MEM_AVAILABLE-99999}" ] || exit 1; echo "MemAvailable: $((\${FAKE_MEM_AVAILABLE-99999} * 1024)) kB"; exit 0 ;;
   *"cat /sys/fs/cgroup/memory.max"*) m=\${FAKE_MEM_MAX:-max}; [ "$m" = max ] && echo max || echo $((m * 1048576)); exit 0 ;;
+  *"du -sb /root/.rivetkit"*) echo "\${FAKE_DATA_BYTES-1048576} /root/.rivetkit"; exit 0 ;;
+  *VmRSS*) echo "\${FAKE_RSS-50}"; exit 0 ;;
   *"cat /sys/fs/cgroup/memory.stat"*) [ -z "\${FAKE_ANON-100}" ] || echo "anon $((\${FAKE_ANON-100} * 1048576))"; exit 0 ;;
   *"df -Pk /root/.rivetkit"*) d=\${FAKE_DISK-999999 999999}; [ -n "$d" ] || exit 1; echo "Filesystem 1024-blocks Used Available Capacity Mounted"; echo "data $((\${d% *} * 1024)) 0 $((\${d#* } * 1024)) 50% /root/.rivetkit"; exit 0 ;;
 esac
@@ -152,6 +157,67 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(status, 1);
     assert.deepEqual(removals(calls), []);
     assert.match(readFileSync(join(out, "summary.md"), "utf8"), /The run failed; its figures are partial:\n\n- sessions failed \(exit 1\)/);
+  });
+
+  it("bench.sh given grove's data restarts grove with that data emptied before each part, and each part's section says so with its memory at the start", async () => {
+    const data = join(dir, "fresh-data");
+    const out = join(dir, "fresh-out");
+
+    mkdirSync(data, { recursive: true });
+    writeFileSync(join(data, "left.db"), "x");
+
+    const { calls } = await run("bench.sh", ["sessions", "forks"], {
+      EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, SESSIONS: "1", COMMITS: "1", FORKS: "1", FORK_WRITES: "0", IDLE: "0", BENCH_FRESH_DATA: data, FAKE_DATA_MOUNT: data,
+    });
+    const order = calls.filter((c) => /^(stop|start) |many\.ts create /.test(c)).map((c) => c.replace(/.*many\.ts create (churn|forks)-.*/, "create $1"));
+    const summary = readFileSync(join(out, "summary.md"), "utf8");
+    const started = (part: string) => new RegExp(`## ${part}\\n\\nStarted on a fresh instance: grove-qs restarted with its data \\(${data}\\) emptied, answering [0-9]+ s after it was stopped\\. At the start: container anon 100 MiB, grove process RSS 50 MiB, engine process RSS 50 MiB\\.\\n`);
+
+    assert.deepEqual(order, ["stop -t 30 grove-qs", "start grove-qs", "create churn", "stop -t 30 grove-qs", "start grove-qs", "create forks"]);
+    assert.equal(existsSync(join(data, "left.db")), false);
+    assert.match(summary, started("sessions"));
+    assert.match(summary, started("forks"));
+  });
+
+  it("bench.sh refuses to empty a directory that is not the container's data, before it stops or writes anything", async () => {
+    const data = join(dir, "not-the-data");
+    const out = join(dir, "not-the-data-out");
+
+    mkdirSync(data, { recursive: true });
+    writeFileSync(join(data, "keep.db"), "x");
+
+    const { status, stderr, calls } = await run("bench.sh", ["sessions"], { EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, BENCH_FRESH_DATA: data, FAKE_DATA_MOUNT: join(dir, "src") });
+
+    assert.equal(status, 2);
+    assert.match(stderr, /is not grove-qs's data \(its \/root\/\.rivetkit is .*\/src\); bench\.sh empties only the data of the container it restarts/);
+    assert.deepEqual(calls.filter((c) => /^(stop|start) /.test(c)), []);
+    assert.equal(existsSync(join(data, "keep.db")), true);
+    assert.equal(existsSync(out), false);
+  });
+
+  it("parts on an instance bench.sh does not own run on it as it stands, and each part's section says what ran before it", async () => {
+    const out = join(dir, "shared-out");
+    const { calls } = await run("bench.sh", ["sessions", "forks"], { EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, SESSIONS: "1", COMMITS: "1", FORKS: "1", FORK_WRITES: "0", IDLE: "0" });
+    const summary = readFileSync(join(out, "summary.md"), "utf8");
+    const memory = "At the start: container anon 100 MiB, grove process RSS 50 MiB, engine process RSS 50 MiB.";
+
+    assert.deepEqual(calls.filter((c) => /^(stop|start) /.test(c)), []);
+    assert.match(summary, new RegExp(`## sessions\\n\\nStarted on the instance as it stood before this run, holding 1024 KiB of grove's data\\. ${memory}\\n`));
+    assert.match(summary, new RegExp(`## forks\\n\\nStarted on the instance as it stood, after this run's sessions, holding 1024 KiB of grove's data\\. ${memory}\\n`));
+  });
+
+  it("the plan counts grove's disk as the largest part's when each part starts fresh, and as their sum when they share an instance, with a minute for each restart", async () => {
+    const data = join(dir, "plan-fresh-data");
+
+    mkdirSync(data, { recursive: true });
+
+    const shared = await run("bench.sh", ["--plan", "sessions", "forks"], { EXPRESS_REPO: join(dir, "src") });
+    const fresh = await run("bench.sh", ["--plan", "sessions", "forks"], { EXPRESS_REPO: join(dir, "src"), BENCH_FRESH_DATA: data, FAKE_DATA_MOUNT: data });
+    const said = (stdout: string) => [/(\d+) MiB beside grove's data/, /about (\d+) minutes/, /^(before each part|the parts run one after another)/m].map((r) => stdout.match(r)?.[1]);
+
+    assert.deepEqual([shared.status, fresh.status], [0, 0]);
+    assert.deepEqual(said(shared.stdout), ["189", "9", "the parts run one after another"]);
+    assert.deepEqual(said(fresh.stdout), ["146", "11", "before each part"]);
   });
 
   it("sessions.sh stopped by TERM after it made a repository deletes that repository, leaves the server empty, and passes no token to the container's command line", async () => {
@@ -301,7 +367,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     assert.equal(status, 0);
     assert.equal(calls.length, 1);
-    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan GROVE_DIR=\/root\/grove-perf GROVE_MEMORY=3g bash -s -- --plan$/);
+    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan GROVE_DIR=\/root\/grove-perf GROVE_MEMORY=3g BENCH_FRESH_DATA=\/root\/grove-perf\/data bash -s -- --plan$/);
     assert.ok(sent.includes(readFileSync(join(ROOT, "scripts", "bench-lib.sh"), "utf8")));
     assert.ok(!sent.includes('. "$HERE/bench-lib.sh"'));
   });
@@ -511,6 +577,7 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
 
     assert.equal(fits.status, 0, fits.stderr);
     assert.ok(fits.stdout.startsWith(`${restart}\nparts: git sessions forks cloudflare\n`), fits.stdout);
+    assert.ok(fits.stdout.includes(`\nbefore each part, grove-perf is stopped, its data in ${target}/data emptied, and started again: each part's figures are its own\n`), fits.stdout);
     assert.match(fits.stdout, /^ {2}a plain git server: container grove-perf-git, and image localhost\/grove-perf-git if it is not there already \(podman\)$/m);
     assert.match(fits.stdout, /^the server has room to build, install and run: 1534 MiB of disk for the build and install, 3072 MiB of memory for their containers$/m);
     assert.match(fits.stdout, /^checks passed; nothing was created; grove's answer and its limits are checked when the run starts, after the restart that sets them$/m);
