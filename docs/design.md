@@ -169,9 +169,9 @@ one module that holds the host's `Sql`; a test fails the build if any other modu
 read's bound is in its signature: `fixed(rows)` for a lookup that can match at most `rows` rows (it
 asks for one more and fails if it comes), `page(rows)` for a page of at most `rows`, both of at most
 4,096 rows and refused if they select a stored body (`z`, other than its `length`); `charged(meter,
-{ rows, bytes | items, used })` for everything a stored body or a stored count sizes, which reserves
-the bound before the statement, appends its `LIMIT`, refuses as a limit a row past it, and keeps what
-`used` says the rows hold; and `write`, which refuses a statement that returns rows. So a read whose
+{ rows, bytes | items, used })` for everything a stored body or a stored count sizes, which charges
+the bound before the statement, writes its `LIMIT`, refuses as a limit a row past it, and gives back
+(`Meter.giveBack`) what `used` says the rows do not hold; and `write`, which refuses a statement that returns rows. So a read whose
 size the stored data chooses cannot be written without naming the meter and the bound it is charged
 before it runs. Where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`),
 its bound is what the meter has left, and it returns a body only if the body fits; a pack's chunks

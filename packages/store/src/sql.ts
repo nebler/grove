@@ -24,12 +24,15 @@ function selectsStoredBytes(query: string): boolean {
 
   return false;
 }
+
 const READS = /^\s*(SELECT|WITH)\b|\bRETURNING\b/i;
 
-function checkFixed(rows: number, query: string): void {
-  if (!(Number.isSafeInteger(rows) && rows >= 0 && rows <= FIXED_READ_ROWS)) throw new RangeError(`a fixed read is of 0 to ${FIXED_READ_ROWS} rows, not ${rows}`);
+function refusedFixed(rows: number, query: string): Promise<never> | undefined {
+  if (!(Number.isSafeInteger(rows) && rows >= 0 && rows <= FIXED_READ_ROWS)) return Promise.reject(new RangeError(`a fixed read is of 0 to ${FIXED_READ_ROWS} rows, not ${rows}`));
 
-  if (selectsStoredBytes(query)) throw new RangeError(`a fixed read selects stored bytes, which only a charged read may: ${query.slice(0, 120)}`);
+  if (selectsStoredBytes(query)) return Promise.reject(new RangeError(`a fixed read selects stored bytes, which only a charged read may: ${query.slice(0, 120)}`));
+
+  return undefined;
 }
 
 export class Gate {
@@ -39,45 +42,43 @@ export class Gate {
     this.#sql = sql;
   }
 
-  async fixed<R extends Row>(rows: number, query: string, ...params: SqlValue[]): Promise<R[]> {
-    checkFixed(rows, query);
+  fixed<R extends Row>(rows: number, query: string, ...params: SqlValue[]): Promise<R[]> {
+    return refusedFixed(rows, query) ?? this.#limited<R>(rows + 1, query, params).then((out) => {
+      if (out.length > rows) throw new Error(`a statement bounded by ${rows} rows returned more: ${query.slice(0, 120)}`);
 
-    const out = await this.#limited<R>(rows + 1, query, params);
-
-    if (out.length > rows) throw new Error(`a statement bounded by ${rows} rows returned more: ${query.slice(0, 120)}`);
-
-    return out;
+      return out;
+    });
   }
 
-  async page<R extends Row>(rows: number, query: string, ...params: SqlValue[]): Promise<R[]> {
-    checkFixed(rows, query);
-
-    return this.#limited<R>(rows, query, params);
+  page<R extends Row>(rows: number, query: string, ...params: SqlValue[]): Promise<R[]> {
+    return refusedFixed(rows, query) ?? this.#limited<R>(rows, query, params);
   }
 
-  async charged<R extends Row>(meter: Meter, bound: Bound<R>, query: string, ...params: SqlValue[]): Promise<R[]> {
-    if (!(Number.isSafeInteger(bound.rows) && bound.rows >= 0)) throw new RangeError(`a charged read is of a whole number of rows, not ${bound.rows}`);
+  charged<R extends Row>(meter: Meter, bound: Bound<R>, query: string, ...params: SqlValue[]): Promise<R[]> {
+    if (!(Number.isSafeInteger(bound.rows) && bound.rows >= 0)) return Promise.reject(new RangeError(`a charged read is of a whole number of rows, not ${bound.rows}`));
 
     const counter = "bytes" in bound ? "bytes" : "items";
     const most = "bytes" in bound ? bound.bytes : bound.items;
-    const reserved = meter.reserve(counter, most);
-    let out: R[];
 
-    try {
-      out = await this.#limited<R>(bound.rows + 1, query, params);
-    } catch (e) {
-      reserved.settle(0);
+    if (!meter.take(counter, most)) return Promise.reject(meter.refusal(counter));
+
+    return this.#limited<R>(bound.rows + 1, query, params).then((out) => {
+      if (out.length > bound.rows) {
+        meter.giveBack(counter, most);
+        throw meter.refusal(counter);
+      }
+
+      const used = bound.used ? bound.used(out) : most;
+
+      if (!(used >= 0 && used <= most)) throw new RangeError(`a read charged ${most} ${counter} used ${used}: ${query.slice(0, 120)}`);
+
+      meter.giveBack(counter, most - used);
+
+      return out;
+    }, (e: Error) => {
+      meter.giveBack(counter, most);
       throw e;
-    }
-
-    if (out.length > bound.rows) {
-      reserved.settle(0);
-      meter.refuse(counter);
-    }
-
-    reserved.settle(bound.used ? bound.used(out) : most);
-
-    return out;
+    });
   }
 
   async write(query: string, ...params: SqlValue[]): Promise<void> {
