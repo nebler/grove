@@ -199,7 +199,7 @@ peak_note() {
   local part=$1 name=$2 v m constant
   v=$(get "$part" "$3" "$4") && m=$(mib_of "$v") || return 0
   constant=$(grep -o "$name=[0-9]*" "$HERE/bench-lib.sh" | head -1 | cut -d= -f2)
-  [ -n "$constant" ] && [ "$m" -gt "$constant" ] && echo "note: $part's $3 was $m MiB, above the room check's $name=$constant (scripts/bench-lib.sh)" >&2
+  [ -n "$constant" ] && [ "${m%.*}" -gt "$constant" ] && echo "note: $part's $3 was $m MiB, above the room check's $name=$constant (scripts/bench-lib.sh)" >&2
   return 0
 }
 peak_note git PEAK_EXPRESS "$PUSH_PEAK_GIT" 2

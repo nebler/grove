@@ -34,20 +34,20 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-23T23:52:28Z,
-grove at `bfa49b5`. The parts shared one grove instance in this run, so workerd's memory includes what the earlier parts left.
+One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-24T00:55:31Z,
+grove at `2357560`. Each part started on a fresh instance.
 Medians; workerd's push is 1 run. Written from the run's `summary.md` by `scripts/bench-page.sh`.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| express: whole-repository push | 2.42 s | 0.95 s |
-| express: clone, awake / after 45 s idle | 0.70 s / 0.94 s | 0.64 s |
-| express: 10 clones at once | 3.88 s | 2.96 s |
-| workerd: push | 17.6 s | 8.7 s |
-| workerd: clone, awake / after 45 s idle | 6.6 s / 7.4 s | 6.5 s |
-| workerd: container anon peak during the push | 1495 MiB | 56 MiB |
-| A session's small push, p50 | 245 ms | |
-| Forks a second, 8 at once | 25 | |
+| express: whole-repository push | 2.45 s | 0.97 s |
+| express: clone, awake / after 45 s idle | 0.71 s / 0.99 s | 0.64 s |
+| express: 10 clones at once | 3.90 s | 2.98 s |
+| workerd: push | 17.7 s | 8.8 s |
+| workerd: clone, awake / after 45 s idle | 6.6 s / 7.2 s | 6.5 s |
+| workerd: container anon peak during the push | 935 MiB | 59 MiB |
+| A session's small push, p50 | 239 ms | |
+| Forks a second, 8 at once | 27 | |
 
 workerd's figures need three limits raised for a test run. Cloudflare published 27 s for workerd's push, 8 s for its clone and
 a 40 MB memory peak of unpublished scope. [docs/benchmarks.md](docs/benchmarks.md) gives the whole table, how each part started,
