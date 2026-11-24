@@ -55,7 +55,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
     case "gc":
       return GC_WALK_BYTES + GC_PLAN_BYTES;
     case "commit":
-      return commitReservation({ declared: limits.maxPushBytes, largest: fileLimit(limits.maxFileBytes), newState: EDIT_BYTES }, limits);
+      return commitReservation({ declared: limits.maxPushBytes, staging: 0, largest: fileLimit(limits.maxFileBytes), newState: EDIT_BYTES }, limits);
     case "updateRefs":
       return CHECK_BYTES + limits.maxRefBytes;
     case "clone":
@@ -72,7 +72,7 @@ export function commitReservation(size: CommitSize, limits: Limits): number {
 
   const largest = Math.min(size.largest, fileLimit(limits.maxFileBytes));
 
-  return size.declared + Math.max(limits.maxFileBytes, editBudget(size) + PUSH_BATCH_BYTES + compressing(largest));
+  return size.declared + size.staging + Math.max(limits.maxFileBytes, editBudget(size) + PUSH_BATCH_BYTES + compressing(largest));
 }
 
 export function minBudget(limits: Limits): number {

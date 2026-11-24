@@ -241,8 +241,13 @@ after it what the chunk did not hold (a pack's last chunk is short), so a chunk 
 and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
 Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
 cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
-caller a copy, so a caller that edits what it was given changes no later read. The other way, the
-store copies nothing a caller hands in, but stores no id and bytes from two readings of it: a
+caller a copy, so a caller that edits what it was given changes no later read. The other way, a commit
+reads its caller's object once, as `commit` is called and before it awaits anything (`staged`: the
+branch, the expected tip, the message, the author, and each path with its content: a string, or the
+bytes with their length as they were then, 128 bytes a path reserved for it, `STAGED_FILE_BYTES`),
+and everything after (the limits, the count, the reservation, the edit, the hashing and the storing)
+works from that snapshot alone. It copies no bytes, and stores no id and bytes from two readings of
+them: it refuses bytes whose length is not the one it took where it hashes them; a
 commit hashes a file to count it, then hashes it again in the same synchronous step as it compresses
 it to store it, and refuses the commit if the two ids differ (its caller changed the bytes in between);
 a push's piece of body, which the core has just read, is copied whole into the pack's blocks before

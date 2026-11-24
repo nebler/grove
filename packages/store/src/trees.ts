@@ -1,6 +1,5 @@
-import { types } from "node:util";
 import type { Db } from "./db.js";
-import { LimitError } from "./errors.js";
+import { InputError, LimitError } from "./errors.js";
 import { hashObject } from "./format/addon.js";
 import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, deflateBound } from "./limits.js";
 import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
@@ -49,9 +48,15 @@ function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir, edit: Meter
   dir.entries.set(name, e);
 }
 
-export type Content = string | Uint8Array;
+export type Content = { text: string } | { bytes: Uint8Array; length: number };
 
-const bytesOf = (c: Content) => (types.isUint8Array(c) && !types.isSharedArrayBuffer(c.buffer) ? c : Buffer.from(c));
+function bytesOf(c: Content): Uint8Array {
+  if ("text" in c) return Buffer.from(c.text);
+
+  if (c.bytes.length !== c.length) throw new InputError(`a file's ${c.length} bytes changed while it was committed, to ${c.bytes.length}: the commit is refused`);
+
+  return c.bytes;
+}
 
 async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, edit: Meter) {
   const parts = path.split("/");

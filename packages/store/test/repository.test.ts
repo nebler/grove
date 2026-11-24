@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { checkWritesDoNotOverlapChanges } from "../src/commit.js";
+import { type CommitInput, checkWritesDoNotOverlapChanges, staged } from "../src/commit.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
@@ -9,6 +9,8 @@ import { unlimited } from "../src/seams.js";
 import { Git } from "./oracle.js";
 import { memorySql, spied } from "./sqlite.js";
 import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
+
+const filesOf = (changes: CommitInput["changes"]) => staged({ changes, message: "m" }).files;
 
 describe("Repository: files", () => {
   it("accepts branch names and refuses other full refs for init and commit", async () => {
@@ -93,7 +95,7 @@ describe("Repository: files", () => {
     };
 
     try {
-      checkWritesDoNotOverlapChanges(changes);
+      checkWritesDoNotOverlapChanges(filesOf(changes));
     } finally {
       String.prototype.startsWith = startsWith;
     }
@@ -101,10 +103,10 @@ describe("Repository: files", () => {
     assert.ok(compared < 4 * 200_000, `${compared} comparisons`);
 
     for (const paths of [["a", "a.txt", "a/b"], ["a/b/c", "a.b", "a"], ["x/y", "x/y/z"]]) {
-      assert.throws(() => checkWritesDoNotOverlapChanges(Object.fromEntries(paths.map((p) => [p, "x"]))), /can't be a file and a directory/, paths.join(" "));
+      assert.throws(() => checkWritesDoNotOverlapChanges(filesOf(Object.fromEntries(paths.map((p) => [p, "x"])))), /can't be a file and a directory/, paths.join(" "));
     }
 
-    checkWritesDoNotOverlapChanges({ "a/b": null, a: "x", "a.txt": "x" });
+    checkWritesDoNotOverlapChanges(filesOf({ "a/b": null, a: "x", "a.txt": "x" }));
   });
 
   it("refuses every write when read-only", async () => {

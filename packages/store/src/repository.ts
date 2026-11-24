@@ -1,6 +1,6 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
 import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, commitReservation, editBudget, worstCase } from "./admission.js";
-import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
+import { type CommitInput, checkCommit, staged, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
 import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
@@ -243,7 +243,9 @@ export class Repository {
     return this.#request(callMeter(), (d) => filePaths(d, ref, dir));
   }
 
-  async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
+  async commit(input: CommitInput): Promise<{ commit: string; moved: RefChange }> {
+    const c = staged(input);
+
     if (c.branch !== undefined) checkRef(c.branch);
 
     const size = checkCommit(c, this.limits);

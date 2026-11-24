@@ -4,6 +4,7 @@ import { chmodSync } from "node:fs";
 import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import type { CommitInput } from "../src/commit.js";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon, hashObject } from "../src/format/addon.js";
 import { TREE_MODE, encodeTree, parseCommit } from "../src/format/objects.js";
@@ -343,6 +344,43 @@ describe("writes", () => {
     assert.equal(text(await repo.read("main", "d7/f997")), "997");
   });
 
+  it("a commit reads its caller's input once, when it is called: a value replaced, a key added or removed, a string replaced by bytes, a getter's second answer and a later author change none of what lands", async () => {
+    const repo = await newRepo();
+    let asked = 0;
+    const author = { name: "first", email: "first@grove" };
+    const changes: CommitInput["changes"] = { f: "x", h: "kept" };
+
+    Object.defineProperty(changes, "g", { enumerable: true, get: () => (asked++ ? "second" : "first") });
+
+    const c = { changes, message: "as called", author };
+    const pending = repo.commit(c);
+
+    changes.f = Buffer.alloc(33 << 20);
+    changes.late = "added";
+    delete changes.h;
+    author.name = "changed";
+    c.message = "changed";
+
+    const { commit } = await pending;
+    const files = await Promise.all(["f", "g", "h", "late"].map(async (p) => text(await repo.read("main", p))));
+    const info = await repo.readCommit(commit);
+
+    assert.deepEqual([files, asked, info?.message, info?.author.split(" <")[0]], [["x", "first", "kept", null], 1, "as called\n", "first"]);
+  });
+
+  it("bytes whose length changes after the call are refused where they are hashed: a resizable buffer grown past the per-file limit lands nothing", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const grown = new ArrayBuffer(8, { maxByteLength: 34 << 20 });
+    const before = await repo.metrics();
+    const pending = repo.commit({ changes: { f: new Uint8Array(grown), "d/x": "y" }, message: "grown" });
+
+    grown.resize(33 << 20);
+
+    await assert.rejects(pending, /changed while it was committed/);
+    assert.deepEqual([await repo.metrics(), await repo.resolve("main")], [before, null]);
+  });
+
   it("a buffer its caller changes while the commit runs is never stored under another body's id: the commit is refused, nothing lands, and git clones the repository", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
@@ -374,7 +412,7 @@ describe("writes", () => {
     const statements: string[] = [];
     const d = dbOf(spied(sql, (q) => void statements.push(q)));
 
-    await assert.rejects(editTree(d, root, [["d/y", "new"]], meterOf({ bytes: 0 })), LimitError);
+    await assert.rejects(editTree(d, root, [["d/y", { text: "new" }]], meterOf({ bytes: 0 })), LimitError);
     assert.deepEqual(statements, []);
   });
 
