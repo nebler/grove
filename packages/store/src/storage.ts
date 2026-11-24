@@ -1,5 +1,5 @@
-import { READ_BATCH_IDS } from "./limits.js";
-import { type Body, Db, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
+import { OBJECT_INSERT_ROWS, PUSH_BATCH_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { type Body, Db, type NewObject, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
 import { OID_HEX_BYTES, type ObjectType } from "./format/objects.js";
 import type { StoredObject } from "./format/pack.js";
@@ -72,12 +72,35 @@ export type ObjectRow = { oid: string; type: ObjectType; size: number; compresse
 
 export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.compressedHex, "hex") });
 
-export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Promise<string> {
-  const oid = hashObject(type, data);
+export class ObjectBatch {
+  readonly #tx: Tx;
+  #rows: NewObject[] = [];
+  #bytes = 0;
 
-  await tx.putObjects([{ o: { oid, type, size: data.length, z: compress(data) } }]);
+  constructor(tx: Tx) {
+    this.#tx = tx;
+  }
 
-  return oid;
+  async put(type: ObjectType, data: Uint8Array): Promise<string> {
+    const oid = hashObject(type, data);
+    const z = compress(data);
+
+    if (this.#rows.length === OBJECT_INSERT_ROWS || (this.#rows.length && this.#bytes + z.length > PUSH_BATCH_BYTES)) await this.flush();
+
+    this.#rows.push({ o: { oid, type, size: data.length, z } });
+    this.#bytes += z.length;
+
+    return oid;
+  }
+
+  async flush(): Promise<void> {
+    const rows = this.#rows;
+
+    this.#rows = [];
+    this.#bytes = 0;
+
+    if (rows.length) await this.#tx.putObjects(rows);
+  }
 }
 
 export function walkBody(object: Body): WalkBody {

@@ -601,8 +601,10 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 
 Whole-object reads test the stored size before inflating the body.
 
-File-API inserts use at most 800 parameters per statement to stay within SQLite's historical
-999-parameter limit; a push's index rows go in as one JSON parameter of 2,000 rows, and its chunks
+A file-API commit writes its objects in batches of at most 200 (`OBJECT_INSERT_ROWS`, 800 parameters, within
+SQLite's historical 999-parameter limit) and 8 MiB compressed (`PUSH_BATCH_BYTES`, or one larger object
+alone): a statement quarantining their ids as one JSON parameter, and one inserting their bodies as bound
+parameters, as a push writes its index rows and its chunks; a push's index rows go in as one JSON parameter of 2,000 rows, and its chunks
 32 to a statement (96 parameters, 8 MiB). Ref conflict checks pass up to roughly 2,000 parent paths to `json_each`
 as one parameter so long ref names fit under the same SQLite limit. Push and GC write batches keep ordinary transactions under Rivet's
 128 MiB limit on changed pages.
@@ -683,8 +685,8 @@ reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 Mi
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
 `GC_WALK_BYTES + GC_PLAN_BYTES` (512 MiB), within which a repack's blocks being written (16 MiB) and
-one run of entries read (8 MiB) fit, since the walk is closed by then; file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
-(128 MiB); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
+one run of entries read (8 MiB) fit, since the walk is closed by then; file-API `commit` reserves `maxPushBytes + PUSH_BATCH_BYTES + CHECK_BYTES`
+(136 MiB: its input, the batch of compressed objects it holds before an insert, and its check); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
 `Admission` before taking the repository lock for the reserved work and releases the lock first.
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.

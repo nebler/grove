@@ -446,8 +446,8 @@ describe("test-only limits read at start", () => {
   it("reserve what Cloudflare's limits reserve unless set, and more for workerd's: a push 293,061,248 bytes or 320,261,248", () => {
     const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "commit", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
 
-    assert.deepEqual(reserved({}), [293_061_248, 360_170_112, 134_217_728, 645_382_784]);
-    assert.deepEqual(reserved(RAISED), [320_261_248, 588_696_704, 201_326_592, 873_909_376]);
+    assert.deepEqual(reserved({}), [293_061_248, 360_170_112, 142_606_336, 645_382_784]);
+    assert.deepEqual(reserved(RAISED), [320_261_248, 588_696_704, 209_715_200, 873_909_376]);
   });
 
   it("reach the repository a request opens", async () => {

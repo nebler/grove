@@ -1,8 +1,9 @@
-import type { Db, Tx } from "./db.js";
+import { types } from "node:util";
+import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
 import { type PathKey, treeEntries } from "./files.js";
-import { putObject } from "./storage.js";
+import type { ObjectBatch } from "./storage.js";
 
 async function readTree(d: Db, oid: string): Promise<Map<PathKey, RawEntry>> {
   const out = new Map<PathKey, RawEntry>();
@@ -23,6 +24,8 @@ async function openDir(d: Db, oid: string): Promise<Dir> {
 }
 
 export type Content = string | Uint8Array;
+
+const bytesOf = (c: Content) => (types.isUint8Array(c) && !types.isSharedArrayBuffer(c.buffer) ? c : Buffer.from(c));
 
 async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, blob: (c: Content) => Promise<string>) {
   const parts = path.split("/");
@@ -51,11 +54,11 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
   else dir.entries.set(name, { mode, name: Buffer.from(name, "latin1"), oid: await blob(content) });
 }
 
-async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
+async function writeDir(batch: ObjectBatch, dir: Dir, max: number): Promise<string | null> {
   const entries: RawEntry[] = [];
 
   for (const [name, e] of dir.entries) {
-    const oid = isDir(e) ? await writeDir(d, e, max) : null;
+    const oid = isDir(e) ? await writeDir(batch, e, max) : null;
 
     if (!isDir(e)) entries.push(e);
     else if (oid !== null) entries.push({ mode: TREE_MODE, name: Buffer.from(name, "latin1"), oid });
@@ -67,15 +70,15 @@ async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
 
   if (tree.length > max) throw new LimitError(`a directory's tree of ${entries.length} entries is over the limit of ${max / 2 ** 20} MiB per object`);
 
-  return putObject(d, "tree", tree);
+  return batch.put("tree", tree);
 }
 
-export async function editTree(d: Tx, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number): Promise<string> {
+export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], batch: ObjectBatch, max: number): Promise<string> {
   const dir = root === null ? { entries: new Map() } : await openDir(d, root);
 
-  for (const [path, content] of changes) await applyChange(d, dir, path, content, blob);
+  for (const [path, content] of changes) await applyChange(d, dir, path, content, (c) => batch.put("blob", bytesOf(c)));
 
-  return (await writeDir(d, dir, max)) ?? putObject(d, "tree", encodeTree([]));
+  return (await writeDir(batch, dir, max)) ?? batch.put("tree", encodeTree([]));
 }
 
 export interface PathChange {

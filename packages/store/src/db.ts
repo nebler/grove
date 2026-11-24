@@ -653,6 +653,8 @@ export async function insertParentRows(execute: (query: string, ...params: SqlVa
   if (rows.length) await execute(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
 }
 
+const IN_LIVE_PACK = (oid: string) => `SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(${oid})`;
+
 export interface NewObject {
   o: StoredObject;
 }
@@ -672,31 +674,11 @@ export class Tx extends Db {
 
   async putObjects(rows: NewObject[]): Promise<void> {
     for (const part of chunks(rows, OBJECT_INSERT_ROWS)) {
-      const oids = part.map((r) => r.o.oid);
+      await this.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)
+        WHERE value NOT IN (SELECT oid FROM objects) AND NOT EXISTS (${IN_LIVE_PACK("value")})`, JSON.stringify(part.map((r) => r.o.oid)));
 
-      const packed = await this.#inLivePacks(oids);
-      const fresh = part.filter(({ o }) => !packed.has(o.oid));
-
-      await this.#quarantineNewObjects(oids);
-
-      if (fresh.length) {
-        await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${fresh.map(() => "(?, ?, ?, ?)").join(",")}`,
-          ...fresh.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
-      }
-
+      await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) SELECT column1, column2, column3, column4 FROM (VALUES ${part.map(() => "(?, ?, ?, ?)").join(",")})
+        WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`, ...part.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
     }
-  }
-
-  async #inLivePacks(oids: string[]): Promise<Set<string>> {
-    const rows = await this.all<{ oid: string }>(`SELECT DISTINCT lower(hex(l.oid)) AS oid FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'
-      WHERE l.oid IN (SELECT unhex(value) FROM json_each(?))`, JSON.stringify(oids));
-
-    return new Set(rows.map((r) => r.oid));
-  }
-
-  async #quarantineNewObjects(oids: string[]): Promise<void> {
-    await this.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT column1 FROM (VALUES ${oids.map(() => "(?)").join(",")})
-      WHERE column1 NOT IN (SELECT oid FROM objects)
-      AND NOT EXISTS (SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(column1))`, ...oids);
   }
 }

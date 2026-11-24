@@ -1,12 +1,11 @@
 import { MAX_FILE_BYTES, MAX_PATH_BYTES } from "./limits.js";
-import { types } from "node:util";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit, isOid } from "./format/objects.js";
 import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
-import { markGcNeeded, putObject } from "./storage.js";
+import { ObjectBatch, markGcNeeded } from "./storage.js";
 import { type Content, editTree } from "./trees.js";
 
 export interface Person {
@@ -134,7 +133,8 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", types.isUint8Array(content) && !types.isSharedArrayBuffer(content.buffer) ? content : Buffer.from(content)), max);
+  const batch = new ObjectBatch(tx);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, batch, max);
   const who = c.author ?? GROVE;
 
   const commit: Commit = {
@@ -149,7 +149,10 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
 
   if (body.length > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
 
-  const oid = await putObject(tx, "commit", body);
+  const oid = await batch.put("commit", body);
+
+  await batch.flush();
+
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
   if (result?.ok) return { commit: oid, moved: result.change };

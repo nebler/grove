@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { Session } from "node:inspector/promises";
 import { join } from "node:path";
@@ -320,6 +321,24 @@ describe("writes", () => {
     } finally {
       git.remove();
     }
+  });
+
+  it("a commit writes its objects in batches of at most 200 and 8 MiB: 1,012 objects in 6 inserts, three files of 5 MiB that do not compress and their tree and commit in 3", async () => {
+    let inserts = 0;
+    const repo = await newRepo(spied(memorySql(), (q) => void (q.startsWith("INSERT OR IGNORE INTO objects") && inserts++)));
+    const many = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`d${i % 10}/f${i}`, String(i)]));
+    const large = { a: randomBytes(5 << 20), b: randomBytes(5 << 20), c: randomBytes(5 << 20) };
+    const counted: number[] = [];
+
+    for (const changes of [many, large]) {
+      inserts = 0;
+      await repo.commit({ changes, message: "batched" });
+      counted.push(inserts);
+    }
+
+    assert.deepEqual(counted, [6, 3]);
+    assert.ok(large.c.equals((await repo.read("main", "c")) ?? Buffer.alloc(0)));
+    assert.equal(text(await repo.read("main", "d7/f997")), "997");
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {
