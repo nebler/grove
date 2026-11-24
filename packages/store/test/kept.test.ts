@@ -18,12 +18,20 @@ const ALLOWED = {
   "statements.ts#SCHEMA_STATEMENTS": "the names of the schema's statements, a constant",
 } satisfies Record<string, string>;
 
-function grows(c: Compiled, t: ts.Type): boolean {
+function grows(c: Compiled, t: ts.Type, seen = new Set<ts.Type>()): boolean {
   if (t.flags & ts.TypeFlags.Any) return true;
 
-  if (t.isUnion()) return t.types.some((u) => grows(c, u));
+  if (seen.has(t)) return false;
 
-  return (c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(t.getSymbol()?.name ?? "");
+  seen.add(t);
+
+  if (t.isUnion() || t.isIntersection()) return t.types.some((u) => grows(c, u, seen));
+
+  if ((c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(t.getSymbol()?.name ?? "")) return true;
+
+  const record = ((t.getSymbol()?.flags ?? 0) & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) !== 0 && t.getCallSignatures().length === 0;
+
+  return record && c.checker.getPropertiesOfType(t).some((p) => grows(c, c.checker.getTypeOfSymbol(p), seen));
 }
 
 function unkept(c: Compiled): string[] {
@@ -56,7 +64,7 @@ describe("what the store keeps past a call grows only through a charge", () => {
     });
   });
 
-  it("planted class fields and module-level values are found by their type, however they are made: Array<string>(), an array assigned in the constructor, a Map a function makes, a nonempty array", () => {
+  it("planted class fields and module-level values are found by their type, however they are made: Array<string>(), an array assigned in the constructor, a Map a function makes, a nonempty array, a Map or Set inside a record", () => {
     const text = [
       "const makeMap = () => new Map<string, Buffer>();",
       "export const held = makeMap();",
@@ -67,10 +75,11 @@ describe("what the store keeps past a call grows only through a charge", () => {
       "  constructor() {",
       "    this.later = [];",
       "  }",
+      "  readonly #plan = { rows: new Map<string, string>(), inner: { ids: new Set<string>() } };",
       "}",
     ].join("\n");
 
-    assert.deepEqual(unkept(compiled([{ path: "planted.ts", text }])).filter((k) => k.startsWith("planted.ts")).sort(), ["planted.ts#held", "planted.ts#later", "planted.ts#list", "planted.ts#named"]);
+    assert.deepEqual(unkept(compiled([{ path: "planted.ts", text }])).filter((k) => k.startsWith("planted.ts")).sort(), ["planted.ts#held", "planted.ts#later", "planted.ts#list", "planted.ts#named", "planted.ts#plan"]);
   });
 });
 
