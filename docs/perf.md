@@ -9,6 +9,62 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Five gaps of the store closed, and the format benchmarks against stored packs (2026-11-24, this Mac only)
+
+An Apple M4 Pro, Node v24.22.0, the release addon, with other work on the Mac (load 3.5 to 9).
+
+**A commit's objects in batches** (`bench:workspace`, five runs before at `ef6ca0c` and five after at
+`94c74c4`; each figure the median of the five runs' own medians, the runs' range after it):
+
+| | before | after |
+|---|---|---|
+| commit a first tree of 10,000 files, 79.2 MiB | 1,457 ms (1,440 to 1,660) | 1,114 ms (1,054 to 1,264) |
+| a commit of 1 to 5 files, all 1,000 | 4.16 ms (4.05 to 4.62) | 3.98 ms (3.57 to 4.70) |
+| statements: a first tree of 10,000 files (a probe in `node:sqlite` memory) | 31,726, 21,108 of them inserts | 173, 108 of them inserts |
+| statements: a commit of 3 files on 10,000 | 61, 26 of them inserts | 27, 4 of them inserts |
+
+A small commit's time did not move beyond the runs' spread here, where a statement costs microseconds;
+on Rivet, where one costs about 0.2 ms (rivet-notes.md, entry 9), 34 fewer are about 7 ms a commit, and
+31,553 fewer about 6 s for the first tree (estimated from that cost, not measured on Rivet). The row of
+`bench:workspace` that committed 60,000 files under Artifacts' limits now reports the commit refused
+before a statement runs (60,102 objects over 50,000), in 160 ms.
+
+**`log` with an offset**: 50 commits at offset 500 of 1,000 file-API commits, in `node:sqlite` memory,
+20 calls: 552 statements and 10.6 ms a call before (`94c74c4`), 53 statements and 1.5 ms after
+(`5761c0b`).
+
+**A cold read through 1,000 small pushes** (`bench:repack pushes 1000`, one run each, the median of 30
+cold reads): before gc, refused ("the request inflates to over 64 MiB") before (`5761c0b`); 74.9 ms
+and 2,092 statements after (`44fefa1`). After gc joined the packs, 15.96 ms and 87 statements before,
+15.73 ms and 88 after (a lookup of the pack's length, once a pack).
+
+**The format benchmarks** at `44fefa1`, three runs each, against the figures of 2026-11-20 below, when
+pushes were stored as loose objects. None finished before `4b83525`: the tests' SQLite copied a stored
+database's tables but not its indexes, so with no `located_oid` index every lookup of a packed object
+scanned the 152,000 rows of `located` (2,000 of the walk's statements took 49 s). That was the
+benchmarks' setup, not the walks. `check-bench.ts` also held nothing as the push's own (it read the
+`objects` table, which pushes no longer write) and checked every body from the stored pack; it now
+holds the stored pack's bodies, in quarantine, as a push does.
+
+| | 2026-11-20 (loose) | 2026-11-24 (packs) |
+|---|---|---|
+| `bench-walk.sh`: time, statements | 1,494 to 1,514 ms, 100,001 | 3,533 to 3,632 ms, 50,031 |
+| walk: peak RSS, held at the last statement, the walk's own bytes | 215.5 to 216.5 MiB, 0.2 MiB, 1.37 MiB | 341.5 to 356.9 MiB, 23.7 MiB, 1.37 MiB |
+| `bench-select.sh` clone: time, held, own bytes | 1,035 to 1,085 ms, 0.5 to 0.7 MiB, 13.25 MiB | 1,914 to 1,949 ms, 33.4 MiB, 13.25 MiB |
+| `bench-select.sh` fetch: time, held, own bytes | 7 ms, -0.3 to 0.1 MiB, 0.04 MiB | 15 to 16 ms, 0.5 to 0.7 MiB, 0.04 MiB |
+| `bench-gc.sh`: time, held, own bytes | 2,926 to 2,939 ms, 0.0 MiB, 5.89 MiB | 8,080 to 8,167 ms, 23.4 MiB, 5.89 MiB |
+| `bench-check.sh`: time, held, own bytes | 263 to 274 ms (156 to 169 batched, Node 23.10), 3.5 to 3.7 MiB, 6.29 MiB (6.03 batched) | 304 to 306 ms, 3.7 MiB, 6.03 MiB |
+
+The walks' own bytes did not change, and the walk makes half the statements it did: bodies now come
+from the chunks a read keeps. Its time is the lookups: 50,000 of them took 2.6 s of the 3.7, 49 µs
+each, of which `node:sqlite` compiling the larger lookup of a packed object took 40 (9 µs prepared once,
+49 prepared each call, as the tests' adapter does). gc's 8.3 s is half statements (the same lookups,
+50,003 of them 3.0 s) and half resolving the pushed trees' deltas, which loose objects never needed; in
+its profile `Lru.put` (`packs.ts`) took 10% of the CPU, not looked into further. What the runs hold
+after them grew by 23 to 33 MiB for the walk, the select and gc; not measured further (a read keeps at
+most 16 MiB of chunks and objects, `PackCache`, which may be part of it). gc's held figure is taken at
+its first page of `objects`, which a store of packs leaves empty.
+
 ## Step 3 of the storage redesign: the streamed push (2026-11-23, this Mac only)
 
 A push is now read as it arrives (`docs/design.md`, "Push"). Measured on this Mac (Apple M4 Pro,

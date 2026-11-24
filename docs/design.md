@@ -808,6 +808,10 @@ or values whose byte count overflows safe integers).
   the packs were joined. Before they are, each level is in a pack of its own, and the same read made
   2,092 statements (75 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
   there).
+- **The file API reads files up to 32 MiB.** A commit writes none larger, but a host whose
+  `maxFileBytes` is larger lets a push store larger ones: they clone and fetch, and `read` refuses them
+  at its 64 MiB. A file at 32 MiB reads only while the commit and the trees on its path come to under
+  32 MiB beside it.
 - **An object a push resends is stored again** in that push's pack (git resends what the server's
   refs do not show it has). Reads take one row for it, and clones walk until gc deletes the copy's
   row; its bytes stay until its pack goes.
