@@ -1,5 +1,5 @@
-import { READ_BYTES } from "./limits.js";
-import type { Db } from "./db.js";
+import { READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
+import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
 import { LimitError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
 import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
@@ -27,26 +27,47 @@ function commitInfoCodeUnits(c: Commit): number {
   return c.message.length + c.author.length + c.committer.length + OID_HEX_BYTES * (c.parents.length + 1);
 }
 
+async function skipped(d: Db, from: string, most: number): Promise<{ at: string | null; skipped: number }> {
+  const steps = Math.min(most, SKIP_PAGE_COMMITS, d.meter.left("items"));
+  const line = steps > 0 ? await d.singleParentLine(from, steps) : { oid: from, n: 0 };
+
+  if (line.n > 0) {
+    d.meter.charge("items", line.n);
+
+    return { at: line.oid === ROOT_COMMIT_PARENT ? null : line.oid, skipped: line.n };
+  }
+
+  d.meter.charge("items", 1);
+
+  const c = await readCommitObject(d, from);
+
+  return { at: c?.parents[0] ?? null, skipped: 1 };
+}
+
 export async function log(d: Db, ref: string, limit: number, skip: number): Promise<CommitInfo[]> {
   const out: CommitInfo[] = [];
   let at = await resolve(d, ref);
   let returnedCodeUnits = 0;
 
-  for (let i = 0; at && out.length < limit; i++) {
+  for (let left = skip; at && left > 0; ) {
+    const step = await skipped(d, at, left);
+
+    at = step.at;
+    left -= step.skipped;
+  }
+
+  while (at && out.length < limit) {
     d.meter.charge("items", 1);
 
     const c = await readCommitObject(d, at);
 
     if (!c) break;
 
-    if (i >= skip) {
-      returnedCodeUnits += commitInfoCodeUnits(c);
+    returnedCodeUnits += commitInfoCodeUnits(c);
 
-      if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
+    if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
 
-      out.push(commitInfo(at, c));
-    }
-
+    out.push(commitInfo(at, c));
     at = c.parents[0] ?? null;
   }
 

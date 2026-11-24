@@ -608,6 +608,15 @@ export class Db {
     return rows.map((r) => r.oid);
   }
 
+  async singleParentLine(oid: string, most: number): Promise<{ oid: string; n: number }> {
+    const [end] = await this.#sql.execute<{ oid: string; n: number }>(`WITH RECURSIVE line(oid, n) AS (SELECT ?, 0
+        UNION ALL SELECT p.parent, l.n + 1 FROM line l JOIN parents p ON p.oid = l.oid
+        WHERE l.n < ? AND NOT EXISTS (SELECT 1 FROM parents o WHERE o.oid = l.oid AND o.parent <> p.parent))
+      SELECT oid, max(n) AS n FROM line`, oid, most);
+
+    return end ?? { oid, n: 0 };
+  }
+
   async hasTrigger(name: string): Promise<boolean> {
     return (await this.#sql.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)).length > 0;
   }

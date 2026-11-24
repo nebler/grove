@@ -192,7 +192,7 @@ memory, refused before it is trusted".
 | `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's base dies |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
-| `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query |
+| `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query, and a `log` skip its offset |
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy`, `clean` (the clean clone, below), `forkedAt` (the highest pack id a fork inherited, gc step 7) |
 
@@ -247,6 +247,12 @@ for an open transaction to finish, run atomically, and are seen in the order the
 them. OpenOrange queues statements that its transaction API would otherwise refuse.
 Request writes use a transaction handle. Schema migration and initial settings use standalone
 statements under the same SQL contract.
+
+A `log` skips its offset along the index: one recursive query follows up to 4,096 commits
+(`SKIP_PAGE_COMMITS`, and no more than the meter's items left, each charged as before) while each has
+one parent row, since the index does not record which parent is first; at a merge, or a commit with no
+row, it reads the commit for its first parent. 50 commits at offset 500 of 1,000 file-API commits took
+53 statements against 552 when every skipped commit was read.
 
 The parents index gives a root commit a row with an empty parent, so an indexed root is
 distinguishable from a commit with no index row. The migration drops the old quarantine

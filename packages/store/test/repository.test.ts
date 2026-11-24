@@ -6,7 +6,8 @@ import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/err
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
-import { memorySql } from "./sqlite.js";
+import { Git } from "./oracle.js";
+import { memorySql, spied } from "./sqlite.js";
 import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
 
 describe("Repository: files", () => {
@@ -380,6 +381,76 @@ describe("Repository: packs", () => {
       const fetch = await fetchInto(repo, [main], common);
 
       assert.equal(fetch.objects, 3);
+    } finally {
+      git.remove();
+    }
+  });
+});
+
+function fastImported(commits: number, mergeEvery: number): Git {
+  const git = new Git();
+  const blob = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+  const commit = (ref: string, mark: number, from: number, ...merges: number[]) =>
+    `commit ${ref}\nmark :${mark}\ncommitter t <t@t> ${mark} +0000\n${blob(`c${mark}`)}${from ? `from :${from}\n` : ""}${merges.map((m) => `merge :${m}\n`).join("")}M 644 inline f\n${blob(String(mark))}`;
+  const out: string[] = [];
+
+  for (let i = 1; i <= commits; i++) {
+    const merges: number[] = [];
+
+    if (i % mergeEvery === 0) {
+      out.push(commit("refs/heads/side", 100_000 + i, i - 1), commit("refs/heads/side", 200_000 + i, 100_000 + i));
+      merges.push(200_000 + i);
+    }
+
+    if (i % (5 * mergeEvery) === 0) {
+      out.push(commit("refs/heads/other", 300_000 + i, i - 1));
+      merges.push(300_000 + i);
+    }
+
+    out.push(commit("refs/heads/main", i, i - 1, ...merges));
+  }
+
+  git.bytes(Buffer.from(out.join("")), "fast-import", "--quiet");
+
+  return git;
+}
+
+describe("Repository: log", () => {
+  it("an offset skips first parents as git log --first-parent --skip does, across merges and an octopus, with the parents index and without it", async () => {
+    const git = fastImported(120, 4);
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      await push(git, repo, ["main"]);
+
+      const asGit = (offset: number) => git.run("log", "--first-parent", `--skip=${offset}`, "-n", "7", "--format=%H", "main").split("\n").filter(Boolean);
+      const offsets = [0, 1, 3, 4, 5, 19, 20, 21, 64, 113, 119, 120, 125];
+      const expected = offsets.map(asGit);
+      const logged = async () => Promise.all(offsets.map(async (offset) => (await repo.log("main", { offset, limit: 7 })).map((c) => c.oid)));
+
+      assert.deepEqual(await logged(), expected);
+      await sql.execute("DELETE FROM parents");
+      assert.deepEqual(await logged(), expected);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("an offset of 998 on a line of 1,000 commits skips them in one query, 8 statements in all", async () => {
+    const git = fastImported(1000, Infinity);
+    const statements: string[] = [];
+    const repo = await newRepo(spied(memorySql(), (q) => void statements.push(q)));
+
+    try {
+      await push(git, repo, ["main"]);
+      statements.length = 0;
+
+      const logged = (await repo.log("main", { offset: 998, limit: 5 })).map((c) => c.oid);
+
+      assert.deepEqual(logged, git.run("log", "--skip=998", "-n", "5", "--format=%H", "main").split("\n"));
+      assert.equal(statements.filter((q) => q.includes("FROM parents")).length, 1);
+      assert.equal(statements.length, 8);
     } finally {
       git.remove();
     }

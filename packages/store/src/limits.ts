@@ -72,6 +72,7 @@ export const TAG_INFLATED_HEADER_BYTES = 64;
 export const ZLIB_CHUNK_BYTES = 1 << 20;
 
 export const MAX_LOG_COMMITS = 1000;
+export const SKIP_PAGE_COMMITS = 4096;
 export const MAX_TAG_CHAIN_DEPTH = 100;
 export const MAX_PATH_BYTES = 4096;
 export const MAX_REF_NAME_BYTES = 4096;
