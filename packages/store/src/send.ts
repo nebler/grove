@@ -143,6 +143,11 @@ async function* spliced(d: Db, pack: number): AsyncGenerator<Buffer> {
   let removed = 0;
   let next = PACK_HEADER_BYTES;
 
+  const shift = (at: number) => {
+    d.meter.charge("items", 1);
+    shifts.push({ at, removed });
+  };
+
   for await (const page of d.entryRows(pack)) {
     for (const run of runs(page, (r) => r.len)) {
       const stored = await d.storedEntries(run.map((r) => ({ pack, at: r.at, len: r.len, baseAt: r.baseAt, base: null })));
@@ -150,7 +155,7 @@ async function* spliced(d: Db, pack: number): AsyncGenerator<Buffer> {
       for (const [i, r] of run.entries()) {
         if (r.at !== next) {
           removed += r.at - next;
-          shifts.push({ at: r.at, removed });
+          shift(r.at);
         }
 
         if (!r.baseStored) throw new Error(`the delta at ${r.at} of pack ${pack} has no base entry to send`);
@@ -160,7 +165,7 @@ async function* spliced(d: Db, pack: number): AsyncGenerator<Buffer> {
 
         if (sent.length !== entry.length) {
           removed += entry.length - sent.length;
-          shifts.push({ at: r.at + r.len, removed });
+          shift(r.at + r.len);
         }
 
         next = r.at + r.len;
