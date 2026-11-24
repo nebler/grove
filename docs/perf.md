@@ -9,6 +9,107 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Where a push's memory goes on Rivet (2026-11-24, `34e05ee`)
+
+One workerd-sized push (`/root/grove-work/workerd.git`, `main`, 132,563 objects, 94 MiB of packs) on a
+fresh instance on the server of step 4, `scripts/dev.sh` with the three test limits raised, 3 GiB,
+`MALLOC_ARENA_MAX=2` and the VFS page cache at 1,024 pages as `dev.sh` sets them. Every 100 ms:
+`/proc/<pid>/smaps_rollup` of grove's process and of the engine's, the container's `memory.stat`,
+and in grove's process `process.memoryUsage()` (`scripts/perf/memory.cjs`, commands `record` and
+`stop`); RivetKit's own gauges (`registry.routes.prometheusMetrics()`, its pager cache and VFS page
+buffer) every 2 s, and the engine's (its `/metrics` on the guard port + 10). The phases are log lines
+a measuring build added and that were then removed. MiB, from the second of two such runs (the first
+agreed within 12 MiB up to 5 s after the push; its release and sleep came a few seconds earlier); "anon" is the anonymous memory of a process.
+
+| phase (s from the client's start) | grove RSS / anon | grove heap used / total | grove external (of it ArrayBuffers) | RivetKit pager cache | engine anon | container anon |
+|---|---|---|---|---|---|---|
+| before | 129 / 63 | 23 / 25 | 4 (0) | 0 | 13 | 135 |
+| commands read (1.3) | 150 / 84 | 40 / 54 | 10 (6) | 0 | 13 | 157 |
+| storing, midway (7.5) | 417 / 351 | 62 / 93 | 84 (16) | 57 | 310 | 721 |
+| stored, the check begins (11.9) | 450 / 384 | 82 / 110 | 98 (25) | 79 | 457 | 893 |
+| the check, midway (15.5) | 498 / 432 | 99 / 127 | 111 (21) | 85 | 409 | 899 |
+| checked (17.6) | 515 / 449 | 98 / 124 | 115 (21) | 87 | 374 | 868 |
+| ref transaction done, answered (18.5) | 511 / 445 | 101 / 131 | 112 (19) | 87 | 371 | 876 |
+| 5 s after | 513 / 447 | 104 / 133 | 115 (21) | 87 | 360 | 868 |
+| 40 s after (pager cache released at 30 s, then the actor slept) | 178 / 112 | 38 / 41 | 4 (0) | 0 | 366 | 540 |
+| 70 s after | 191 / 125 | 43 / 45 | 4 (0) | 0 | 367 | 553 |
+
+Peaks: grove 522 / 456 at 18.0 s, the engine 468 anon at 11.4 s (storing), the container 970 at
+27.8 s (the engine flushing again after the push). The two pushes took 18.6 and 18.5 s.
+
+**grove's process at the peak (the end of the check, 449 MiB anon)**, each part found by a reading of
+its own: a heap snapshot 5 s into the check (`memory.cjs snapshot`, which collects first), glibc's
+`malloc_stats()` and `malloc_trim(0)` called from a debugger, and RivetKit's gauges.
+
+| MiB | what | how it is known |
+|---|---|---|
+| 63 | the process before the push: Node, two V8 isolates (25 + 12), RivetKit's runtime | the "before" row |
+| 64.0 | grove: commit and tree bodies kept for the check (`PUSHED_BODY_BYTES`, full) | snapshot: backing stores retained by `PushedObjects` |
+| 30.9 | grove: `PushedObjects`' map, one entry for each of the 132,563 pushed objects | snapshot: the rest retained by `PushedObjects` |
+| 16.9 | grove: the repository's chunk and object caches (8 MiB each) | snapshot: retained by `Lru` |
+| 2.0 | grove: the walk driver's answer buffer | snapshot |
+| about 20 | grove: other live JavaScript above the start | snapshot total 156 MiB, less the above and the start's 26 |
+| 87 + 4 | RivetKit: SQLite's process-wide pager cache, its VFS page buffer | RivetKit's gauges |
+| about 50 | V8: heap committed but not live (garbage and free space) | heap total 124 against about 73 live |
+| about 30 | external memory not in the snapshot: garbage buffers, and the addon's own state it reports to V8 | external 115 against 83 live |
+| 24 to 57 | glibc: memory free but kept | `malloc_stats()`, system minus in use, two runs |
+| about 45 | not attributed: native memory of the runtime, V8 outside its heap | the remainder |
+
+grove's own live data at the peak is about 135 MiB, as design.md's bounds put it (kept bodies 64,
+caches 16, the check's walk). Making the kept bodies 16 MiB lowers the peak by 53 MiB and makes the
+check 9.2 s against 6.8 to 7.3 s and the push 21.7 s against 18.9 (three runs, below): not made.
+
+**5 s after the push (447 MiB anon)**, by what forcing each part out returned:
+
+| MiB | what | how it is known |
+|---|---|---|
+| 63 | the process before the push | |
+| 31 | grove's live data: its two caches (16) and about 15 MiB of JavaScript | after a forced GC: heap used 37, external 20 |
+| about 95 | V8 heap garbage and free space | a forced GC took the heap from 137 to 70 MiB total, and V8 then shrank it to 39 |
+| about 95 | garbage external buffers (bodies, rows, body pieces) | the forced GC freed 105 MiB of external, which glibc gave back only on the next `malloc_trim` (100 MiB) |
+| 87 + 4 | RivetKit's pager cache and page buffer, held until its 30 s idle release | gauges; the pager cache reads 0 from 30 s after the push |
+| 46 | glibc's free memory | the first `malloc_trim(0)` lowered anon by 46 |
+| about 27 | not attributed | |
+
+Left alone, V8 collected on its own 23 and 35 s after the push in the two timed runs, and RivetKit's
+idle release (`RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS`, 30 s) and the actor's sleep came at about 30 s;
+between them grove's anon fell from about 450 MiB to 112 to 118, and 70 s after it held 118 to 125. Asleep, glibc holds 39 MB in use, and a forced
+trim gives back 1 MiB (RivetKit trims after a database closes); the 51 MiB resident in glibc's main
+arena against that is fragmentation, as far as these readings tell.
+
+**A clone** (awake, after the push; 7.0 to 8.0 s): grove's anon 121 → 327 MiB, external up to 98,
+the pager cache 80 MiB. A heap snapshot halfway (which collects first) took external from 128 to 41:
+what grows is garbage, read from SQLite and sent; live were the caches (16.3) and 17 MiB of chunks
+held by pending promises. **Four clones at once**: grove's anon peaked at 568 MiB, its external at
+291, the container at 1,115 with the engine at 503; each was back to the clone's level once the
+clones ended and V8 collected. **Idle**: a fresh process is 122 MiB RSS, 64 of it file-backed (node
+48, RivetKit's napi module 13.5) and 56 anonymous; just after start its heap is 54 MiB (31 used) and
+its RSS about 179, which is what docs/benchmarks.md read 7 s after a start, and V8 shrinks it within
+a minute.
+
+**The engine** grows by what is written, not by what grove holds: after one push its cold store's
+data block cache held 234 MB (of 512 MiB, RivetKit 3.1.1's default), after three pushes and the clones 537 MB (full), its
+metadata cache 6 and 22 MB; its memtables (1 GiB budget) are the peak during storing and are flushed
+to about 0 after. None of it returns when the actor sleeps: 367 MiB anon 70 s after one push, 783 to
+793 MiB 73 s after four clones that followed three pushes ([rivet-notes](rivet-notes.md#the-engines-caches-keep-what-was-written)).
+
+Settings, one fresh instance each, three pushes to new repositories (the first fresh, the others
+after it), three clones 5 s apart and four clones at once; medians (runs):
+
+| setting | push | clone | 4 clones | grove anon peak, first push | engine anon 5 s after push 1 / push 3 |
+|---|---|---|---|---|---|
+| `dev.sh` before this change | 18.9 s (6) | 7.39 s (6) | 18.9 s (2) | 458–459 | 362–364 / 805–811 |
+| engine block cache 32 MiB, memtables 64 MiB (now `dev.sh`'s) | 19.1 s (6) | 7.19 s (6) | 19.0 s (2) | 458–459 | 146–152 / 186–192 |
+| `PUSHED_BODY_BYTES` 16 MiB | 21.7 s (3) | 7.38 s (3) | 18.9 s (1) | 405 | 414 / 816 |
+| `GROVE_LOW_MEMORY=1` (pager caches 1 MiB and 32 MiB) | 19.8 s (3) | 7.99 s (3) | 19.8 s (1) | 407 | 386 / 819 |
+| `RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS=5000` | 18.9 s (3) | 7.73 s (3) | 19.4 s (1) | 461 | 356 / 809 |
+
+The pushes of each setting spread over about a second (18.0 to 19.9 s with the caps, 18.8 to 19.2
+without), so the caps' +0.9% is within it; they are `dev.sh`'s default. The others are reported, not
+made: the 16 MiB bodies cost 15% of a push; the low-memory pager caches 5% of a push and 8% of a
+clone for 51 MiB at the peak; a 5 s idle release frees the pager cache 25 s sooner (grove's anon fell
+by 137 MiB at it) for clones 4.6% slower when they come more than 5 s apart.
+
 ## Step 3 of the storage redesign: the streamed push (2026-11-23, this Mac only)
 
 A push is now read as it arrives (`docs/design.md`, "Push"). Measured on this Mac (Apple M4 Pro,
