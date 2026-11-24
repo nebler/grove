@@ -65,13 +65,18 @@ restarts nothing. It needs no instance, so it can be run before the first run; g
 its test limits are checked when the run starts, after the restart that sets them.
 
 Each part starts on a fresh instance: before it, bench.sh stops the container, empties grove's data
-(`GROVE_DIR/data`) and starts it again, so a part's memory and disk are its own and not what the
-parts before it left. It empties only a directory it has checked: the container must be named by
-its own name and not be the main instance, the path must not be a symbolic link, and its resolved
-path must be the container's `/root/.rivetkit` and not the main instance's data; an inspect that
-fails is a refusal. A part is called fresh only once the directory was found empty and the started
-container was found to be the same one with that directory mounted; otherwise it does not run and
-the run fails.
+and starts it again, so a part's memory and disk are its own and not what the parts before it left.
+bench.sh never takes, resolves or deletes a path on the host for this. It resolves the container
+once to its full ID, which every later command uses, and refuses the main instance by its name or
+ID, a container whose `/root/.rivetkit` is mounted from the same source as the main instance's (as
+the container runtime reports both), a container with no mount there, and any inspect that fails
+except one saying the main instance does not exist. With the container stopped, a throwaway
+container of the same image, limited to 256 MiB and with no network, shares its volumes
+(`--volumes-from`), checks that `/root/.rivetkit` is a mount, deletes everything under it and counts
+what is left. A part is called fresh only when that count is 0 and the container started again;
+otherwise the part does not run, the run stops and fails, and the summary says the container is
+stopped. An interrupt between the stop and the start does the same, and removes the throwaway
+container. `bench-server.sh` says the instance is the run's to empty (`BENCH_OWN_INSTANCE=1`).
 Each part's section of `summary.md` says so and gives the container's anon memory and grove's and
 the engine's RSS at the part's start, beside its peaks. The plan counts grove's disk as the largest
 part's rather than the sum, and a minute for each restart (an allowance, not a measurement; the
