@@ -5,8 +5,8 @@ import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
-import { addon } from "../src/format/addon.js";
-import { parseCommit } from "../src/format/objects.js";
+import { addon, hashObject } from "../src/format/addon.js";
+import { TREE_MODE, encodeTree, parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
 import { ObjectBatch } from "../src/storage.js";
 import { editTree } from "../src/trees.js";
@@ -415,6 +415,22 @@ describe("writes", () => {
     });
 
     assert.deepEqual(counted, [0, 2, 2, 3]);
+  });
+
+  it("a tree of 20,000 entries is encoded in git's order, as git mktree makes it, allocating under 300 bytes an entry", async () => {
+    const git = new Git();
+
+    try {
+      const names = ["a", "a.b", "a-b", "a0", "ab", "b"].flatMap((n) => Array.from({ length: 3334 }, (_, i) => `${n}${i % 2 ? "" : "/x"}${i}`.replaceAll("/", "")));
+      const entries = names.slice(0, 20_000).map((name, i) => ({ mode: i % 3 ? "100644" : TREE_MODE, name: Buffer.from(name), oid: (i + 1).toString(16).padStart(40, "0") }));
+      const listing = entries.map((e) => `${e.mode === TREE_MODE ? "040000 tree" : "100644 blob"} ${e.oid}\t${e.name.toString()}`).join("\n");
+      const { result: tree, bytes } = await allocating(async () => encodeTree(entries));
+
+      assert.equal(hashObject("tree", tree), git.bytes(Buffer.from(`${listing}\n`), "mktree", "--missing").toString().trim());
+      assert.ok(bytes < 300 * entries.length, `${bytes} bytes allocated for ${entries.length} entries`);
+    } finally {
+      git.remove();
+    }
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {
