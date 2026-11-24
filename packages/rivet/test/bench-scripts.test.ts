@@ -204,6 +204,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     assert.deepEqual(calls.filter((c) => /^(stop|start) /.test(c)), []);
     assert.match(summary, new RegExp(`## sessions\\n\\nStarted on the instance as it stood before this run, holding 1024 KiB of grove's data\\. ${memory}\\n`));
+    assert.match(summary, /^- room estimate: [0-9]+ MiB of disk for work trees, 6 MiB beside grove's data, grove's container allowed 1091 MiB, the machine [0-9]+ MiB more$/m);
     assert.match(summary, new RegExp(`## forks\\n\\nStarted on the instance as it stood, after this run's sessions, holding 1024 KiB of grove's data\\. ${memory}\\n`));
   });
 
@@ -672,6 +673,134 @@ sleep 1 while 1;
     assert.equal(main.status, 2);
     assert.match(main.stderr, /the main instance/);
     assert.deepEqual(main.calls, []);
+  });
+
+  describe("bench-page.sh", () => {
+    const fresh = (anon: number, grove: number, engine: number) =>
+      `Started on a fresh instance: grove-perf restarted with its data (/root/grove-perf/data) emptied, answering 20 s after it was stopped. At the start: container anon ${anon} MiB, grove process RSS ${grove} MiB, engine process RSS ${engine} MiB.`;
+
+    const peak = "container anon peak (100 ms samples of the cgroup's anon memory)";
+
+    const SUMMARY = [
+      "# grove benchmarks", "",
+      "- date: 2026-12-01T10:00:00Z",
+      "- grove: abc1234 in container grove-perf (podman) on 127.0.0.1:8793",
+      "- grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB",
+      "- client: Linux aarch64, git version 2.53.0",
+      "- command: scripts/bench.sh git sessions forks cloudflare",
+      "- room estimate: 992 MiB of disk for work trees, 340 MiB beside grove's data, grove's container allowed 1091 MiB, the machine 401 MiB more",
+      "- source: express: /src/express, master at 43fca52d, 6186 commits, 32576 objects reachable, packs 10.80 MiB",
+      "- source: workerd: /src/workerd.git, main at ca34b08b7, 13891 commits, 132563 objects reachable, packs 94.28 MiB",
+      "", "## Status", "", "Every part ran and every figure is present.",
+      "", "## git", "", fresh(120, 150, 40), "", "| metric | runs | grove | plain git | grove / git |", "|---|---|---|---|---|",
+      `| 10 clones at once: ${peak} | 2 | 573 MiB | 21 MiB | 27.3x |`, "| 10 clones at once: total | 2 | 3885 ms | 2957.5 ms | 1.3x |",
+      "| clone, after 45 s idle | 2 | 940.5 ms |  |  |", "| clone, awake | 5 | 697 ms | 636 ms | 1.1x |", "| fetch, one new commit | 5 | 125 ms | 56 ms | 2.2x |",
+      "| fork (server's forkMs) | 5 | 87 ms |  |  |", "| ls-remote | 5 | 67 ms | 35 ms | 1.9x |", "| push, one small commit | 5 | 124 ms | 63 ms | 2.0x |",
+      "| push, whole repository | 3 | 2421 ms | 955 ms | 2.5x |", `| push, whole repository: ${peak} | 3 | 439 MiB | 9 MiB | 48.8x |`,
+      "", "## sessions", "", fresh(110, 140, 38), "", "| churn | measured |", "|---|---|",
+      "| a session's small push, p50 / p99 | 245 / 390 ms |", "| container anon peak (100 ms samples) | 1203 MiB |",
+      "", "## forks", "", fresh(115, 145, 39), "", "| forks | measured |", "|---|---|",
+      "| forks, 8 at once, the client's start included | 300 of 300 in 11653 ms = 25 a second |", "| a fork's call, 8 at once: p50 / slowest | 267 / 681 ms |",
+      "", "## cloudflare", "", fresh(130, 160, 45), "", "| metric | runs | grove | plain git | grove / git |", "|---|---|---|---|---|",
+      "| clone, after 45 s idle | 1 | 7389 ms |  |  |", "| clone, awake | 3 | 6555 ms | 6486 ms | 1.0x |", "| push, whole repository | 1 | 17585 ms | 8724 ms | 2.0x |",
+      `| push, whole repository: ${peak} | 1 | 900 MiB | 56 MiB | 16.1x |`, "| 5 s after a push: grove process RSS | 1 | 520 MiB |  |  |", "| 5 s after a push: engine process RSS | 1 | 300 MiB |  |  |",
+      "",
+    ].join("\n");
+
+    const fill = (name: string, summary: string) => {
+      const results = join(dir, `page-${name}`);
+
+      mkdirSync(results, { recursive: true });
+      writeFileSync(join(results, "summary.md"), summary);
+      writeFileSync(join(results, "benchmarks.md"), readFileSync(join(ROOT, "docs", "benchmarks.md")));
+      writeFileSync(join(results, "README.md"), readFileSync(join(ROOT, "README.md")));
+
+      const once = () => spawnSync("bash", [join(ROOT, "scripts", "bench-page.sh"), results], {
+        cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(), PAGE_DOC: join(results, "benchmarks.md"), PAGE_README: join(results, "README.md") },
+      });
+
+      const filled = once();
+
+      return { ...filled, doc: readFileSync(join(results, "benchmarks.md"), "utf8"), readme: readFileSync(join(results, "README.md"), "utf8"), again: once };
+    };
+
+    const between = (text: string, from: string, to: string) => text.slice(text.indexOf(from), text.indexOf(to));
+
+    it("writes every cell of the page's table and the README's from summary.md, and names a measured peak above the room check's", () => {
+      const { status, stderr, doc, readme } = fill("whole", SUMMARY);
+
+      assert.equal(status, 0, stderr);
+      assert.equal(between(doc, "| | grove |", "\n\n- Medians"), [
+        "| | grove | plain git | Cloudflare Artifacts, published [cf] |",
+        "|---|---|---|---|",
+        "| workerd: push, whole repository | 17.6 s | 8.7 s | 27 s |",
+        "| workerd: clone, awake | 6.6 s | 6.5 s | 8 s |",
+        "| workerd: clone after 45 s idle | 7.4 s | no such state | |",
+        "| workerd: container anon at the part's start | 130 MiB | | |",
+        "| workerd: container anon peak during the push | 900 MiB | 56 MiB | 40 MB peak, of what is not published |",
+        "| workerd: grove process RSS at the part's start / 5 s after the push | 160 MiB / 520 MiB | | |",
+        "| workerd: engine process RSS at the part's start / 5 s after the push | 45 MiB / 300 MiB | | |",
+        "| express: push, whole repository | 2421 ms | 955 ms | |",
+        "| express: clone, awake / after 45 s idle | 697 ms / 940.5 ms | 636 ms | |",
+        "| express: 10 clones at once | 3885 ms | 2957.5 ms | |",
+        "| express: 10 clones at once, container anon peak | 573 MiB | 21 MiB | |",
+        "| express: push of one small commit / fetch of it | 124 ms / 125 ms | 63 ms / 56 ms | |",
+        "| express: ls-remote | 67 ms | 35 ms | |",
+        "| express: fork, the server's own time | 87 ms | no equivalent | |",
+        "| a session's small push, p50 / p99 | 245 / 390 ms | | |",
+        "| forks a second, 8 at once / a fork's call, p50 | 25 / 267 ms | | |",
+      ].join("\n"));
+      assert.equal(between(readme, "| Operation |", "\n\nworkerd's figures"), [
+        "| Operation | grove | Plain git |",
+        "|---|---|---|",
+        "| express: whole-repository push | 2.42 s | 0.95 s |",
+        "| express: clone, awake / after 45 s idle | 0.70 s / 0.94 s | 0.64 s |",
+        "| express: 10 clones at once | 3.88 s | 2.96 s |",
+        "| workerd: push | 17.6 s | 8.7 s |",
+        "| workerd: clone, awake / after 45 s idle | 6.6 s / 7.4 s | 6.5 s |",
+        "| workerd: container anon peak during the push | 900 MiB | 56 MiB |",
+        "| A session's small push, p50 | 245 ms | |",
+        "| Forks a second, 8 at once | 25 | |",
+      ].join("\n"));
+      assert.match(readme, /grove at `abc1234`\. Each part started on a fresh instance\.\n/);
+      assert.match(doc, /grove's memory is far above Cloudflare's published figure: its container anon peak during workerd's push was\n {2}900 MiB, and 5 s after the push grove's process held 520 MiB and the engine's 300 MiB; Cloudflare published a 40 MB\n/);
+      assert.equal(stderr.split("\n").filter((l) => l.startsWith("note: ")).join("\n"), [
+        `note: git's 10 clones at once: ${peak} was 573 MiB, above the room check's PEAK_EXPRESS=531 (scripts/bench-lib.sh)`,
+        "note: sessions's container anon peak (100 ms samples) was 1203 MiB, above the room check's PEAK_SESSIONS=1091 (scripts/bench-lib.sh)",
+      ].join("\n"));
+    });
+
+    it("leaves the rest of both files as they were, and a second fill changes nothing", () => {
+      const { doc, readme, again } = fill("twice", SUMMARY);
+      const original = readFileSync(join(ROOT, "docs", "benchmarks.md"), "utf8");
+      const originalReadme = readFileSync(join(ROOT, "README.md"), "utf8");
+      const outside = (text: string, from: string, to: string) => [text.slice(0, text.indexOf(from)), text.slice(text.indexOf(to))];
+
+      assert.equal(again().status, 0);
+      assert.deepEqual(outside(doc, "## The figures", "The server run, from a checkout"), outside(original, "## The figures", "The server run, from a checkout"));
+      assert.deepEqual(outside(readme, "### Measurements", "### Try it"), outside(originalReadme, "### Measurements", "### Try it"));
+      assert.equal(readFileSync(join(dir, "page-twice", "benchmarks.md"), "utf8"), doc);
+      assert.equal(readFileSync(join(dir, "page-twice", "README.md"), "utf8"), readme);
+    });
+
+    it("refuses a run that failed, and writes nothing", () => {
+      const { status, stderr, doc, readme } = fill("failed", SUMMARY.replace("Every part ran and every figure is present.", "The run failed; its figures are partial:\n\n- forks failed (exit 1)"));
+
+      assert.equal(status, 1);
+      assert.match(stderr, /is of a run that failed or is partial; the page is filled only from a whole run/);
+      assert.equal(doc, readFileSync(join(ROOT, "docs", "benchmarks.md"), "utf8"));
+      assert.equal(readme, readFileSync(join(ROOT, "README.md"), "utf8"));
+    });
+
+    it("a summary that does not say how its parts started fills those cells as not recorded, says the parts shared an instance, and exits 1", () => {
+      const { status, stderr, doc, readme } = fill("shared", SUMMARY.split("\n").filter((l) => !l.startsWith("Started on ")).join("\n"));
+
+      assert.equal(status, 1);
+      assert.match(stderr, /written as such: cloudflare: container anon at the start; cloudflare: engine process RSS at the start; cloudflare: grove process RSS at the start$/m);
+      assert.match(doc, /^\| workerd: container anon at the part's start \| not recorded \| \| \|$/m);
+      assert.match(doc, /^- How the parts started: not recorded in this summary/m);
+      assert.match(readme, /The parts shared one grove instance in this run, so workerd's memory includes what the earlier parts left\./);
+    });
   });
 
   describe("bench-artifacts.sh", () => {

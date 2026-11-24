@@ -320,6 +320,7 @@ if [ "$to_fetch" != 0 ]; then
     { printf 'not enough room once the sources were fetched: %s\n' "$(printf '%s\n' "$short" | sed 1d | tr -s '\n ' ' ')" | tee -a "$OUT/status.txt" >&2; exit 1; }
 fi
 
+echo "room estimate: $need_here MiB of disk for work trees, $need_grove MiB beside grove's data, grove's container allowed $need_peak MiB, the machine $need_extra MiB more" >> "$OUT/run.txt"
 starts() { local v; v=$("$CLI" logs "$C" 2>&1) || return 1; printf '%s\n' "$v" | awk '/^grove: git on / { n++ } END { print n + 0 }'; }
 fresh_instance() {
   local before n t i
