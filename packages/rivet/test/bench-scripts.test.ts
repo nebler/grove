@@ -295,27 +295,40 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(readFileSync(join(dir, "dev-start-log"), "utf8"), "");
   });
 
-  it("dev.sh restart, logs and sh issue exactly the commands they did before start and build were added", () => {
+  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, and a removal that fails stopping the restart", () => {
     const bin = join(dir, "dev-sh-bin");
     const log = join(dir, "dev-sh-log");
+    const main = join(dir, "dev-sh-main", "scripts", "dev.sh");
 
     mkdirSync(bin, { recursive: true });
+    mkdirSync(join(dir, "dev-sh-main", "scripts"), { recursive: true });
+    writeFileSync(main, readFileSync(join(ROOT, "packages", "rivet", "test", "fixtures", "dev.sh-7b34f40")));
 
     for (const tool of ["ssh", "rsync"]) {
       writeFileSync(join(bin, tool), `#!/bin/sh\nprintf '%s %s\\n' "${tool}" "$*" >> "$DEV_LOG"\n`);
       chmodSync(join(bin, tool), 0o755);
     }
 
-    const issued = ["restart", "logs", "sh true"].flatMap((cmd) => ["", "GROVE_TEST_MAX_PUSH_BYTES=1 GROVE_LOW_MEMORY=1 SELFHOST=1 GROVE_ENV=-eX=1"].flatMap((set) => {
+    const issued = (script: string) => ["restart", "logs", "sh true"].flatMap((cmd) => ["", "GROVE_TEST_MAX_PUSH_BYTES=1 GROVE_LOW_MEMORY=1 SELFHOST=1 GROVE_ENV=-eX=1"].flatMap((set) => {
       writeFileSync(log, "");
-      spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), ...cmd.split(" ")], {
+      spawnSync("bash", [script, ...cmd.split(" ")], {
         cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_PORT: "8793", GROVE_MEMORY: "3g", ...Object.fromEntries(set.split(" ").filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)])) },
       });
 
       return [`== ${cmd} [${set}]`, ...readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.replace(/^(ssh u@h echo )\S*( > \/root\/grove-perf\/\.revision)$/, "$1<revision>$2"))];
     }));
 
-    assert.equal(`${issued.join("\n")}\n`, readFileSync(join(ROOT, "packages", "rivet", "test", "fixtures", "dev-sh-commands.txt"), "utf8"));
+    const onMain = issued(main);
+
+    const edited = onMain.map((l) => l
+      .replace(" podman run --rm -e RUSTUP_TOOLCHAIN=", " podman run --rm --memory 3g -e RUSTUP_TOOLCHAIN=")
+      .replace(" podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=", " podman run --rm --memory 3g -e COREPACK_ENABLE_DOWNLOAD_PROMPT=")
+      .replace("podman rm -f grove-perf >/dev/null 2>&1;", "podman rm -f --ignore grove-perf >/dev/null &&")
+      .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 "));
+
+    assert.equal(onMain.length, 26);
+    assert.equal(onMain.filter((l, k) => l !== edited[k]).length, 4);
+    assert.deepEqual(issued(join(ROOT, "scripts", "dev.sh")), edited);
   });
 
   it("parts on an instance bench.sh does not own run on it as it stands, and each part's section says what ran before it", async () => {
