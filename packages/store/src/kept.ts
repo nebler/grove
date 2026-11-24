@@ -48,7 +48,7 @@ export class Allowance implements Budget {
 }
 
 function refused(what: string): never {
-  throw new TypeError(`${what} can change after it is kept: a kept value is a string, a number, a boolean, null, bytes, a KeptMap or a KeptList, or a plain record of those`);
+  throw new TypeError(`${what} can change after it is kept: a kept value is a string, a number, a boolean, null, bytes, a KeptMap or a KeptList, or a plain record of those, with no hidden or symbol key`);
 }
 
 function settled<T>(value: T): T {
@@ -62,11 +62,11 @@ function settled<T>(value: T): T {
 
   if (prototype !== Object.prototype && prototype !== null) refused(Array.isArray(value) ? "an array" : "an object that is not a plain record");
 
-  for (const key of Reflect.ownKeys(value)) {
-    const field = Object.getOwnPropertyDescriptor(value, key);
+  const keys = Object.getOwnPropertyNames(value);
 
-    if (typeof key === "symbol" || !field?.enumerable || field.get !== undefined || field.set !== undefined) refused(`a record's ${String(key)}, which is a symbol, hidden or an accessor,`);
-  }
+  if (Object.getOwnPropertySymbols(value).length) refused("a record with a symbol key");
+
+  for (const key of keys) if (!Object.prototype.propertyIsEnumerable.call(value, key)) refused(`a record's hidden ${key}`);
 
   const fields: unknown[] = Object.values(value);
 

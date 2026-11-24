@@ -3,7 +3,7 @@ import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Allowance, KeptList, KeptMap } from "../src/kept.js";
-import { type Compiled, compiled, each } from "./source-types.js";
+import { type Compiled, compiled, each, lineOf } from "./source-types.js";
 
 const GROWING = new Set(["Map", "Set", "WeakMap", "WeakSet", "ReadonlyMap", "ReadonlySet"]);
 
@@ -34,6 +34,21 @@ function grows(c: Compiled, t: ts.Type, seen = new Set<ts.Type>()): boolean {
   return record && c.checker.getPropertiesOfType(t).some((p) => grows(c, c.checker.getTypeOfSymbol(p), seen));
 }
 
+function accessors(c: Compiled): string[] {
+  const out: string[] = [];
+
+  for (const { path, file } of c.files) {
+    each(file, (n) => {
+      const literal = (ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) && ts.isObjectLiteralExpression(n.parent);
+      const defined = ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "Object" && ["defineProperty", "defineProperties"].includes(n.name.text);
+
+      if (literal || defined) out.push(`${path}:${lineOf(file, n)}`);
+    });
+  }
+
+  return out;
+}
+
 function unkept(c: Compiled): string[] {
   const out: string[] = [];
 
@@ -61,6 +76,15 @@ describe("what the store keeps past a call grows only through a charge", () => {
     assert.deepEqual({ unallowed: growing.filter((k) => !(k in ALLOWED)), allowed: Object.keys(ALLOWED).filter((k) => growing.includes(k)).sort() }, {
       unallowed: [],
       allowed: Object.keys(ALLOWED).sort(),
+    });
+  });
+
+  it("no record in the store's source has an accessor, which freezing would not stop from changing what it returns: a getter or setter in an object literal, or Object.defineProperty, is found", () => {
+    const text = 'export const sized = { get size() { return 1; } };\nexport const later = Object.defineProperty({}, "rows", { get: () => 1 });\n';
+
+    assert.deepEqual({ store: accessors(compiled()), planted: accessors(compiled([{ path: "planted.ts", text }])).filter((k) => k.startsWith("planted.ts")) }, {
+      store: [],
+      planted: ["planted.ts:1", "planted.ts:2"],
     });
   });
 
@@ -154,7 +178,7 @@ describe("KeptMap and KeptList", () => {
     ], ["TypeError", "TypeError", "TypeError", "TypeError"]);
   });
 
-  it("a kept value is a string, a number, a boolean, null, bytes, a KeptMap or a KeptList, or a plain record of those; every other shape is refused, nested or not", () => {
+  it("a kept value is a string, a number, a boolean, null, bytes, a KeptMap or a KeptList, or a plain record of those; every other shape, a class's getter among them, is refused, nested or not", () => {
     const kept = <T>(v: T) => {
       try {
         new KeptList<T>(new Allowance(100, "over 100")).push(v, 1);
@@ -165,7 +189,6 @@ describe("KeptMap and KeptList", () => {
       }
     };
 
-    const accessor = Object.defineProperty({}, "size", { get: () => 1, enumerable: true });
     const hidden = Object.defineProperty({}, "rows", { value: "x", enumerable: false });
 
     const allowed = [
@@ -175,7 +198,7 @@ describe("KeptMap and KeptList", () => {
 
     const refused = [
       new Map(), new Set(), { rows: new Map() }, { inner: { rows: new Set() } }, [], { parts: [] }, new Date(0), () => 1,
-      new (class Box { size = 1; })(), accessor, hidden, { [Symbol("s")]: 1 },
+      new (class Box { size = 1; })(), new (class Sized { get size() { return 1; } })(), hidden, { [Symbol("s")]: 1 },
     ].map(kept);
 
     assert.deepEqual({ allowed, refused }, { allowed: allowed.map(() => "kept"), refused: refused.map(() => "refused") });
