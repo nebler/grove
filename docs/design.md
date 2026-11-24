@@ -560,7 +560,13 @@ commands; a file of 32 MiB (also every tree and commit the file API makes). A fi
 held to a push's bytes and objects: it builds its new tree in memory first (reading, charged, the trees
 on the paths it changes), counts the distinct objects it makes (its new blobs, each directory's tree
 that is left with entries, the root's tree and the commit) and refuses past `maxObjects` before it
-writes a row. A repository name: a
+writes a row. What that edit holds is charged before it is held, against 64 MiB of its own
+(`EDIT_BYTES`): each directory 384 bytes and each entry of a directory's map 384 bytes and three times
+its name (about twice what V8 was measured to keep: 225 and 318), each id its counting and writing
+keep 128, the list of its paths the same as an entry, the trees it reads along its paths as they
+inflate, and each tree it encodes, its pieces and its compressed output while it makes them. The
+largest commit a push's 50,000 objects allow, 49,898 files in 100 directories, needs about 51 MiB
+of it; 50 paths each 2,000 directories deep are refused before a row is written. A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63, and never ending in `.git` (which
 would produce `.git.git` remotes). Token lifetimes: 60 s to a year; expired and revoked tokens stay
 for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Commit inputs accept
