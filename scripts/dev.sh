@@ -10,6 +10,7 @@ case "$CMD" in
     echo "build rsyncs, builds the addon and installs, and starts nothing"
     echo "start syncs nothing: it creates GROVE_CONTAINER on the named volume GROVE_DATA_VOLUME, starts it, waits for it and prints its id;"
     echo "  it removes nothing, so a container of that name already there is a refusal; GROVE_CIDFILE gets the id as soon as it exists;"
+    echo "  GROVE_LABEL (key=value) labels the container, so a caller can find it even when it was made but its id never reached it;"
     echo "  GROVE_HOST=local runs it on this machine"
     exit 0 ;;
   restart|logs|sh|build|start) ;;
@@ -76,6 +77,9 @@ case "$CMD" in
     VOLUME=${GROVE_DATA_VOLUME:-}
     [[ $VOLUME =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "dev.sh start needs GROVE_DATA_VOLUME, the name of a volume (letters, digits, . _ -), got '$VOLUME'" >&2; exit 2; }
     CID=; [ -z "${GROVE_CIDFILE:-}" ] || CID="--cidfile $(printf '%q' "$GROVE_CIDFILE")"
+    LABEL=${GROVE_LABEL:-}
+    [ -z "$LABEL" ] || [[ $LABEL =~ ^[a-z0-9.-]+=[A-Za-z0-9._-]+$ ]] || { echo "dev.sh start: GROVE_LABEL is key=value in letters, digits, . _ -, got '$LABEL'" >&2; exit 2; }
+    [ -z "$LABEL" ] || CID="$CID --label $LABEL"
     START="cd $DIR && id=\$(podman create $CID $RUNS -v $VOLUME:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts) && echo \$id && { podman start \$id >/dev/null || exit 1; } && \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec \$id $HEALTH 2>/dev/null && break; sleep 1; done; \
       podman logs \$id 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line\" >&2; exit 1; }"

@@ -13,21 +13,33 @@ const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 
 const FAKE_CLI = `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_LOG"
+if [ -n "$FAKE_STATE" ] && [ ! -e "$FAKE_STATE.seeded" ]; then
+  : > "$FAKE_STATE.seeded"; [ -z "$FAKE_SEED_CTRS" ] || printf '%s\\n' "$FAKE_SEED_CTRS" >> "$FAKE_STATE.ctrs"; [ -z "$FAKE_SEED_VOLS" ] || printf '%s\\n' "$FAKE_SEED_VOLS" >> "$FAKE_STATE.vols"
+fi
+arg() { prev=; for a; do [ "$prev" != "$want" ] || { echo "$a"; return; }; prev=$a; done; }
+gone() { grep -v "^$2 " "$FAKE_STATE.$1" > "$FAKE_STATE.$1.left" 2>/dev/null; mv "$FAKE_STATE.$1.left" "$FAKE_STATE.$1"; }
 case "$*" in
   "container inspect grove-perf-git") [ -z "$FAKE_NO_GIT" ]; exit ;;
   "container exists "*) [ -n "$FAKE_NAME_TAKEN" ]; exit ;;
   "volume inspect "*) [ -n "$FAKE_VOLUME_EXISTS" ]; exit ;;
-  "volume create "*) [ "$FAKE_SLOW" != volume-create ] || sleep 4; [ -z "$FAKE_VOLUME_CREATE_FAILS" ] || exit 125; exit 0 ;;
-  "volume rm "*) [ -z "$FAKE_VOLUME_RM_FAILS" ] || exit 1; exit 0 ;;
+  "volume create "*)
+    [ "$FAKE_SLOW" != volume-create ] || sleep 4; [ -z "$FAKE_VOLUME_CREATE_FAILS" ] || exit 125
+    for name; do :; done; echo "$name $(want=--label arg "$@")" >> "$FAKE_STATE.vols"
+    [ "$FAKE_SLOW" != after-volume-create ] || sleep 4; [ -z "$FAKE_VOLUME_CREATE_FAILS_AFTER" ] || exit 125; exit 0 ;;
+  "volume rm "*) [ -z "$FAKE_VOLUME_RM_FAILS" ] || exit 1; gone vols "$3"; exit 0 ;;
+  "volume ls -q --filter label="*) awk -v l="\${5#label=}" '$2 == l { print $1 }' "$FAKE_STATE.vols" 2>/dev/null; exit 0 ;;
+  "ps -a -q --filter label="*) awk -v l="\${5#label=}" '$2 == l { print $1 }' "$FAKE_STATE.ctrs" 2>/dev/null; exit 0 ;;
   "create "*)
     [ "$FAKE_SLOW" != create ] || sleep 4
     [ -z "$FAKE_CREATE_FAILS" ] || exit 125
     n=$(($(cat "$FAKE_STATE.ids" 2>/dev/null | wc -l) + 1)); id=$(printf 'c0ffee%06d' "$n"); echo "$id" >> "$FAKE_STATE.ids"
-    [ "$2" != --cidfile ] || printf '%s' "$id" > "$3"
+    echo "$id $(want=--label arg "$@")" >> "$FAKE_STATE.ctrs"
+    [ "$FAKE_SLOW" != after-create ] || sleep 4; [ -z "$FAKE_CREATE_NO_CIDFILE" ] || exit 125
+    cid=$(want=--cidfile arg "$@"); [ -z "$cid" ] || printf '%s' "$id" > "$cid"
     echo "$id"; exit 0 ;;
   "start "*) [ "$FAKE_SLOW" != start ] || sleep 4; [ -z "$FAKE_START_FAILS" ] || exit 125; exit 0 ;;
   "stop "*) [ "$FAKE_SLOW" != stop ] || sleep 4; exit 0 ;;
-  "rm c0ffee"*) [ -z "$FAKE_RM_FAILS" ]; exit ;;
+  "rm c0ffee"*|"rm -f c0ffee"*|"rm -f d00d"*|"rm d00d"*) [ -z "$FAKE_RM_FAILS" ] || exit 1; for id; do :; done; gone ctrs "$id"; exit 0 ;;
   *" node -e "*) exit 0 ;;
   "container inspect "*|"image inspect "*) exit 0 ;;
   "logs "*) [ -z "$FAKE_LOGS_DOWN" ] || exit 1; echo "grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git"; [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
@@ -188,16 +200,17 @@ describe("benchmark scripts own what they remove and report what failed", () => 
   };
 
   const lifecycle = (calls: string[]) => calls.flatMap((c) => (/^(container exists|volume inspect|volume create|create|start|stop|rm|volume rm|volume prune|system prune|rmi) /.test(c)
-    ? [c.replace(/^create .* -v (grove-bench-[0-9]+-[a-z]+):\/root\/\.rivetkit .*/, "create on $1").replace(/grove-bench-[0-9]+-/g, "grove-bench-<id>-")] : []));
+    ? [c.replace(/^create .* -v (grove-bench-[0-9]+-[a-z]+):\/root\/\.rivetkit .*/, "create on $1").replace(/grove-bench-[0-9]+-/g, "grove-bench-<id>-").replace(/grove-bench-run=[0-9]+/g, "grove-bench-run=<id>")] : []));
 
   const removed = (calls: string[]) => lifecycle(calls).filter((c) => /^(rm|volume rm|volume prune|system prune|rmi) /.test(c));
 
   it("bench.sh starting its own instances makes a new volume and a new container on it for each part, runs the part on the container's id, and removes both after it", async () => {
     const { calls, summary } = await starting("each-part");
-    const part = (p: string, id: string) => [`volume inspect grove-bench-<id>-${p}`, `volume create grove-bench-<id>-${p}`, `create on grove-bench-<id>-${p}`, `start ${id}`, `stop -t 30 ${id}`, `rm ${id}`, `volume rm grove-bench-<id>-${p}`];
+    const part = (p: string, id: string) => [`volume inspect grove-bench-<id>-${p}`, `volume create --label grove-bench-run=<id> grove-bench-<id>-${p}`, `create on grove-bench-<id>-${p}`, `start ${id}`, `stop -t 30 ${id}`, `rm ${id}`, `volume rm grove-bench-<id>-${p}`];
 
     assert.deepEqual(lifecycle(calls), ["container exists grove-qs", ...part("sessions", "c0ffee000001"), ...part("forks", "c0ffee000002")]);
     assert.deepEqual(calls.filter((c) => /^(exec|logs) /.test(c) && / grove-qs( |$)/.test(c)), []);
+    assert.deepEqual(calls.filter((c) => c.startsWith("create ")).map((c) => c.replace(/^create --cidfile \S+ (--label grove-bench-run=)[0-9]+ .*/, "$1<id>")), ["--label grove-bench-run=<id>", "--label grove-bench-run=<id>"]);
     assert.ok(calls.some((c) => c.startsWith("exec -w /w/packages/rivet c0ffee000002 npx tsx scripts/many.ts create forks-")), calls.join("\n"));
     assert.match(summary, /^Started on a fresh instance: container c0ffee000001 on volume grove-bench-[0-9]+-sessions, both created by this run for this part, answering [0-9]+ s after it was created\./m);
     assert.match(summary, /^Started on a fresh instance: container c0ffee000002 on volume grove-bench-[0-9]+-forks, both created by this run for this part, answering [0-9]+ s after it was created\./m);
@@ -219,6 +232,8 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       ["volume-fails", { FAKE_VOLUME_CREATE_FAILS: "1" }, /could not create volume grove-bench-[0-9]+-sessions/, []],
       ["create-fails", { FAKE_CREATE_FAILS: "1" }, /grove did not start in a new container grove-qs on volume grove-bench-[0-9]+-sessions/, ["volume rm grove-bench-<id>-sessions"]],
       ["start-fails", { FAKE_START_FAILS: "1" }, /grove did not start in a new container grove-qs on volume grove-bench-[0-9]+-sessions/, ["rm -f c0ffee000001", "volume rm grove-bench-<id>-sessions"]],
+      ["volume-made-then-fails", { FAKE_VOLUME_CREATE_FAILS_AFTER: "1" }, /could not create volume grove-bench-[0-9]+-sessions/, ["volume rm grove-bench-<id>-sessions"]],
+      ["container-made-no-cidfile", { FAKE_CREATE_NO_CIDFILE: "1" }, /grove did not start in a new container grove-qs on volume grove-bench-[0-9]+-sessions/, ["rm -f c0ffee000001", "volume rm grove-bench-<id>-sessions"]],
     ];
 
     for (const [name, env, said, gone] of cases) {
@@ -235,6 +250,8 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     const steps: [string, Record<string, string>, RegExp, string[]][] = [
       ["volume-create", { FAKE_SLOW: "volume-create" }, /^volume create /m, ["volume rm grove-bench-<id>-sessions"]],
+      ["volume-made-not-returned", { FAKE_SLOW: "after-volume-create" }, /^volume create /m, ["volume rm grove-bench-<id>-sessions"]],
+      ["container-made-no-cidfile", { FAKE_SLOW: "after-create", FAKE_CREATE_NO_CIDFILE: "1" }, /^create /m, both],
       ["create", { FAKE_SLOW: "create" }, /^create /m, both],
       ["start", { FAKE_SLOW: "start" }, /^start /m, both],
       ["part", { FAKE_SLOW: "part" }, /many\.ts create/, both],
@@ -246,6 +263,15 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
       assert.deepEqual([name, status, removed(calls)], [name, 143, gone]);
     }
+  });
+
+  it("a container or volume carrying another run's label, or none, is never touched, though the run fails or is interrupted", async () => {
+    const seeds = { FAKE_SEED_CTRS: "d00d00000001 grove-bench-run=1999\nd00d00000002 -", FAKE_SEED_VOLS: "grove-bench-1999-sessions grove-bench-run=1999\nold-data -" };
+    const failed = await starting("seeded-failed", { ...seeds, FAKE_START_FAILS: "1" }, undefined, ["sessions"]);
+    const interrupted = await starting("seeded-interrupted", { ...seeds, FAKE_SLOW: "part" }, /many\.ts create/, ["sessions"]);
+
+    assert.deepEqual([failed.status, removed(failed.calls)], [1, ["rm -f c0ffee000001", "volume rm grove-bench-<id>-sessions"]]);
+    assert.deepEqual([interrupted.status, removed(interrupted.calls)], [143, ["rm -f c0ffee000001", "volume rm grove-bench-<id>-sessions"]]);
   });
 
   it("a volume the run cannot remove is named with its command, and fails the run", async () => {

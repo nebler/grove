@@ -205,7 +205,7 @@ if [ -n "${BENCH_PRECHECK:-}" ]; then precheck; exit 0; fi
 
 if [ -n "$STARTS" ]; then
   command -v podman >/dev/null || { echo "BENCH_START_INSTANCES starts grove with scripts/dev.sh, which needs podman" >&2; exit 1; }
-  CLI=podman; BASE=$C
+  CLI=podman; BASE=$C; LABEL="grove-bench-run=$RUN_ID"
   name_free
   [ -n "${GROVE_DIR:-}" ] || refused "BENCH_START_INSTANCES needs GROVE_DIR, the checkout grove runs from (scripts/dev.sh sh sets it)"
 fi
@@ -345,18 +345,15 @@ if [ "$to_fetch" != 0 ]; then
 fi
 
 echo "room estimate: $need_here MiB of disk for work trees, $need_grove MiB beside grove's data, grove's container allowed $need_peak MiB, the machine $need_extra MiB more" >> "$OUT/run.txt"
-deferring() { DEFERRED=; trap 'DEFERRED=130' INT; trap 'DEFERRED=143' TERM; }
-honoured() { trap 'exit 130' INT; trap 'exit 143' TERM; [ -z "$DEFERRED" ] || exit "$DEFERRED"; }
 stop_run() { echo "$1 not run: $2; the run stops here" | tee -a "$OUT/parts.txt" "$OUT/status.txt" >&2; exit 1; }
 start_instance() {
   local part=$1 cid="$W/cid-$1" t v probe
   VOLUME="grove-bench-$RUN_ID-$part"
   ! "$CLI" volume inspect "$VOLUME" >/dev/null 2>&1 || stop_run "$part" "a volume named $VOLUME exists; the run uses only volumes it creates"
-  deferring
-  if "$CLI" volume create "$VOLUME" >/dev/null 2>&1; then own_volume "$VOLUME"; honoured; else honoured; stop_run "$part" "could not create volume $VOLUME"; fi
-  own_cidfile "$cid"
+  own_label "$LABEL"
+  "$CLI" volume create --label "$LABEL" "$VOLUME" >/dev/null 2>&1 || stop_run "$part" "could not create volume $VOLUME"
   t=$(now) || stop_run "$part" "the clock failed"
-  GROVE_HOST=local GROVE_CONTAINER="$BASE" GROVE_DATA_VOLUME="$VOLUME" GROVE_CIDFILE="$cid" "$HERE/dev.sh" start > "$W/started" 2>> "$OUT/$part-start.log" ||
+  GROVE_HOST=local GROVE_CONTAINER="$BASE" GROVE_DATA_VOLUME="$VOLUME" GROVE_CIDFILE="$cid" GROVE_LABEL="$LABEL" "$HERE/dev.sh" start > "$W/started" 2>> "$OUT/$part-start.log" ||
     stop_run "$part" "grove did not start in a new container $BASE on volume $VOLUME (its output: $OUT/$part-start.log)"
   C=$(head -1 "$W/started"); v=$(cat "$cid" 2>/dev/null)
   [[ $C =~ ^[0-9a-f]{12,64}$ ]] && [ "$C" = "$v" ] || stop_run "$part" "dev.sh start gave no container id that matches its cidfile ('$C', '$v')"
@@ -374,10 +371,8 @@ start_instance() {
 }
 stop_instance() {
   "$CLI" stop -t 30 "$C" >/dev/null 2>&1 || echo "cleanup: could not stop container $C of part $1: $CLI stop $C" >> "$OUT/status.txt"
-  deferring
-  if "$CLI" rm "$C" >/dev/null 2>&1; then : > "$W/cid-$1"; else echo "cleanup: could not remove container $C of part $1: $CLI rm -f $C" >> "$OUT/status.txt"; fi
-  if "$CLI" volume rm "$VOLUME" >/dev/null 2>&1; then disowned volumes "$VOLUME"; else echo "cleanup: could not remove volume $VOLUME of part $1: $CLI volume rm $VOLUME" >> "$OUT/status.txt"; fi
-  honoured
+  "$CLI" rm "$C" >/dev/null 2>&1 || echo "cleanup: could not remove container $C of part $1: $CLI rm -f $C" >> "$OUT/status.txt"
+  "$CLI" volume rm "$VOLUME" >/dev/null 2>&1 || echo "cleanup: could not remove volume $VOLUME of part $1: $CLI volume rm $VOLUME" >> "$OUT/status.txt"
   C=$BASE
 }
 reading() { local v; if v=$("$@" 2>/dev/null) && num "$v" >/dev/null; then echo "$v MiB"; else echo missing; fi; }
