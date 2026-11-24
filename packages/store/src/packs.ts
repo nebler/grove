@@ -1,12 +1,12 @@
-import { HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
+import { PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import { ofsBytes } from "./format/pack-write.js";
 import type { ObjectType } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Db, Tx } from "./db.js";
-import type { Meter } from "./meter.js";
-import type { Sql } from "./sql.js";
+import { Meter } from "./meter.js";
+import type { Gate } from "./sql.js";
 
 export interface Packed {
   pack: number;
@@ -68,8 +68,16 @@ export class PackCache {
 }
 
 
+const READ_BACK_TEXT_BYTES = PUSH_HELD_BYTES - HELD_BLOCKS * CHUNK_BYTES;
+const HEX_PER_BYTE = 2;
+
+const storedBytes = (rows: { hex: string }[]) => rows.reduce((n, r) => n + r.hex.length / HEX_PER_BYTE, 0);
+
+const nothing = () => 0;
+
 export class PackWriter {
   readonly #d: Db;
+  readonly #readBack = new Meter({ bytes: READ_BACK_TEXT_BYTES, items: 0, reach: 0 });
   readonly #blocks = new Map<number, Buffer>();
   #id: number | undefined;
   #length = 0;
@@ -90,7 +98,7 @@ export class PackWriter {
   async pack(): Promise<number> {
     if (this.#id !== undefined) return this.#id;
 
-    const [row] = await this.#d.transaction((tx) => tx.all<{ id: number }>("INSERT INTO packs (state, bytes) VALUES ('quarantine', 0) RETURNING id"));
+    const [row] = await this.#d.transaction((tx) => tx.sql.fixed<{ id: number }>(1, "INSERT INTO packs (state, bytes) VALUES ('quarantine', 0) RETURNING id"));
 
     if (!row) throw new Error("a new pack got no id");
 
@@ -146,7 +154,7 @@ export class PackWriter {
 
     const id = await this.pack();
 
-    await this.#d.transaction((tx) => tx.run("UPDATE packs SET bytes = ? WHERE id = ?", this.#length, id));
+    await this.#d.transaction((tx) => tx.sql.write("UPDATE packs SET bytes = ? WHERE id = ?", this.#length, id));
 
     return id;
   }
@@ -182,7 +190,8 @@ export class PackWriter {
 
     while (to + 1 < this.#rows && to + 1 < seq + READ_BACK_ROWS && !this.#blocks.has(to + 1)) to++;
 
-    const rows = await this.#d.packRows(await this.pack(), seq, to);
+    const rows = await this.#d.sql.charged<{ seq: number; hex: string }>(this.#readBack, { rows: to - seq + 1, bytes: (to - seq + 1) * CHUNK_BYTES * HEX_PER_BYTE, used: nothing },
+      "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", await this.pack(), seq, to);
 
     if (rows.length !== to - seq + 1) throw new Error(`pack ${this.#id} lacks rows between ${seq} and ${to}`);
 
@@ -212,7 +221,7 @@ export class PackWriter {
       const seqs = Array.from({ length: Math.min(CHUNK_WRITE_ROWS, rows - this.#rows) }, (_, i) => this.#rows + i);
       const params = seqs.flatMap((seq) => [id, seq, this.#held(seq).subarray(0, Math.min(CHUNK_BYTES, this.#length - seq * CHUNK_BYTES))]);
 
-      await this.#d.transaction((tx) => tx.run(`INSERT INTO pack_chunks (pack, seq, z) VALUES ${seqs.map(() => "(?, ?, ?)").join(",")}`, ...params));
+      await this.#d.transaction((tx) => tx.sql.write(`INSERT INTO pack_chunks (pack, seq, z) VALUES ${seqs.map(() => "(?, ?, ?)").join(",")}`, ...params));
       this.#rows += seqs.length;
     }
   }
@@ -222,20 +231,20 @@ export async function putLocated(tx: Tx, pack: number, entries: NewEntry[]): Pro
   for (let start = 0; start < entries.length; start += LOCATED_INSERT_ROWS) {
     const rows = entries.slice(start, start + LOCATED_INSERT_ROWS).map((e) => [e.at, e.oid, e.type, e.size, e.len, e.baseAt, e.base]);
 
-    await tx.run(`INSERT INTO located (pack, at, oid, type, size, len, base_at, base)
+    await tx.sql.write(`INSERT INTO located (pack, at, oid, type, size, len, base_at, base)
       SELECT ?, j.value ->> 0, unhex(j.value ->> 1), j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5, unhex(j.value ->> 6) FROM json_each(?) j`, pack, JSON.stringify(rows));
   }
 }
 
 export async function deletePack(d: Db, pack: number): Promise<void> {
-  await d.transaction((tx) => tx.run("DELETE FROM located WHERE pack = ?", pack));
+  await d.transaction((tx) => tx.sql.write("DELETE FROM located WHERE pack = ?", pack));
 
   for (;;) {
     const deleted = await d.transaction(async (tx) => {
-      const seqs = await tx.all<{ seq: number }>("SELECT seq FROM pack_chunks WHERE pack = ? ORDER BY seq LIMIT ?", pack, CHUNK_DELETE_ROWS);
+      const seqs = await tx.sql.page<{ seq: number }>(CHUNK_DELETE_ROWS, "SELECT seq FROM pack_chunks WHERE pack = ? ORDER BY seq", pack);
       const [first, last] = [seqs[0], seqs.at(-1)];
 
-      if (first && last) await tx.run("DELETE FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ?", pack, first.seq, last.seq);
+      if (first && last) await tx.sql.write("DELETE FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ?", pack, first.seq, last.seq);
 
       return seqs.length;
     });
@@ -243,7 +252,7 @@ export async function deletePack(d: Db, pack: number): Promise<void> {
     if (deleted < CHUNK_DELETE_ROWS) break;
   }
 
-  await d.transaction((tx) => tx.run("DELETE FROM packs WHERE id = ?", pack));
+  await d.transaction((tx) => tx.sql.write("DELETE FROM packs WHERE id = ?", pack));
 }
 
 const MORE = 0x80;
@@ -317,11 +326,11 @@ const ASKED = "json_each(?)";
 type BaseRow = { oid: string; pack: number | null; at: number | null; len: number | null; size: number; stored: number; baseAt: number | null; base: string | null };
 
 export class PackReader {
-  readonly #sql: Sql;
+  readonly #sql: Gate;
   readonly #meter: Meter;
   readonly #cache: PackCache;
 
-  constructor(sql: Sql, meter: Meter, cache: PackCache) {
+  constructor(sql: Gate, meter: Meter, cache: PackCache) {
     this.#sql = sql;
     this.#meter = meter;
     this.#cache = cache;
@@ -410,12 +419,8 @@ export class PackReader {
     }
 
     for (const [pack, seqs] of whole) {
-      const reserved = this.#meter.reserve("bytes", seqs.length * CHUNK_BYTES);
-
-      const rows = await this.#sql.execute<{ seq: number; hex: string }>(
+      const rows = await this.#sql.charged<{ seq: number; hex: string }>(this.#meter, { rows: seqs.length, bytes: seqs.length * CHUNK_BYTES, used: storedBytes },
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq IN (SELECT value FROM json_each(?))", pack, JSON.stringify(seqs));
-
-      reserved.settle(storedBytes(rows));
 
       for (const r of rows) {
         const z = Buffer.from(r.hex, "hex");
@@ -426,9 +431,7 @@ export class PackReader {
     }
 
     if (sparse.length) {
-      this.#meter.charge("bytes", sparse.reduce((n, p) => n + p.to - p.from, 0));
-
-      const rows = await this.#sql.execute<{ i: number; hex: string }>(
+      const rows = await this.#sql.charged<{ i: number; hex: string }>(this.#meter, { rows: sparse.length, bytes: sparse.reduce((n, p) => n + p.to - p.from, 0) },
         "SELECT j.key AS i, hex(substr(c.z, j.value ->> 2, j.value ->> 3)) AS hex FROM json_each(?) j JOIN pack_chunks c ON c.pack = j.value ->> 0 AND c.seq = j.value ->> 1",
         JSON.stringify(sparse.map((p) => [p.pack, p.seq, p.from + 1, p.to - p.from])));
 
@@ -454,12 +457,8 @@ export class PackReader {
     for (let from = first; from <= last; from += CHUNK_GROUP) {
       const to = Math.min(last, from + CHUNK_GROUP - 1);
 
-      const reserved = this.#meter.reserve("bytes", (to - from + 1) * CHUNK_BYTES);
-
-      const rows = await this.#sql.execute<{ seq: number; hex: string }>(
+      const rows = await this.#sql.charged<{ seq: number; hex: string }>(this.#meter, { rows: to - from + 1, bytes: (to - from + 1) * CHUNK_BYTES, used: storedBytes },
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", e.pack, from, to);
-
-      reserved.settle(storedBytes(rows));
 
       if (rows.length !== to - from + 1) lost(e);
 
@@ -469,22 +468,14 @@ export class PackReader {
     return joined(e, piecesOf(e).map((p, i) => parts[i]?.subarray(p.from, p.to) ?? lost(e)));
   }
 
-  rows(pack: number, first: number, last: number): Promise<{ seq: number; hex: string }[]> {
-    return this.#sql.execute<{ seq: number; hex: string }>("SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, last);
-  }
-
   async *bytesBetween(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
     const last = Math.floor((to - 1) / CHUNK_BYTES);
 
     for (let first = Math.floor(from / CHUNK_BYTES); first <= last; first += STREAM_READ_CHUNKS) {
       const end = Math.min(last, first + STREAM_READ_CHUNKS - 1);
 
-      const reserved = this.#meter.reserve("bytes", (end - first + 1) * CHUNK_BYTES);
-
-      const rows = await this.#sql.execute<{ seq: number; hex: string }>(
+      const rows = await this.#sql.charged<{ seq: number; hex: string }>(this.#meter, { rows: end - first + 1, bytes: (end - first + 1) * CHUNK_BYTES, used: storedBytes },
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, end);
-
-      reserved.settle(storedBytes(rows));
 
       if (rows.length !== end - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${end}`);
 
@@ -651,12 +642,10 @@ export class PackReader {
 
     const most = Math.min(from.length * CHAIN_ROWS_PER_ENTRY, from.length + Math.floor(this.#meter.left("bytes") / CHAIN_ROW_BYTES));
 
-    const rows = await this.#sql.execute<BaseRow>(`WITH RECURSIVE chain(pack, at) AS (SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j
+    const rows = await this.#sql.charged<BaseRow>(this.#meter, { rows: most, bytes: (most - from.length) * CHAIN_ROW_BYTES, used: (r) => Math.max(0, r.length - from.length) * CHAIN_ROW_BYTES }, `WITH RECURSIVE chain(pack, at) AS (SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j
         UNION SELECT l.pack, l.base_at FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at WHERE l.base_at IS NOT NULL LIMIT ?)
       SELECT lower(hex(l.oid)) AS oid, l.pack, l.at, l.len, l.size, l.base_at AS baseAt, nullif(lower(hex(l.base)), '') AS base
       FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at`, JSON.stringify(from.map((a) => [a.pack, a.at])), most);
-
-    this.#meter.charge("bytes", Math.max(0, rows.length - from.length) * CHAIN_ROW_BYTES);
 
     return rows;
   }
@@ -664,11 +653,9 @@ export class PackReader {
   async #basesById(ids: string[]): Promise<Map<string, BaseRow>> {
     if (!ids.length) return new Map();
 
-    this.#meter.charge("bytes", ids.length * CHAIN_ROW_BYTES);
-
     const asked = JSON.stringify(ids);
 
-    const rows = await this.#sql.execute<BaseRow>(`SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base,
+    const rows = await this.#sql.charged<BaseRow>(this.#meter, { rows: ids.length, bytes: ids.length * CHAIN_ROW_BYTES }, `SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base,
         NULL AS pick FROM ${ASKED} j JOIN objects o ON o.oid = j.value
       UNION ALL
       SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, min(l.pack)
@@ -686,9 +673,7 @@ export class PackReader {
     const read = async () => {
       if (!run.length) return;
 
-      this.#meter.charge("bytes", bytes);
-
-      const bodies = await this.#sql.execute<{ oid: string; hex: string }>("SELECT oid, hex(z) AS hex FROM objects WHERE oid IN (SELECT value FROM json_each(?))", JSON.stringify(run.map((r) => r.oid)));
+      const bodies = await this.#sql.charged<{ oid: string; hex: string }>(this.#meter, { rows: run.length, bytes }, "SELECT oid, hex(z) AS hex FROM objects WHERE oid IN (SELECT value FROM json_each(?))", JSON.stringify(run.map((r) => r.oid)));
       const sizes = new Map(run.map((r) => [r.oid, r.size]));
 
       for (const b of bodies) out.set(b.oid, decompress(Buffer.from(b.hex, "hex"), sizes.get(b.oid) ?? 0));
@@ -713,8 +698,6 @@ export class PackReader {
 }
 
 const packedOf = (r: BaseRow): Packed => ({ pack: r.pack ?? 0, at: r.at ?? 0, len: r.len ?? 0, baseAt: r.baseAt, base: r.base });
-
-const storedBytes = (rows: { hex: string }[]) => rows.reduce((n, r) => n + r.hex.length / 2, 0);
 
 const seqsOf = (e: Packed): [number, number] => [Math.floor(e.at / CHUNK_BYTES), Math.floor((e.at + e.len - 1) / CHUNK_BYTES)];
 

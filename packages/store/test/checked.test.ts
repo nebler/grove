@@ -99,11 +99,11 @@ interface Run {
 const KEEP = "INSERT OR REPLACE INTO special";
 
 const BY = "verdictsBy";
-const READ_BY = "SELECT v FROM meta WHERE k = ?";
+const READ_BY = "SELECT v FROM meta WHERE k = ? LIMIT ?";
 const FORGET = "DELETE FROM special";
 const SET_META = "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
 
-const keptByOf = async (sql: Sql) => (await sql.execute<{ v: string }>(READ_BY, BY))[0]?.v ?? null;
+const keptByOf = async (sql: Sql) => (await sql.execute<{ v: string }>(READ_BY, BY, 2))[0]?.v ?? null;
 
 const modeStatements = (r: Run) => r.reads.filter(([q, k]) => q === FORGET || ((q === READ_BY || q === SET_META) && k === BY));
 
@@ -475,7 +475,7 @@ describe("a store written by older code judges its special files again", () => {
       const r = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
       const verdict = problem === null ? "ok" : `blob <id>: ${problem}`;
 
-      assert.deepEqual([told(r), blobReads(r), modeStatements(r), await keptByOf(sql)], [[`refs/heads/main ${verdict}`], 1, [[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], "rust"]);
+      assert.deepEqual([told(r), blobReads(r), modeStatements(r), await keptByOf(sql)], [[`refs/heads/main ${verdict}`], 1, [[READ_BY, BY, 2], [FORGET], [SET_META, BY, "rust"]], "rust"]);
       assert.deepEqual(r.special, [[blob, "gitmodules", problem]]);
       assert.equal(r.keeps.length, 1);
     });
@@ -491,7 +491,7 @@ describe("a store written by older code judges its special files again", () => {
     const sql = await forkSql(base.sql);
     const r = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
 
-    assert.deepEqual([told(r), r.special, modeStatements(r), await keptByOf(sql)], [["refs/heads/main ok"], [[blob, "gitmodules", null]], [[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], "rust"]);
+    assert.deepEqual([told(r), r.special, modeStatements(r), await keptByOf(sql)], [["refs/heads/main ok"], [[blob, "gitmodules", null]], [[READ_BY, BY, 2], [FORGET], [SET_META, BY, "rust"]], "rust"]);
   });
 
   it("verdicts already marked `rust`: kept verdicts are reused, no blob is read again, and `verdictsBy` is written once", async () => {
@@ -504,8 +504,8 @@ describe("a store written by older code judges its special files again", () => {
     const second = await runOn(sql, base.pushed, [branch("next", next)], rustOf({ work: 0 }));
 
     assert.deepEqual([told(first), told(second), second.special], [["refs/heads/main ok"], ["refs/heads/next ok"], [[blob, "gitmodules", null]]]);
-    assert.deepEqual([modeStatements(first), first.keeps.length, blobReads(first)], [[[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], 1, 1]);
-    assert.deepEqual([modeStatements(second), second.keeps.length, blobReads(second)], [[[READ_BY, BY]], 0, 0]);
+    assert.deepEqual([modeStatements(first), first.keeps.length, blobReads(first)], [[[READ_BY, BY, 2], [FORGET], [SET_META, BY, "rust"]], 1, 1]);
+    assert.deepEqual([modeStatements(second), second.keeps.length, blobReads(second)], [[[READ_BY, BY, 2]], 0, 0]);
   });
 
   it("a push that fails after the kept verdicts were forgotten leaves them, and the old `verdictsBy`, as they were", async () => {
@@ -526,7 +526,7 @@ describe("a store written by older code judges its special files again", () => {
 
     const r = await runOn(failing(sql), base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
 
-    assert.deepEqual([r.threw, modeStatements(r), blobReads(r)], ["disk I/O error", [[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], 1]);
+    assert.deepEqual([r.threw, modeStatements(r), blobReads(r)], ["disk I/O error", [[READ_BY, BY, 2], [FORGET], [SET_META, BY, "rust"]], 1]);
     assert.deepEqual(before.filter((t) => t.startsWith("meta: ") || t.startsWith("special: ")), ['meta: [["k","verdictsBy"],["v","ts"]]', `special: [["oid","${blob}"],["kind","gitmodules"],["problem",null]]`]);
     assert.deepEqual(await dump(sql), before);
   });

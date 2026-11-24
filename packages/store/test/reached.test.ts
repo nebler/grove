@@ -29,7 +29,7 @@ const logging = (sql: Sql, log: string[]): Sql => ({
   execute: (query, ...params) => {
     if (query.includes("FROM refs")) log.push(`list refs ${params.join(" ")}`);
     else if (query.includes("AS quarantined, 0 AS rank")) log.push(`lookup ${JSON.parse(String(params[3])).length}`);
-    else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${params.length}`);
+    else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${params.length - 1}`);
     else if (query.includes("pack_chunks")) log.push("read chunks");
     else if (query.includes("JOIN located l ON l.pack =")) log.push("read bases");
     else log.push(query);

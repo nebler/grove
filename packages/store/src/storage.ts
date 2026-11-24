@@ -39,8 +39,7 @@ async function indexParents(sql: Sql) {
 
   if (!(await d.hasTrigger("quarantine_new"))) return;
 
-  const write = sql.execute.bind(sql);
-  const parentPageBytes = OID_HEX_BYTES * READ_BATCH_IDS;
+    const parentPageBytes = OID_HEX_BYTES * READ_BATCH_IDS;
 
   for await (const { oid, data } of d.commitsAfter("")) {
     let packedParents: string;
@@ -53,7 +52,7 @@ async function indexParents(sql: Sql) {
       throw e;
     }
 
-    if (packedParents.length === 0) await insertParentRows(write, [[oid, ROOT_COMMIT_PARENT]]);
+    if (packedParents.length === 0) await insertParentRows(d.sql, [[oid, ROOT_COMMIT_PARENT]]);
 
     for (let start = 0; start < packedParents.length; start += parentPageBytes) {
       const rows: [string, string][] = [];
@@ -61,7 +60,7 @@ async function indexParents(sql: Sql) {
 
       for (let offset = start; offset < end; offset += OID_HEX_BYTES) rows.push([oid, packedParents.slice(offset, offset + OID_HEX_BYTES)]);
 
-      await insertParentRows(write, rows);
+      await insertParentRows(d.sql, rows);
     }
   }
 
@@ -139,7 +138,7 @@ export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<nu
 }
 
 export async function markCleanIfSo(d: Tx) {
-  const [found] = await d.all<{ dirty: number }>(`SELECT EXISTS (SELECT 1 FROM quarantine)
+  const [found] = await d.sql.fixed<{ dirty: number }>(1, `SELECT EXISTS (SELECT 1 FROM quarantine)
     OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
     OR EXISTS (SELECT 1 FROM objects o WHERE EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(o.oid)))
     OR EXISTS (SELECT 1 FROM located a JOIN located b ON b.oid = a.oid AND b.pack > a.pack) AS dirty`);
