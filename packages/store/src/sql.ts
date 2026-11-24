@@ -48,7 +48,9 @@ function declarationOf(name: string): Compiled {
 function checked(name: string, statement: Compiled, rows: Row[]): number {
   const [first] = rows;
 
-  if (first && Object.keys(first).length !== statement.names.length + statement.sized.length) throw new Error(`${name} returned ${Object.keys(first).length} columns, not the ${statement.names.length + statement.sized.length} it declares`);
+  if (first && !(Object.keys(first).length === statement.names.length + statement.sized.length && statement.names.every((c) => c in first) && statement.sized.every((c) => c in first))) {
+    throw new Error(`${name} returned the columns ${Object.keys(first).join(", ")}, not the ones it declares`);
+  }
 
   let sized = 0;
 
@@ -90,12 +92,8 @@ export class Gate {
     this.#sql = sql;
   }
 
-  async fixed<N extends Of<"fixed">>(name: N, ...args: ArgsOf<N>): Promise<RowOf<N>[]> {
-    const rows = await this.#read(name, args, 1);
-
-    if (rows.length > this.#most(name, args)) throw new Error(`${name} returned more than the ${this.#most(name, args)} rows it is bounded by`);
-
-    return rows;
+  fixed<N extends Of<"fixed">>(name: N, ...args: ArgsOf<N>): Promise<RowOf<N>[]> {
+    return this.#read(name, args, 1);
   }
 
   page<N extends Of<"page">>(name: N, ...args: ArgsOf<N>): Promise<RowOf<N>[]> {
@@ -165,6 +163,8 @@ export class Gate {
 
   async #read<N extends Of<"fixed" | "page">>(name: N, args: unknown[], probe: number): Promise<RowOf<N>[]> {
     const rows = await this.#rows(name, args, probe);
+
+    if (rows.length > this.#most(name, args)) throw new Error(`${name} returned more than the ${this.#most(name, args)} rows it is bounded by`);
 
     checked(name, declarationOf(name), rows);
 

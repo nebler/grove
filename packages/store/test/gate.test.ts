@@ -85,6 +85,14 @@ describe("the gate checks what a host returns against the statement's declaratio
     });
   });
 
+  it("a page that returns more rows than it declares is refused: two rows for the one a new pack's insert returns", async () => {
+    assert.equal(await kind(gateOf(host([{ id: 1 }, { id: 2 }]).sql).page("newPack")), "Error");
+  });
+
+  it("a read whose first row has the declared number of columns under other names is refused", async () => {
+    assert.equal(await kind(gateOf(host([{ body: "a".repeat(40) }]).sql).fixed("refByName", "refs/heads/main")), "Error");
+  });
+
   it("a write that returns rows is refused", async () => {
     assert.equal(await kind(gateOf(host([{ one: 1 }]).sql).write("setMeta", "k", "v")), "Error");
   });
