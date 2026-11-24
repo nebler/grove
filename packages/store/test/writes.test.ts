@@ -8,6 +8,7 @@ import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon } from "../src/format/addon.js";
 import { parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
+import { ObjectBatch } from "../src/storage.js";
 import { editTree } from "../src/trees.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
@@ -389,6 +390,31 @@ describe("writes", () => {
     const { commit } = await repo.commit({ changes: deep(10), message: "deep" });
 
     assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p9/${"a/".repeat(1999)}f`))], [commit, "x"]);
+  });
+
+  it("an object of 8 MiB or more is inserted as soon as it is put, so nothing is held beside it while the next is compressed", async () => {
+    let inserts = 0;
+    const sql = spied(memorySql(), (q) => void (q.startsWith("INSERT OR IGNORE INTO objects") && inserts++));
+
+    await newRepo(sql);
+
+    const counted = await dbOf(sql).transaction(async (tx) => {
+      const batch = new ObjectBatch(tx);
+      const seen: number[] = [];
+
+      await batch.put("blob", Buffer.from("small"));
+      seen.push(inserts);
+      await batch.put("blob", randomBytes(8 << 20));
+      seen.push(inserts);
+      await batch.put("blob", Buffer.from("after"));
+      seen.push(inserts);
+      await batch.flush();
+      seen.push(inserts);
+
+      return seen;
+    });
+
+    assert.deepEqual(counted, [0, 2, 2, 3]);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {

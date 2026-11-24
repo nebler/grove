@@ -92,6 +92,8 @@ export class ObjectBatch {
     this.#rows.push({ o: { oid, type, size: data.length, z } });
     this.#bytes += z.length;
 
+    if (this.#bytes >= PUSH_BATCH_BYTES) await this.flush();
+
     return oid;
   }
 
