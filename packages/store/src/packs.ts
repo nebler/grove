@@ -412,12 +412,12 @@ export class PackReader {
     }
 
     for (const [pack, seqs] of whole) {
-      this.#meter.charge("bytes", seqs.length * CHUNK_BYTES);
+      const reserved = this.#meter.reserve("bytes", seqs.length * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq IN (SELECT value FROM json_each(?))", pack, JSON.stringify(seqs));
 
-      this.#giveBackShort(seqs.length, rows);
+      reserved.settle(storedBytes(rows));
 
       for (const r of rows) {
         const z = Buffer.from(r.hex, "hex");
@@ -456,12 +456,12 @@ export class PackReader {
     for (let from = first; from <= last; from += CHUNK_GROUP) {
       const to = Math.min(last, from + CHUNK_GROUP - 1);
 
-      this.#meter.charge("bytes", (to - from + 1) * CHUNK_BYTES);
+      const reserved = this.#meter.reserve("bytes", (to - from + 1) * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", e.pack, from, to);
 
-      this.#giveBackShort(to - from + 1, rows);
+      reserved.settle(storedBytes(rows));
 
       if (rows.length !== to - from + 1) lost(e);
 
@@ -469,10 +469,6 @@ export class PackReader {
     }
 
     return joined(e, piecesOf(e).map((p, i) => parts[i]?.subarray(p.from, p.to) ?? lost(e)));
-  }
-
-  #giveBackShort(reserved: number, rows: { hex: string }[]) {
-    this.#meter.giveBack("bytes", reserved * CHUNK_BYTES - rows.reduce((n, r) => n + r.hex.length / 2, 0));
   }
 
   rows(pack: number, first: number, last: number): Promise<{ seq: number; hex: string }[]> {
@@ -485,12 +481,12 @@ export class PackReader {
     for (let first = Math.floor(from / CHUNK_BYTES); first <= last; first += STREAM_READ_CHUNKS) {
       const end = Math.min(last, first + STREAM_READ_CHUNKS - 1);
 
-      this.#meter.charge("bytes", (end - first + 1) * CHUNK_BYTES);
+      const reserved = this.#meter.reserve("bytes", (end - first + 1) * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, end);
 
-      this.#giveBackShort(end - first + 1, rows);
+      reserved.settle(storedBytes(rows));
 
       if (rows.length !== end - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${end}`);
 
@@ -719,6 +715,8 @@ export class PackReader {
 }
 
 const packedOf = (r: BaseRow): Packed => ({ pack: r.pack ?? 0, at: r.at ?? 0, len: r.len ?? 0, baseAt: r.baseAt, base: r.base });
+
+const storedBytes = (rows: { hex: string }[]) => rows.reduce((n, r) => n + r.hex.length / 2, 0);
 
 const seqsOf = (e: Packed): [number, number] => [Math.floor(e.at / CHUNK_BYTES), Math.floor((e.at + e.len - 1) / CHUNK_BYTES)];
 

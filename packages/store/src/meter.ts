@@ -13,6 +13,10 @@ const SAY: Record<Counter, (limit: number) => string> = {
   reach: (l) => `over ${mib(l)} of commits and tags to look through`,
 };
 
+export interface Reservation {
+  settle(used: number): void;
+}
+
 export class Meter {
   readonly #limit: Allowance;
   readonly #left: Allowance;
@@ -36,10 +40,21 @@ export class Meter {
     return true;
   }
 
-  giveBack(c: Counter, n: number): void {
-    if (!(n >= 0 && this.#left[c] + n <= this.#limit[c])) throw new RangeError(`${n} ${c} given back, more than was taken`);
+  reserve(c: Counter, n: number): Reservation {
+    this.charge(c, n);
 
-    this.#left[c] += n;
+    let open = true;
+
+    return {
+      settle: (used) => {
+        if (!open) throw new Error(`a reservation of ${n} ${c} settled twice`);
+
+        if (!(used >= 0 && used <= n)) throw new RangeError(`${used} ${c} used of a reservation of ${n}`);
+
+        open = false;
+        this.#left[c] += n - used;
+      },
+    };
   }
 
   left(c: Counter): number {

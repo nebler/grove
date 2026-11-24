@@ -145,11 +145,10 @@ export interface Made {
 }
 
 function held<T>(edit: Meter, bytes: number, use: () => T): T {
-  edit.charge("bytes", bytes);
-
+  const reserved = edit.reserve("bytes", bytes);
   const out = use();
 
-  edit.giveBack("bytes", bytes);
+  reserved.settle(0);
 
   return out;
 }
@@ -196,14 +195,11 @@ export async function writeTree(batch: ObjectBatch, root: Dir, max: number, edit
       await batch.put("blob", bytesOf(e.content), e.oid);
     }
 
-    const charged = encodingBytes(dir) + 2 * deflateBound(encodedAtMost(dir));
-
-    edit.charge("bytes", charged);
-
+    const encoding = edit.reserve("bytes", encodingBytes(dir) + 2 * deflateBound(encodedAtMost(dir)));
     const tree = encoded(dir, root, ids, max);
     const oid = tree === null ? null : await batch.put("tree", tree);
 
-    edit.giveBack("bytes", charged);
+    encoding.settle(0);
     edit.charge("bytes", EDITED_ID_BYTES);
     ids.set(dir, oid);
   }
