@@ -727,17 +727,25 @@ one run of entries read (8 MiB) fit, since the walk is closed by then; a file-AP
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.
 
-**A commit's reservation.** Before admission a commit does only this: `staged` lists its changes'
-own keys once (the engine builds that list whole, for an object as for a `Proxy`'s `ownKeys`, as
-long as the caller's object already is: no JavaScript call lists keys lazily) and reads each value
-once into the snapshot, 128 bytes a path (`STAGED_FILE_BYTES`, `s` in all), and `checkCommit` walks
-the snapshot. From it `checkCommit` returns its declared bytes `d` (paths, contents, message and
-author, as charged against `maxPushBytes`), its largest object `o` (its largest file, or the commit it
-will make: 115 bytes of lines, the message, and the author and committer at 26 bytes beside their
-names and emails, at most the largest file a commit writes), the directories its paths name `t` (the
-root and each path's, at most the trees it can read), and a bound `n` on the state its paths can make:
-per path of `k` components and `b` bytes, `(k − 1)` directories at 384 + 3 × 128, `(k + 1)` entries
-at 384, `7b` and two ids, plus the root.
+**A commit's reservation.** Before admission a commit does only this: it reads its input's
+`changes` once, lists that object's own keys (the engine builds the list whole, for an object as for a
+`Proxy`'s `ownKeys`, whatever the store does: no JavaScript call lists keys lazily) and sums from the
+keys what admission needs (their count, their UTF-8 bytes counted from their code units, the
+directories they name and the bound `n` below), keeping nothing for a path. It is admitted on that:
+tier one's reservation with 8 MiB (`LISTED_CONTENT_BYTES`) for the contents, message and author it
+has not read, a figure that leaves the check's phase where it was. Only then does `staged` read the
+input's values, once each, into the snapshot, 128 bytes a path (`STAGED_FILE_BYTES`, `s` in all), and
+`checkCommit` walk it. Admission is granted at once when nothing waits and the budget has room, and
+then nothing runs between the call and the snapshot; when the commit must wait, its caller runs in
+the meantime, and what it changed is what the snapshot takes, once (the snapshot is late but single,
+so what lands is consistent). From the snapshot `checkCommit` returns its declared bytes `d` (paths,
+contents, message and author, as charged against `maxPushBytes`), its largest object `o` (its largest
+file, or the commit it will make: 115 bytes of lines, the message, and the author and committer at 26
+bytes beside their names and emails, at most the largest file a commit writes), the directories its
+paths name `t` (the root and each path's, at most the trees it can read), and the bound `n` on the
+state its paths can make: per path of `k` components and `b` bytes, `(k − 1)` directories at 384 + 3 ×
+128, `(k + 1)` entries at 384, `7b` and two ids, plus the root. A file's content is a string, a
+`Uint8Array` or `null` (a deletion); `undefined` is refused.
 
 A read holds more than the meter charges for it: a loose object comes back as hex (twice its stored
 bytes), is decoded into a buffer (once), inflates into zlib's pieces and then their join (twice its
@@ -772,23 +780,28 @@ tree's encoding, charged while it is made, is at most what its entries were char
 `P = 1 MiB` (`TIP_READ_BYTES`). Tier two is what the store's own limits let a commit read and hold,
 main's: the request's 262,144 items for the trees' entries, at most a file's size (`maxFileBytes`)
 for each tree and for the tip, and the request's 1 GiB in all: `T = min(1 GiB, t × maxFileBytes)`,
-`E = 2 × (n + 262,144 × 384 + 4 × T)`, `P = maxFileBytes`. A commit enters tier one; if one of
-tier one's meters refuses (a tree on its paths, its tip or its edit does not fit), it has written
-nothing, since writing begins only once its room is known, and it leaves admission and enters it
-again once, with tier two's reservation, and runs from the start, as a push's retry starts over. No
+`E = 2 × (n + 262,144 × 384 + 4 × T)`, `P = maxFileBytes`. A commit enters on its keys' reservation and runs tier one under it. If its snapshot shows that
+writing in tier one needs more than that reservation (its contents are larger than the 8 MiB allowed
+for), it still reads its tip and its trees and builds its edit under tier one's meters, which that
+reservation covers, and stops before it writes a row; if one of tier one's meters refuses (a tree on
+its paths, its tip or its edit does not fit), it stops there, having written nothing, since writing
+begins only once its room is known. Either way it leaves admission and enters it again once, with
+tier one's own figure for a commit whose trees fitted and tier two's for one whose did not, and runs
+from the start, as a push's retry starts over; if its trees no longer fit tier one by then (its
+branch moved), it is busy rather than trying a third time. No
 reservation is held while another is waited for, so nothing waits in a cycle. If tier two does not
 fit the budget the commit is busy, with a message that names what its trees need. Tier two refuses
 only by main's limits and the two this work added (the object limit and the 32 MiB file).
 
-Under Artifacts' limits a commit of 3 one-byte files reserves 67,116,977 bytes in tier one (the
-check's reads dominate); a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
-`maxPushBytes` raised to 128 MiB), 252,389,217; a commit of 64 MiB with a 32 MiB file among 20,002,
-330,418,588. A root tree holds a one-file commit in tier one up to 24,673 names of 10 bytes; past it,
-the commit's tier two reserves 671,092,376 bytes (`T` = 32 MiB, one tree). On a root tree of 200,000
+Under Artifacts' limits a commit of 3 one-byte files is admitted on its keys at 75,505,581 bytes
+and needs 67,116,977 of them in tier one (the check's reads dominate); a commit of 64 MiB with a
+32 MiB file among 20,002 is admitted on its keys at 159,626,056 and again in tier one at 330,418,588; a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
+`maxPushBytes` raised to 128 MiB) on its keys at 177,697,658 and again in tier one at 252,389,217. A root tree holds a one-file commit in tier one up to 24,673 names of 10 bytes; past it,
+the commit (admitted on its keys at 75,501,199) runs in tier two at 671,092,376 bytes (`T` = 32 MiB, one tree). On a root tree of 200,000
 such names (7.6 MB), the commit's process held at most 211 to 223 MB above what it held before (three
 runs, heap and external memory sampled at every statement and every charge, garbage included): a
 third of that bound, which also covers the larger trees main accepts. Where `main` reserved 128 MiB for
-every commit (and counted neither the reads' hex nor the edit), the 3 GiB default budget holds 47
+every commit (and counted neither the reads' hex nor the edit), the 3 GiB default budget holds 42
 small commits at once, and 4 in tier two.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold

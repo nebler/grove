@@ -1,3 +1,4 @@
+import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES } from "./limits.js";
 import { types } from "node:util";
 import type { Person } from "./commit.js";
 import { InputError } from "./errors.js";
@@ -36,7 +37,7 @@ const bufferOf = intrinsic<ArrayBufferLike>("buffer");
 const named = (path: string) => path.slice(0, 100);
 
 function stagedContent(path: string, value: unknown): Content | null {
-  if (value === null || value === undefined) return null;
+  if (value === null) return null;
 
   if (typeof value === "string") return { text: value };
 
@@ -77,22 +78,76 @@ function stagedExpect(expect: unknown): string | null | undefined {
   return expect === null ? null : optionalText(expect, "expect");
 }
 
-function stagedFiles(changes: unknown): StagedFile[] {
-  if (typeof changes !== "object" || changes === null) throw new InputError("a commit's changes are an object of paths");
+const PATH_ID_BYTES = 2 * EDITED_ID_BYTES;
 
-  return Object.keys(changes).map((path) => ({ path, content: stagedContent(path, field(changes, path)) }));
+export const DIRECTORY_BYTES = EDITED_DIR_BYTES + 3 * EDITED_ID_BYTES;
+
+function utf8Bytes(text: string): number {
+  let bytes = 0;
+
+  for (let at = 0; at < text.length; at++) {
+    const unit = text.charCodeAt(at);
+    const pair = unit >= 0xd800 && unit < 0xdc00 && at + 1 < text.length && text.charCodeAt(at + 1) >= 0xdc00 && text.charCodeAt(at + 1) < 0xe000;
+
+    bytes += unit < 0x80 ? 1 : unit < 0x800 ? 2 : pair ? 4 : 3;
+
+    if (pair) at++;
+  }
+
+  return bytes;
 }
 
-export function staged(c: unknown): Staged {
+export function directoriesOf(path: string): number {
+  let directories = 0;
+
+  for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) directories++;
+
+  return directories;
+}
+
+export function newStateOf(path: string): number {
+  const directories = directoriesOf(path);
+
+  return directories * DIRECTORY_BYTES + (directories + 2) * EDITED_ENTRY_BYTES + 7 * utf8Bytes(path) + PATH_ID_BYTES;
+}
+
+export interface Listing {
+  input: object;
+  changes: object;
+  paths: number;
+  pathBytes: number;
+  newState: number;
+  trees: number;
+}
+
+export function listed(c: unknown): Listing {
   if (typeof c !== "object" || c === null) throw new InputError("a commit is an object of changes and a message");
 
-  const [branch, expect, message, author, changes] = ["branch", "expect", "message", "author", "changes"].map((name) => field(c, name));
+  const changes = field(c, "changes");
+
+  if (typeof changes !== "object" || changes === null) throw new InputError("a commit's changes are an object of paths");
+
+  const keys = Object.keys(changes);
+  let [pathBytes, newState, trees] = [0, DIRECTORY_BYTES, 1];
+
+  for (const path of keys) {
+    pathBytes += utf8Bytes(path);
+    newState += newStateOf(path);
+    trees += directoriesOf(path);
+  }
+
+  return { input: c, changes, paths: keys.length, pathBytes, newState, trees };
+}
+
+export function staged(listing: Listing): Staged {
+  const { input, changes } = listing;
+  const [branch, expect, message, author] = ["branch", "expect", "message", "author"].map((name) => field(input, name));
 
   return {
     branch: optionalText(branch, "a branch"),
     expect: stagedExpect(expect),
     message: text(message, "a commit's message"),
     author: stagedPerson(author),
-    files: stagedFiles(changes),
+    files: Object.keys(changes).map((path) => ({ path, content: stagedContent(path, field(changes, path)) })),
   };
 }

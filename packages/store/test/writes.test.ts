@@ -5,9 +5,9 @@ import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import { deflateRawSync, deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
-import { type CommitInput, checkCommit } from "../src/commit.js";
-import { staged } from "../src/staged.js";
-import { Admission, commitReservation } from "../src/admission.js";
+import type { CommitInput } from "../src/commit.js";
+import { listed } from "../src/staged.js";
+import { Admission, listedReservation } from "../src/admission.js";
 import { BusyError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon, hashObject } from "../src/format/addon.js";
 import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
@@ -449,7 +449,7 @@ describe("writes", () => {
 
     await budgeted.init({ defaultBranch: "main" });
     writes.length = 0;
-    await assert.rejects(budgeted.commit({ changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees on this commit's paths need/.test(e.message));
+    await assert.rejects(budgeted.commit({ changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees and contents need \d+ bytes of the memory budget/.test(e.message));
     assert.deepEqual(writes, []);
 
     const repo = new Repository(sql, { limits });
@@ -499,12 +499,12 @@ describe("writes", () => {
     }
   });
 
-  it("a commit on a tip as large as the store takes reads its tree's line alone: 3 files on a 32 MiB tip reserve 67,116,977 bytes and land, no statement returning 64 KiB, and a byte less is busy before a statement runs", async () => {
+  it("a commit on a tip as large as the store takes reads its tree's line alone: 3 files on a 32 MiB tip reserve 75,505,581 bytes and land, no statement returning 64 KiB, and a byte less is busy before a statement runs", async () => {
     const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
     const statements: number[] = [];
     const sql = spied(memorySql(), (_q, rows) => void statements.push(rows.reduce((n, r) => n + Object.values(r).reduce((m: number, v) => m + String(v).length, 0), 0)));
     const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
-    const reserved = commitReservation(checkCommit(staged(small), LIMITS), LIMITS);
+    const reserved = listedReservation(listed(small), LIMITS);
 
     await newRepo(sql);
     await new Repository(sql, { limits: LIMITS }).commit({ changes: { big: "tip" }, message: randomBytes(24 << 20).toString("base64").slice(0, (32 << 20) - 300) });
@@ -517,7 +517,7 @@ describe("writes", () => {
       outcomes.push(statements.length === 0 ? "nothing ran" : Math.max(...statements) < 64 << 10);
     }
 
-    assert.deepEqual([reserved, outcomes], [67_116_977, ["landed", true, "busy", "nothing ran"]]);
+    assert.deepEqual([reserved, outcomes], [75_505_581, ["landed", true, "busy", "nothing ran"]]);
   });
 
   it("a pushed tip whose zlib stream pads its first line past the prefix read is read whole: a small one in tier one, one of 2 MiB, past tier one's 1 MiB, in tier two", async () => {

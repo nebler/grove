@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { Admission } from "../src/admission.js";
+import type { CommitInput } from "../src/commit.js";
 import { BusyError } from "../src/errors.js";
 import { hashObject } from "../src/format/addon.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -9,6 +12,7 @@ import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, pack } from "./packs.js";
+import { text } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -17,13 +21,31 @@ const ONE = Buffer.from("1");
 
 class Watched extends Admission {
   readonly asked: number[] = [];
+  readonly heldAsAsked: number[] = [];
+
+  override tryEnter(bytes: number) {
+    const granted = super.tryEnter(bytes);
+
+    if (granted === null) return null;
+
+    this.asked.push(bytes);
+
+    return granted;
+  }
 
   override enter(bytes: number, waitMs: number) {
     this.asked.push(bytes);
+    collect();
+    this.heldAsAsked.push(process.memoryUsage().heapUsed);
 
     return super.enter(bytes, waitMs);
   }
 }
+
+v8.setFlagsFromString("--expose_gc");
+
+// SAFETY: --expose_gc exposes V8's global gc() function inside a new VM context.
+const collect = vm.runInNewContext("gc") as () => void;
 
 const nameOf = (i: number, bytes: number) => `n${i}`.padEnd(bytes, "x");
 
@@ -75,10 +97,46 @@ describe("a commit's two tiers of admission", () => {
     for (const [names, nameBytes] of [[19_000, 200], [100_000, 10], [200_000, 10]] as const) outcomes.push(await committedOn(names, nameBytes, 3 * 2 ** 30));
 
     assert.deepEqual(outcomes, [
-      { asked: [67_112_600, 671_092_376], tree: gitTree(19_000, 200) },
-      { asked: [67_112_600, 671_092_376], tree: gitTree(100_000, 10) },
-      { asked: [67_112_600, 671_092_376], tree: gitTree(200_000, 10) },
+      { asked: [75_501_199, 671_092_376], tree: gitTree(19_000, 200) },
+      { asked: [75_501_199, 671_092_376], tree: gitTree(100_000, 10) },
+      { asked: [75_501_199, 671_092_376], tree: gitTree(200_000, 10) },
     ]);
+  });
+
+  it("a million paths against a budget of nothing are busy before the snapshot: what the heap keeps as admission is asked is under three times the key list, and no value is read", async () => {
+    const changes: CommitInput["changes"] = Object.fromEntries(Array.from({ length: 1_000_000 }, (_, i) => [`p${i}`, null]));
+    let read = 0;
+
+    Object.defineProperty(changes, "watched", { enumerable: true, get: () => (read++, "x") });
+    collect();
+
+    const before = process.memoryUsage().heapUsed;
+    const admission = new Watched(0, { requestWaitMs: 25 });
+    const repo = new Repository(memorySql(), { limits: LIMITS, admission });
+    const refused = await repo.commit({ changes, message: "a million" }).then(() => "landed", (e: Error) => e instanceof BusyError);
+    const grown = (admission.heldAsAsked[0] ?? Infinity) - before;
+
+    assert.deepEqual([refused, read, admission.asked.length, grown < 3 * 8 * 1_000_001], [true, 0, 1, true]);
+  });
+
+  it("a change its caller makes while the commit waits for admission is the one that lands, taken once", async () => {
+    const admission = new Admission(80 << 20, { requestWaitMs: 5_000 });
+    const repo = new Repository(memorySql(), { limits: LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const holder = await admission.enter(80 << 20, 0);
+    const changes: CommitInput["changes"] = { f: "before" };
+    const c = { changes, message: "before" };
+    const pending = repo.commit(c);
+
+    changes.f = Buffer.from("while waiting");
+    c.message = "while waiting";
+    holder?.();
+
+    const { commit } = await pending;
+
+    assert.deepEqual([text(await repo.read("main", "f")), (await repo.readCommit(commit))?.message], ["while waiting", "while waiting\n"]);
   });
 
   it("a 3-file commit on a small tree is admitted once, in tier one, at its small reservation", async () => {
@@ -90,7 +148,7 @@ describe("a commit's two tiers of admission", () => {
     admission.asked.length = 0;
     await repo.commit({ changes: { a: "1", b: "2", c: "3" }, message: "m" });
 
-    assert.deepEqual(admission.asked, [67_116_977]);
+    assert.deepEqual(admission.asked, [75_505_581]);
   });
 
   it("with room for tier one and not tier two, a small commit lands and a wide tree's is busy, reading nothing past its lookup and writing nothing", async () => {
@@ -111,7 +169,7 @@ describe("a commit's two tiers of admission", () => {
     const repo = new Repository(sql, { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
     const refused = await repo.commit({ changes: { a: ONE }, message: "one file" }).then(() => "landed", (e: Error) => (e instanceof BusyError ? e.message : `${e.message}`));
 
-    assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the trees on this commit's paths need 671092376 bytes of the memory budget: try again", [], true]);
+    assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the commit's trees and contents need 671092376 bytes of the memory budget: try again", [], true]);
 
     const fresh = new Repository(memorySql(), { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
 
@@ -125,8 +183,8 @@ describe("a commit's two tiers of admission", () => {
     for (const names of [24_673, 24_674]) outcomes.push(await committedOn(names, 10, 3 * 2 ** 30));
 
     assert.deepEqual(outcomes, [
-      { asked: [67_112_600], tree: gitTree(24_673, 10) },
-      { asked: [67_112_600, 671_092_376], tree: gitTree(24_674, 10) },
+      { asked: [75_501_199], tree: gitTree(24_673, 10) },
+      { asked: [75_501_199, 671_092_376], tree: gitTree(24_674, 10) },
     ]);
   });
 });

@@ -38,9 +38,9 @@ describe("a commit's input, taken at the boundary", () => {
     assert.deepEqual([text(await repo.read("main", "f")), (await repo.stat("main", "f"))?.size], ["hello", 5]);
   });
 
-  it("only strings, Uint8Arrays (Buffer among them) and null are contents: a DataView and other typed arrays are refused before anything is read", async () => {
+  it("only strings, Uint8Arrays (Buffer among them) and null are contents: a DataView, other typed arrays and undefined are refused before anything is read", async () => {
     const repo = await newRepo();
-    const others = [new DataView(new ArrayBuffer(4)), new Uint16Array(2), new Int8Array(4), new Float64Array(1), new Uint8ClampedArray(4)];
+    const others = [new DataView(new ArrayBuffer(4)), new Uint16Array(2), new Int8Array(4), new Float64Array(1), new Uint8ClampedArray(4), undefined];
 
     for (const f of others) {
       const changes: CommitInput["changes"] = {};

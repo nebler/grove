@@ -1,4 +1,4 @@
-import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
+import { EDITED_ENTRY_BYTES, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
 import { editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { addon, checksOf } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
@@ -10,7 +10,7 @@ import { type Commit, encodeCommit, isOid } from "./format/objects.js";
 import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
-import type { Content, Staged, StagedFile } from "./staged.js";
+import { type Content, DIRECTORY_BYTES, type Staged, type StagedFile, directoriesOf, newStateOf } from "./staged.js";
 import { editTree, objectsMade, writeTree } from "./trees.js";
 
 export interface Person {
@@ -66,6 +66,8 @@ export function checkWritesDoNotOverlapChanges(files: StagedFile[]): void {
 
 export class OverTierOne extends LimitError {}
 
+export class FitsTierOne extends LimitError {}
+
 export interface CommitSize {
   declared: number;
   staging: number;
@@ -74,22 +76,8 @@ export interface CommitSize {
   newState: number;
 }
 
-const PATH_ID_BYTES = 2 * EDITED_ID_BYTES;
-const DIRECTORY_BYTES = EDITED_DIR_BYTES + 3 * EDITED_ID_BYTES;
 
-function directoriesOf(path: string): number {
-  let directories = 0;
 
-  for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) directories++;
-
-  return directories;
-}
-
-function newStateOf(path: string): number {
-  const directories = directoriesOf(path);
-
-  return directories * DIRECTORY_BYTES + (directories + 2) * EDITED_ENTRY_BYTES + 7 * Buffer.byteLength(path) + PATH_ID_BYTES;
-}
 
 const SIGNATURE_BYTES = 26;
 const COMMIT_LINES_BYTES = 115;
@@ -188,6 +176,8 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
   const bytes = commitBytes(commit);
 
   if (bytes > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
+
+  if (!tier.writes) throw new FitsTierOne("the commit's contents need more than its keys' reservation, and its trees fit tier one");
 
   const batch = new ObjectBatch(tx);
 

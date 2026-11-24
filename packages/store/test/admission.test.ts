@@ -7,9 +7,7 @@ import { describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { gzipSync } from "node:zlib";
-import { Admission, commitReservation, minBudget, worstCase } from "../src/admission.js";
-import { type CommitInput, checkCommit } from "../src/commit.js";
-import { staged } from "../src/staged.js";
+import { Admission, minBudget, worstCase } from "../src/admission.js";
 import { BusyError, LimitError } from "../src/errors.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { type GitHttpResult, gitHttp } from "../src/git-http.js";
@@ -136,25 +134,33 @@ describe("Admission", () => {
     });
   });
 
-  it("a commit reserves what it will do: 3 files 67,116,977 bytes, a commit of 64 MiB with a 32 MiB file 330,418,588, and a budget a byte short of that admits the first and refuses the second as busy", async () => {
+  it("a commit is admitted on what its keys need, and again once on what its contents turn out to: 3 files once at 75,505,581, 64 MiB with a 32 MiB file at 159,626,056 then in tier one at 330,418,588, and a byte less than that is busy", async () => {
     const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
     const files = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`f${String(i).padStart(5, "0")}`, "x"]));
     const large = { changes: { ...files, a: Buffer.alloc(32 << 20), b: Buffer.alloc((32 << 20) - 140_003) }, message: "m" };
-    const reserved = (c: CommitInput) => commitReservation(checkCommit(staged(c), PROD_LIMITS), PROD_LIMITS);
-
-    assert.deepEqual([reserved(small), reserved(large)], [67_116_977, 330_418_588]);
-
     const outcomes = [];
 
     for (const budget of [330_418_588, 330_418_587]) {
-      const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission: new Admission(budget, { requestWaitMs: 25 }) });
+      const asked: number[] = [];
+      const admission = new Admission(budget, { requestWaitMs: 25 });
+      const [tryEnter, enter] = [admission.tryEnter.bind(admission), admission.enter.bind(admission)];
+
+      admission.tryEnter = (bytes) => (asked.push(bytes), tryEnter(bytes));
+      admission.enter = (bytes, waitMs) => (asked.push(bytes), enter(bytes, waitMs));
+
+      const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
 
       await repo.init({ defaultBranch: "main" });
 
       for (const c of [small, large]) outcomes.push(await repo.commit(c).then(() => "landed", (e: Error) => (e instanceof BusyError ? "busy" : e.message)));
+
+      outcomes.push(asked);
     }
 
-    assert.deepEqual(outcomes, ["landed", "landed", "landed", "busy"]);
+    assert.deepEqual(outcomes, [
+      "landed", "landed", [75_505_581, 159_626_056, 330_418_588],
+      "landed", "busy", [75_505_581, 159_626_056, 330_418_588],
+    ]);
   });
 
   it("refuses to construct a Repository with an Admission and non-finite limits", () => {
