@@ -3,7 +3,7 @@ import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Allowance, KeptList, KeptMap } from "../src/kept.js";
-import { type Compiled, compiled, each, lineOf } from "./source-types.js";
+import { type Compiled, SRC, compiled, each, lineOf } from "./source-types.js";
 
 const GROWING = new Set(["Map", "Set", "WeakMap", "WeakSet", "ReadonlyMap", "ReadonlySet"]);
 
@@ -16,7 +16,18 @@ const ALLOWED = {
   "git-http.ts#NEEDS_MORE": "two error codes, a constant",
   "sql.ts#COMPILED": "one entry for each declared statement, a constant",
   "statements.ts#SCHEMA_STATEMENTS": "the names of the schema's statements, a constant",
+  "statements.ts#STATEMENTS": "the declared statements, whose widths are lists of constants, a constant",
 } satisfies Record<string, string>;
+
+const KEPT = new Set(["KeptMap", "KeptList"]);
+
+const ownRecord = (t: ts.Type) => {
+  const symbol = t.getSymbol();
+
+  return ((symbol?.flags ?? 0) & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) !== 0 || (symbol?.declarations ?? []).some((d) => d.getSourceFile().fileName.startsWith(SRC));
+};
+
+const isReference = (t: ts.Type): t is ts.TypeReference => "target" in t;
 
 function grows(c: Compiled, t: ts.Type, seen = new Set<ts.Type>()): boolean {
   if (t.flags & ts.TypeFlags.Any) return true;
@@ -27,11 +38,21 @@ function grows(c: Compiled, t: ts.Type, seen = new Set<ts.Type>()): boolean {
 
   if (t.isUnion() || t.isIntersection()) return t.types.some((u) => grows(c, u, seen));
 
-  if ((c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(t.getSymbol()?.name ?? "")) return true;
+  const name = t.getSymbol()?.name ?? "";
 
-  const record = ((t.getSymbol()?.flags ?? 0) & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) !== 0 && t.getCallSignatures().length === 0;
+  if (KEPT.has(name)) return false;
 
-  return record && c.checker.getPropertiesOfType(t).some((p) => grows(c, c.checker.getTypeOfSymbol(p), seen));
+  if ((c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(name)) return true;
+
+  if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length) return false;
+
+  const args = isReference(t) ? c.checker.getTypeArguments(t) : [];
+
+  if (args.some((a) => grows(c, a, seen))) return true;
+
+  const aClass = ((t.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0;
+
+  return !aClass && ownRecord(t) && c.checker.getPropertiesOfType(t).some((p) => grows(c, c.checker.getTypeOfSymbol(p), seen));
 }
 
 function accessors(c: Compiled): string[] {
@@ -77,6 +98,30 @@ describe("what the store keeps past a call grows only through a charge", () => {
       unallowed: [],
       allowed: Object.keys(ALLOWED).sort(),
     });
+  });
+
+  it("a Map or Set held through a record's named type is found to any depth: an interface, a type alias, a union, an intersection, a generic interface or class and an interface inside an interface", () => {
+    const text = [
+      "interface Plan { rows: Map<string, Buffer> }",
+      "type Alias = { ids: Set<string> };",
+      "interface Box<T> { value: T }",
+      "interface Outer { inner: Plan }",
+      "export class C {",
+      "  held: Plan = { rows: new Map() };",
+      "  aliased: Alias = { ids: new Set() };",
+      "  either: Plan | undefined = undefined;",
+      "  both: Plan & { n: number } = { rows: new Map(), n: 1 };",
+      "  boxed: Box<Map<string, string>> = { value: new Map() };",
+      "  deep: Outer = { inner: { rows: new Map() } };",
+      "  fine: Box<string> = { value: \"x\" };",
+      "  generic: Holder<Set<string>> = new Holder(new Set());",
+      "}",
+      "class Holder<T> { constructor(readonly value: T) {} }",
+    ].join("\n");
+
+    assert.deepEqual(unkept(compiled([{ path: "nested.ts", text }])).filter((k) => k.startsWith("nested.ts")).sort(), [
+      "nested.ts#aliased", "nested.ts#both", "nested.ts#boxed", "nested.ts#deep", "nested.ts#either", "nested.ts#generic", "nested.ts#held",
+    ]);
   });
 
   it("no record in the store's source has an accessor, which freezing would not stop from changing what it returns: a getter or setter in an object literal, or Object.defineProperty, is found", () => {
