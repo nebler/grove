@@ -115,16 +115,16 @@ its pack (an Artifacts clone of workerd received a 204 MiB pack for a 94 MiB sou
 whole push 2.83 times the pack in grove's data dir (workerd's push grew it 266 MiB) and 0.78 times
 in plain git's (73 MiB); 373 KiB a session and 133 KiB a fork (the largest measured). Where the
 client and grove's data share a filesystem, the two are summed. Memory: grove's container must be
-allowed the part's measured container anon peak (express 531 MiB, workerd 970 MiB, sessions and
-forks 1,091 MiB, the peak of many.sh with 10 repositories active; these do not grow with the
-sources or the settings), and the machine must have that
-peak less what the container holds now, plus 21 MiB for plain git and one pack's size for each clone
-at once. On the step 4 server (8 GB, about 5 GB available, about 7 GB of disk free) the estimate
-for the full run is 1.1 GB of memory on the machine with 400 MiB already in grove's container and,
-with workerd's 94 MiB pack, about 0.7 GB beside grove's data and four of workerd's checkouts plus
-0.8 GB of work trees: by that estimate it fits if that checkout is under about 1.4 GB, which the check
-measures on the server. `bench-scripts.test.ts` runs the check with those memory and disk
-figures and small sources, and with too little of each.
+allowed the part's measured container anon peak (express 573 MiB, its 10 clones at once in the run
+of 2026-11-23 at `bfa49b5`, the first part of that run; workerd 970 MiB, measured on a fresh instance
+before it, since that run's workerd part followed the others in one instance; sessions and forks
+1,091 MiB, the peak of many.sh with 10 repositories active; these do not grow with the sources or
+the settings), and the machine must have that peak less what the container holds now, plus 21 MiB
+for plain git and one pack's size for each clone at once. `--plan` prints the estimate for the
+machine it runs on, and each run's `summary.md` records the estimate it was checked against
+(`room estimate`), which the figures above give beside what was measured; `scripts/bench-page.sh`
+names any measured peak above the check's. `bench-scripts.test.ts` runs the check with an 8 GB
+server's memory and disk (5 GB available, 7 GB free) and small sources, and with too little of each.
 
 ## The four parts
 
@@ -171,8 +171,8 @@ under lighttpd, the reference; GitHub's and Cloudflare's servers are not it.
   place, over the internet, while grove's figures are over loopback. Artifacts replicates and serves
   from Cloudflare's network; grove is one process and one engine on one machine, with no replication.
 - **Cloudflare's 40 MB is a peak of unpublished scope.** grove's figures are a container's anon peak
-  and two processes' RSS after the push; none of them measures what Cloudflare's does, and no ratio
-  between them is given here.
+  and two processes' RSS; none of them measures what Cloudflare's does. The figures above give
+  grove's beside it as two numbers, and say whether grove's is above it; no ratio is given.
 - **The engine is a process of its own,** in the same container. The container's anon figures include
   it; the process RSS figures are each process alone. grove's disk is the engine's data dir.
 - **The workerd figures need three limits raised** (`GROVE_TEST_MAX_PUSH_BYTES`, `GROVE_TEST_MAX_OBJECTS`,

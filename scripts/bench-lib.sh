@@ -230,7 +230,7 @@ sizes() {
   num "$pack" >/dev/null && num "$tree" >/dev/null && echo "$pack $tree"
 }
 export RUST_IMAGE=docker.io/library/rust:1.99.1-slim-bookworm RUST_IMAGE_MIB=796 NODE_IMAGE=docker.io/library/node:22-bookworm-slim NODE_IMAGE_MIB=251 BUILT_MIB=146 INSTALLED_MIB=341 BUILD_PEAK_MIB=955 INSTALL_PEAK_MIB=1121
-export PEAK_EXPRESS=531 PEAK_WORKERD=970 PEAK_SESSIONS=1091 PEAK_PLAIN_GIT=21 PEAK_MANY=1284 MANY_KIB=2500 SESSION_KIB=373 FORK_KIB=133
+export PEAK_EXPRESS=573 PEAK_WORKERD=970 PEAK_SESSIONS=1091 PEAK_PLAIN_GIT=21 PEAK_MANY=1284 MANY_KIB=2500 SESSION_KIB=373 FORK_KIB=133
 clone_mib() { echo $(( $2 + $1 * 217 / 100 + 1 )); }
 pushed_mib() { echo $(( $1 * (283 + 78) / 100 + 1 )); }
 room() {

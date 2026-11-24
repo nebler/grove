@@ -693,7 +693,7 @@ sleep 1 while 1;
       "- source: workerd: /src/workerd.git, main at ca34b08b7, 13891 commits, 132563 objects reachable, packs 94.28 MiB",
       "", "## Status", "", "Every part ran and every figure is present.",
       "", "## git", "", fresh(120, 150, 40), "", "| metric | runs | grove | plain git | grove / git |", "|---|---|---|---|---|",
-      `| 10 clones at once: ${peak} | 2 | 573 MiB | 21 MiB | 27.3x |`, "| 10 clones at once: total | 2 | 3885 ms | 2957.5 ms | 1.3x |",
+      `| 10 clones at once: ${peak} | 2 | 600 MiB | 21 MiB | 28.6x |`, "| 10 clones at once: total | 2 | 3885 ms | 2957.5 ms | 1.3x |",
       "| clone, after 45 s idle | 2 | 940.5 ms |  |  |", "| clone, awake | 5 | 697 ms | 636 ms | 1.1x |", "| fetch, one new commit | 5 | 125 ms | 56 ms | 2.2x |",
       "| fork (server's forkMs) | 5 | 87 ms |  |  |", "| ls-remote | 5 | 67 ms | 35 ms | 1.9x |", "| push, one small commit | 5 | 124 ms | 63 ms | 2.0x |",
       "| push, whole repository | 3 | 2421 ms | 955 ms | 2.5x |", `| push, whole repository: ${peak} | 3 | 439 MiB | 9 MiB | 48.8x |`,
@@ -743,7 +743,7 @@ sleep 1 while 1;
         "| express: push, whole repository | 2421 ms | 955 ms | |",
         "| express: clone, awake / after 45 s idle | 697 ms / 940.5 ms | 636 ms | |",
         "| express: 10 clones at once | 3885 ms | 2957.5 ms | |",
-        "| express: 10 clones at once, container anon peak | 573 MiB | 21 MiB | |",
+        "| express: 10 clones at once, container anon peak | 600 MiB | 21 MiB | |",
         "| express: push of one small commit / fetch of it | 124 ms / 125 ms | 63 ms / 56 ms | |",
         "| express: ls-remote | 67 ms | 35 ms | |",
         "| express: fork, the server's own time | 87 ms | no equivalent | |",
@@ -765,7 +765,7 @@ sleep 1 while 1;
       assert.match(readme, /grove at `abc1234`\. Each part started on a fresh instance\.\n/);
       assert.match(doc, /grove's memory is far above Cloudflare's published figure: its container anon peak during workerd's push was\n {2}900 MiB, and 5 s after the push grove's process held 520 MiB and the engine's 300 MiB; Cloudflare published a 40 MB\n/);
       assert.equal(stderr.split("\n").filter((l) => l.startsWith("note: ")).join("\n"), [
-        `note: git's 10 clones at once: ${peak} was 573 MiB, above the room check's PEAK_EXPRESS=531 (scripts/bench-lib.sh)`,
+        `note: git's 10 clones at once: ${peak} was 600 MiB, above the room check's PEAK_EXPRESS=573 (scripts/bench-lib.sh)`,
         "note: sessions's container anon peak (100 ms samples) was 1203 MiB, above the room check's PEAK_SESSIONS=1091 (scripts/bench-lib.sh)",
       ].join("\n"));
     });
