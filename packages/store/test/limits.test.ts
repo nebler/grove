@@ -223,20 +223,29 @@ describe("limits charged where bytes are read", () => {
     await repo.commit({ changes: { a: "x" }, message: "m", author });
   });
 
-  it("a commit writes at most a push's objects, a blob a file, a tree a directory and itself: 8 at a limit of 8 land, 9 are refused before a statement runs", async () => {
-    const { repo, n } = await countedRepo({ ...LIMITS, maxObjects: 8 });
+  it("a commit is held to a push's objects, counting the distinct ones it makes: at the limit it lands, one more is refused with nothing written", async () => {
+    const writes: string[] = [];
+    const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
+    const limited = (maxObjects: number) => new Repository(sql, { limits: { ...LIMITS, maxObjects } });
+    const over = (made: number, limit: number) => (e: Error) => e instanceof LimitError && e.message === `the commit makes ${made} objects, over the limit of ${limit} objects of a push`;
     const eight = { a: "1", b: "2", "d/c": "3", "d/e/f": "4" };
-    const overObjects = (e: Error) => e instanceof LimitError && e.message === "the commit writes up to 9 objects, over the limit of 8 objects of a push";
 
-    const { commit } = await repo.commit({ changes: eight, message: "eight" });
+    await newRepo(sql);
 
-    assert.deepEqual([(await repo.metrics()).objects, await repo.resolve("main")], [8, commit]);
+    const outcomes = [];
 
-    n.statements = 0;
+    for (const [limit, changes] of [[8, eight], [2, { "p/q/r/s/t/u/v/w": null }], [3, { x: "same", y: "same" }], [2, { a: null, b: null, x: null, y: null, d: null }]] as const) {
+      outcomes.push((await limited(limit).commit({ changes, message: "at the limit" })).moved.to === (await limited(limit).resolve("main")));
+    }
 
-    await assert.rejects(repo.commit({ changes: { ...eight, g: "5" }, message: "nine" }), overObjects);
-    await assert.rejects(repo.commit({ changes: { "p/q/r/s/t/u/v/w": null }, message: "trees" }), overObjects);
-    assert.equal(n.statements, 0);
+    assert.deepEqual(outcomes, [true, true, true, true]);
+    assert.deepEqual(await limited(2).list("main", ""), []);
+
+    writes.length = 0;
+    await assert.rejects(limited(8).commit({ changes: { ...eight, g: "5" }, message: "nine" }), over(9, 8));
+    await assert.rejects(limited(3).commit({ changes: { x: "1", y: "2" }, message: "four" }), over(4, 3));
+    await assert.rejects(limited(1).commit({ changes: { "p/q": null }, message: "two" }), over(2, 1));
+    assert.deepEqual(writes, []);
   });
 
   it("include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does", async () => {

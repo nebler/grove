@@ -261,7 +261,7 @@ export class Repository {
 
         const branch = branchRef(c.branch ?? defaultBranch);
 
-        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits)));
+        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits), this.limits.maxObjects));
 
         if ("refused" in written) throw new InputError(written.refused);
 

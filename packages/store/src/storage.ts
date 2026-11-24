@@ -81,8 +81,7 @@ export class ObjectBatch {
     this.#tx = tx;
   }
 
-  async put(type: ObjectType, data: Uint8Array): Promise<string> {
-    const oid = hashObject(type, data);
+  async put(type: ObjectType, data: Uint8Array, oid = hashObject(type, data)): Promise<string> {
     const z = compress(data);
 
     if (this.#rows.length === OBJECT_INSERT_ROWS || (this.#rows.length && this.#bytes + z.length > PUSH_BATCH_BYTES)) await this.flush();
