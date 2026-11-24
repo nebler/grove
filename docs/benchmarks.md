@@ -55,38 +55,33 @@ GROVE_HOST=root@<server> GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf G
   EXPRESS_REPO=/root/grove-work/express WORKERD_REPO=/root/grove-work/workerd.git scripts/bench-server.sh
 ```
 
-The container named by `GROVE_CONTAINER` and the directory named by `GROVE_DIR` are created,
-replaced and owned by the run: `bench-server.sh` syncs the checkout into the directory with
-`--delete`, restarts the container with the test limits and 3 GiB, and refuses an unnamed target and
-the main instance's names (`grove`, `/root/grove`). With `--plan` it sends bench.sh from this
-checkout over one ssh, says what the run would create or replace (the container, the directory, the
+The directory named by `GROVE_DIR` is created, replaced and owned by the run: `bench-server.sh`
+syncs the checkout into it with `--delete` and builds it there once (`scripts/dev.sh build`), and
+refuses an unnamed target and the main instance's names (`grove`, `/root/grove`). With `--plan` it
+sends bench.sh from this checkout over one ssh, says what the run would create (the directory, the
 images it would pull, what bench.sh makes) and runs the room check below, and syncs, writes and
-restarts nothing. It needs no instance, so it can be run before the first run; grove's answer and
-its test limits are checked when the run starts, after the restart that sets them.
+starts nothing. It needs no instance, so it can be run before the first run; grove's answer, its
+test limits and the disk of its data are checked in each part, on the instance started for it.
 
-Each part starts on a fresh instance: before it, bench.sh stops the container, empties grove's data
-and starts it again, so a part's memory and disk are its own and not what the parts before it left.
-bench.sh never takes, resolves or deletes a path on the host for this. It resolves the container
-once to its full ID, which every later command uses, and refuses the main instance by its name or
-ID, a container whose `/root/.rivetkit` is mounted from the same source as the main instance's (as
-the container runtime reports both), a container with no mount there, and any inspect that fails
-except one saying the main instance does not exist. With the container stopped, a throwaway
-container of the same image, limited to 256 MiB and with no network, shares its volumes
-(`--volumes-from`), checks that `/root/.rivetkit` is a mount, deletes everything under it and counts
-what is left. A part is called fresh only when that count is 0 and the container started again;
-otherwise the part does not run, the run stops and fails, and the summary says the container is
-stopped. An interrupt between the stop and the start does the same, and removes the throwaway
-container. `bench-server.sh` says the instance is the run's to empty (`BENCH_OWN_INSTANCE=1`).
-Each part's section of `summary.md` says so and gives the container's anon memory and grove's and
-the engine's RSS at the part's start, beside its peaks. The plan counts grove's disk as the largest
-part's rather than the sum, and a minute for each restart (an allowance, not a measurement; the
-summary gives each restart's time).
+Each part starts on a fresh instance, fresh by construction: for each part bench.sh creates a new
+volume, `grove-bench-<run>-<part>`, and starts grove in a new container named `GROVE_CONTAINER` with
+that volume as its data (`scripts/dev.sh start`, with the test limits and 3 GiB), runs the part on
+that container's ID, then stops and removes the container and the volume. Nothing is emptied and no
+path on the host is grove's data. A container of that name, or a volume of that name, already
+there is a refusal: the run touches no container or volume it did not create. It records each
+volume and container as it creates it (a container's ID through `--cidfile`, so one created by a
+start that fails or is interrupted is recorded too), and at its end, on failure or on an interrupt,
+removes exactly those by ID and name, never with a prune; one it cannot remove is named with its
+command and fails the run. Each part's section of `summary.md` names its container and volume and
+gives the container's anon memory and grove's and the engine's RSS at the part's start, beside its
+peaks. The plan counts grove's disk as the largest part's rather than the sum, and a minute for
+each start (an allowance, not a measurement; the summary gives each start's time).
 
-Besides that container and directory, the full run's restart (`scripts/dev.sh restart`) runs two
-throwaway `--rm` containers to build the addon and install the dependencies, pulls
+Besides that directory and each part's container and volume, the build (`scripts/dev.sh build`)
+runs two throwaway `--rm` containers to build the addon and install the dependencies, pulls
 `rust:1.99.1-slim-bookworm` and `node:22-bookworm-slim` into Podman's storage if they are not there,
-and writes the cargo registry, `target`, `node_modules` and `data` inside the directory; it starts
-grove only once the install succeeded. These are shared caches and stay; nothing removes them.
+and writes the cargo registry, `target` and `node_modules` inside the directory; grove starts only
+once the install succeeded. These are shared caches and stay; nothing removes them.
 Before any of it, one read-only ssh checks that the server has room for the build, the install and
 the run, and refuses if not. The build and install were measured on 2026-11-23 in the same images,
 arm64, one run each, memory sampled every 1 to 2 s: a release build peaking at 955 MiB and writing
