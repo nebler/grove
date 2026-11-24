@@ -79,14 +79,20 @@ with anonymous residency. MiB; glibc's figures in decimal MB.
 | s after the client started | step | grove anon | heap used / total | external | glibc in use / system (MB) |
 |---|---|---|---|---|---|
 | 22.8 | 3 s after the push | 455 | 99 / 131 | 116 | 253 / 317 |
+| 24.5 | just before the first `malloc_trim(0)` | 457 | 102 / 133 | 119 | |
 | 25.5 | after the first `malloc_trim(0)` | 411 | 102 / 133 | 119 | 260 / 311 |
+| 29.5 | just before a forced GC | 425 | 107 / 138 | 125 | |
 | 31.5 | 1 s after a forced GC | 399 | 39 / 72 | 20 | 132 / 313 |
+| 34.5 | just before a second `malloc_trim(0)` | 401 | 41 / 73 | 20 | |
 | 35.5 | after a second `malloc_trim(0)` | 301 | 42 / 74 | 20 | 132 / 293 |
 | 38.5 | after V8 shrank its heap | 218 | 37 / 39 | 20 | |
 
-So: the first trim returned 46 MiB of free allocator memory before any GC; the GC took the heap's
-used size from about 102 to 39 MiB and external from about 120 to 20, and glibc returned the freed
-external memory only at the second trim (100 MiB); V8's own heap shrink returned 83 more. After it,
+Across the samples on either side of each trim, anonymous memory fell by 46 MiB at the first trim
+(457 to 411) and by 100 MiB at the second (401 to 301). Between those trims, forced GC was followed by
+heap used falling from 107 to 39 MiB and external accounting from 125 to 20 MiB; the ledger does not
+identify the bytes the second trim returned as those external buffers, nor separate the GC from other
+work in between. A later sample after V8's heap shrink showed another 83 MiB decline in anonymous
+memory. After it,
 the estimated increment above baseline is about 30 MiB ((37 heap used + 20 external) − (23 + 4)), of
 which the two caches are 16. RivetKit's pager cache (87 MiB in the clean run at this stage) was still
 held: its idle release had not come. After all of it the process held 218 MiB: the baseline 63, the
@@ -137,11 +143,14 @@ apart and four concurrent clones. Each instance's runs in order, ms:
 Across six pushes per configuration, uncapped times ranged 18.8–19.2 s and capped (B) times
 18.0–19.9 s; the medians were 18.9 and 19.1 s. Clone medians were 7.39 and 7.19 s (six each; ranges
 7.17–8.00 and 6.55–7.78); these runs do not establish equivalence for larger or sustained
-workloads. The block cache cap alone gave the engine the same saving as both (155 / 192 MiB) with
-pushes of 18.3–18.9 s and clones of 7.18–7.86 s in its one instance; the unflushed budget alone
-changed neither the engine's peak (492 MiB, against 481 with the defaults) nor what it kept.
+workloads. In one instance with the block cache capped alone, engine anon was 155 MiB after push 1
+and 192 MiB after push 3, compared with 146–152 and 186–192 MiB with both caps. Its three pushes took
+18.3–18.9 s and three clones 7.18–7.86 s. In one instance with the unflushed budget capped alone, no
+reduction was observed: engine peak anon was 492 MiB versus 481 MiB in the default comparison, and
+anon after pushes 1 and 3 was 379 and 825 MiB.
 `dev.sh` now caps the block cache alone for its embedded engine: SlateDB pauses writes while
-unflushed bytes exceed their budget, and that cap bought nothing measured here. The others are
+unflushed bytes exceed their budget, and capping it showed no memory reduction in this workload (one
+instance; not a finding of zero effect). The others are
 reported, not made, as observed differences in three runs each: the 16 MiB bodies measured 15% more
 per push; the low-memory pager caches measured 5% more per push and 8% per clone for 51 MiB less at
 the peak; a 5 s idle release freed the pager cache 25 s sooner (grove's anon fell by 137 MiB at it)
