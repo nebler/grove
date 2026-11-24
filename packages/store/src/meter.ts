@@ -34,6 +34,12 @@ export class Meter {
     return true;
   }
 
+  giveBack(c: Counter, n: number): void {
+    if (!(n >= 0 && this.#left[c] + n <= this.#limit[c])) throw new RangeError(`${n} ${c} given back, more than was taken`);
+
+    this.#left[c] += n;
+  }
+
   left(c: Counter): number {
     return this.#left[c];
   }

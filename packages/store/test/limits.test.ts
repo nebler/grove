@@ -288,6 +288,29 @@ describe("limits charged where bytes are read", () => {
     assert.ok(most <= 2000, `${most} rows in one query`);
   });
 
+  it("a log's skip charges the commits it may pass before its query runs, and gives back what it did not pass: none selected with no room", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 5; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    const runs = await Promise.all([[0, 3], [3, 3], [100, 3], [100, 10]].map(async ([items = 0, skip = 0]) => {
+      const meter = meterOf({ items });
+      const leftAsItRan: number[] = [];
+      const watched = spied(sql, (q) => void (q.includes("FROM parents") && leftAsItRan.push(meter.left("items"))));
+      const logged = await log(dbOf(watched, meter), "main", 1, skip).then((c) => c.length, (e: Error) => e.message);
+
+      return { items, skip, leftAsItRan, logged, left: meter.left("items") };
+    }));
+
+    assert.deepEqual(runs, [
+      { items: 0, skip: 3, leftAsItRan: [], logged: "over 0 pkt-lines, refs, tree entries or commits", left: 0 },
+      { items: 3, skip: 3, leftAsItRan: [0], logged: "over 3 pkt-lines, refs, tree entries or commits", left: 0 },
+      { items: 100, skip: 3, leftAsItRan: [97], logged: 1, left: 96 },
+      { items: 100, skip: 10, leftAsItRan: [90], logged: 0, left: 95 },
+    ]);
+  });
+
   it("a log's walk, skipped commits too, is charged as items", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);

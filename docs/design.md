@@ -250,7 +250,8 @@ Request writes use a transaction handle. Schema migration and initial settings u
 statements under the same SQL contract.
 
 A `log` skips its offset along the index: one recursive query follows up to 4,096 commits
-(`SKIP_PAGE_COMMITS`, and no more than the meter's items left, each charged as before) while each has
+(`SKIP_PAGE_COMMITS`, and no more than the meter's items left: all of them charged before the query
+runs, and what it did not pass given back) while each has
 one parent row, since the index does not record which parent is first; at a merge, or a commit with no
 row, it reads the commit for its first parent. 50 commits at offset 500 of 1,000 file-API commits took
 53 statements against 552 when every skipped commit was read.

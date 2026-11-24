@@ -29,11 +29,14 @@ function commitInfoCodeUnits(c: Commit): number {
 
 async function skipped(d: Db, from: string, most: number): Promise<{ at: string | null; skipped: number }> {
   const steps = Math.min(most, SKIP_PAGE_COMMITS, d.meter.left("items"));
+
+  d.meter.charge("items", steps);
+
   const line = steps > 0 ? await d.singleParentLine(from, steps) : { oid: from, n: 0 };
 
-  if (line.n > 0) {
-    d.meter.charge("items", line.n);
+  d.meter.giveBack("items", steps - line.n);
 
+  if (line.n > 0) {
     return { at: line.oid === ROOT_COMMIT_PARENT ? null : line.oid, skipped: line.n };
   }
 
