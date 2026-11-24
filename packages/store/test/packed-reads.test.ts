@@ -105,6 +105,38 @@ describe("reads of packed objects", () => {
     }
   });
 
+  it("a clean clone's stream reserves each chunk before it reads it and is charged what it stores: 256 KiB less a byte reads nothing, 256 KiB streams a small pack", async () => {
+    const git = new Git();
+    const sql = memorySql();
+
+    try {
+      git.write("f", "small\n");
+      await push(git, await newRepo(sql), [git.commit("c")]);
+
+      const sent = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset");
+      const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+      const streamed = async (bytes: number) => {
+        const meter = meterOf({ bytes });
+        const parts: Buffer[] = [];
+
+        try {
+          for await (const b of dbOf(sql, meter).storedBytes(id, 0, sent.length)) parts.push(b);
+        } catch (e) {
+          if (!(e instanceof LimitError)) throw e;
+        }
+
+        return { equal: Buffer.concat(parts).equals(sent), parts: parts.length, left: meter.left("bytes") };
+      };
+
+      assert.deepEqual([await streamed((256 << 10) - 1), await streamed(256 << 10)], [
+        { equal: false, parts: 0, left: (256 << 10) - 1 },
+        { equal: true, parts: 1, left: (256 << 10) - sent.length },
+      ]);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a caller can edit a file it was given without changing what the next read gives", async () => {
     const git = new Git();
     const repo = await newRepo();
