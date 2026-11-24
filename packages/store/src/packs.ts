@@ -68,6 +68,7 @@ export class PackCache {
 }
 
 const HELD_BLOCKS = PUSH_HELD_BYTES / CHUNK_BYTES - 2 * READ_BACK_ROWS;
+const UNSTORED_BLOCKS = HELD_BLOCKS - 2 * READ_BACK_ROWS;
 
 export class PackWriter {
   readonly #d: Db;
@@ -110,8 +111,12 @@ export class PackWriter {
       this.#length += taken;
       from += taken;
 
-      if (offset + taken === CHUNK_BYTES && seq + 1 - this.#rows >= CHUNK_WRITE_ROWS) await this.#flush(seq + 1);
+      if (offset + taken === CHUNK_BYTES && seq + 1 - this.#rows >= UNSTORED_BLOCKS) await this.#flush(seq + 1);
     }
+
+    const whole = Math.floor(this.#length / CHUNK_BYTES) - this.#rows;
+
+    if (whole >= CHUNK_WRITE_ROWS) await this.#flush(this.#rows + whole - (whole % CHUNK_WRITE_ROWS));
   }
 
   async read(at: number, len: number): Promise<Buffer> {

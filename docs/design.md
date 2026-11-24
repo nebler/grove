@@ -241,7 +241,13 @@ after it what the chunk did not hold (a pack's last chunk is short), so a chunk 
 and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
 Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
 cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
-caller a copy, so a caller that edits what it was given changes no later read.
+caller a copy, so a caller that edits what it was given changes no later read. The other way, the
+store copies nothing a caller hands in, but stores no id and bytes from two readings of it: a
+commit hashes a file to count it, then hashes it again in the same synchronous step as it compresses
+it to store it, and refuses the commit if the two ids differ (its caller changed the bytes in between);
+a push's piece of body, which the core has just read, is copied whole into the pack's blocks before
+anything awaits (`PackWriter.append` flushes after the copy, or mid-piece only past 40 unstored
+blocks, which only a repack's own entries reach).
 
 Every host's `Sql` implementation runs transactions one at a time. Standalone statements wait
 for an open transaction to finish, run atomically, and are seen in the order the caller awaits

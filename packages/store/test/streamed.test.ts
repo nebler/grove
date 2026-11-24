@@ -13,7 +13,7 @@ import type { Limits } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
-import { fetchInto } from "./repos.js";
+import { fetchInto, newRepo, storedPack } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -73,6 +73,38 @@ function bigHistory(git: Git): string {
 }
 
 describe("a push read as it arrives", () => {
+  it("bytes its caller changes after they were read are stored as they were read: a piece written across a flush is copied whole before it", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      for (const f of ["a", "b", "c"]) git.write(f, randomBytes(4 << 20));
+
+      const tip = git.commit("large");
+      const sent = git.pack([tip], "--delta-base-offset");
+      const head = Buffer.from(sent.subarray(0, 1000));
+      const rest = Buffer.from(sent.subarray(1000));
+      const changing = (s: Sql): Sql => ({
+        execute: (q, ...p) => {
+          if (q.startsWith("INSERT INTO pack_chunks")) rest.fill(0, (8 << 20) - 1000, 8 << 20);
+
+          return s.execute(q, ...p);
+        },
+        transaction: (fn) => s.transaction((tx) => fn(changing(tx))),
+      });
+      const pushed = await new Repository(changing(sql)).receive((async function* () {
+        yield head;
+        yield rest;
+      })(), [{ name: "refs/heads/main", expect: null, to: tip }]);
+      const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+
+      assert.deepEqual([pushed.unpack, (await storedPack(sql, id)).equals(sent)], ["ok", true]);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("fed 1 KiB at a time, stores the pack git sent byte for byte, its bases before it or in the repository, and git index-pack --strict takes it", async () => {
     const git = new Git();
     const sql = memorySql();
