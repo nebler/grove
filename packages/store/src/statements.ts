@@ -1,4 +1,4 @@
-import { CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
+import { FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
 import type { Row, SqlValue } from "./sql.js";
 
@@ -67,6 +67,74 @@ const NUMBER = 0;
 const ID = 40;
 const TYPE = 6;
 const STATE = 10;
+
+export type CandidateRow = {
+  oid: string; type: ObjectType; size: number; stored: number; quarantined: number; rank: number;
+  pack: number | null; at: number | null; baseAt: number | null; base: string | null; compressedHex: string | null; pick: number | null;
+};
+
+type LooseRow = { type: ObjectType; size: number; stored: number; compressedHex: string | null };
+
+const CANDIDATE_COLUMNS = { oid: ID, type: TYPE, size: NUMBER, stored: NUMBER, quarantined: NUMBER, rank: NUMBER, pack: NUMBER, at: NUMBER, baseAt: NUMBER, base: ID, pick: NUMBER } as const;
+
+const OLDEST_LIVE_FIRST = `min(CASE WHEN p.state = 'live' THEN l.pack - ${Number.MAX_SAFE_INTEGER} ELSE l.pack END) AS pick`;
+
+const candidates = (types: string, inline: string) => `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored,
+    j.value IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank, NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base,
+    CASE WHEN ${inline} THEN hex(o.z) END AS compressedHex, NULL AS pick
+    FROM json_each(?) j JOIN objects o ON o.oid = j.value${types.replace("type", "o.type")}
+  UNION ALL
+  SELECT j.value, l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN j.value IN (SELECT oid FROM quarantine) ELSE 1 END,
+    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL,
+    ${OLDEST_LIVE_FIRST}
+    FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack
+    WHERE (p.state = 'live' OR (? AND (p.state = 'dead' OR p.id = ?)))
+      AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)${types.replace("type", "l.type")}
+    GROUP BY j.value`;
+
+const SMALL_WALK_BODY = `? AND o.type <> 'blob' AND length(o.z) <= ${INLINE_OBJECT_BYTES} AND max(length(o.z), o.size) <= ? AND (NOT ? OR j.value IN (SELECT oid FROM quarantine))`;
+
+const IN_LIVE_PACK = (oid: string) => `SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(${oid})`;
+
+export const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
+
+function inlineCost(rows: { stored: number; size: number; compressedHex: string | null }[]): number {
+  let n = 0;
+
+  for (const r of rows) if (r.compressedHex !== null) n += inflatedCost(r);
+
+  return n;
+}
+
+function inlineStored(rows: { stored: number; compressedHex: string | null }[]): number {
+  let n = 0;
+
+  for (const r of rows) if (r.compressedHex !== null) n += r.stored;
+
+  return n;
+}
+
+export function tagPrefixReadCost({ size, stored }: { size: number; stored: number }): number {
+  const wholeTag = size <= TAG_COMPRESSED_PREFIX_BYTES && stored <= TAG_COMPRESSED_PREFIX_BYTES;
+  const inspectedBytes = wholeTag ? size : Math.min(size, TAG_INFLATED_HEADER_BYTES);
+
+  return Math.max(Math.min(stored, TAG_COMPRESSED_PREFIX_BYTES), inspectedBytes);
+}
+
+function looseTagPrefixesRead(rows: CandidateRow[]): number {
+  let n = 0;
+
+  for (const r of rows) if (r.pack === null && r.compressedHex !== null) n += tagPrefixReadCost(r);
+
+  return n;
+}
+
+export const PARENT_INDEX_ID_COST_BYTES = 100;
+
+const REF_NAME = 4096;
+const KIND = 13;
+const PROBLEM = 4096;
+const META_VALUE = 4096;
 
 const SCHEMA = {
   objectsTable: "CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
@@ -295,6 +363,171 @@ export const STATEMENTS = {
     limit: "?", params: (oids) => [JSON.stringify(oids)], most: (oids) => oids.length,
     columns: { oid: ID }, sized: { hex: HEX_PER_BYTE },
     charge: (_, bytes) => ({ bytes }),
+  }),
+  candidates: charged<CandidateRow, [ids: string[], maxInline: number, check: number, own: number | null]>({
+    text: `${candidates("", SMALL_WALK_BODY)} LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (ids, maxInline, check, own) => [Number(maxInline > 0), maxInline, check, JSON.stringify(ids), JSON.stringify(ids), check, own],
+    most: (ids) => ids.length, columns: CANDIDATE_COLUMNS, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (ids, maxInline) => ({ bytes: maxInline * ids.length }),
+    used: inlineCost,
+  }),
+  commitAndTagCandidates: fixed<CandidateRow, [ids: string[]]>({
+    text: `${candidates(" AND type IN ('commit', 'tag')", "0")} LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (ids) => [JSON.stringify(ids), JSON.stringify(ids), 0, null], most: (ids) => ids.length,
+    columns: { ...CANDIDATE_COLUMNS, compressedHex: 0 },
+  }),
+  candidatesWithoutBodies: fixed<CandidateRow, [ids: string[], check: number, own: number | null]>({
+    text: `${candidates("", "0")} LIMIT ${FIXED_READ_ROWS + 1}`,
+    limit: FIXED_READ_ROWS + 1, params: (ids, check, own) => [JSON.stringify(ids), JSON.stringify(ids), check, own], most: (ids) => ids.length,
+    columns: { ...CANDIDATE_COLUMNS, compressedHex: 0 },
+  }),
+  looseObject: charged<LooseRow, [oid: string, most: number]>({
+    text: "SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS compressedHex FROM objects WHERE oid = ? LIMIT 2",
+    limit: 2, params: (oid, most) => [most, oid], most: one,
+    columns: { type: TYPE, size: NUMBER, stored: NUMBER }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (_, most) => ({ bytes: most }), used: inlineCost,
+  }),
+  publishedLooseObject: charged<LooseRow, [oid: string, most: number]>({
+    text: "SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS compressedHex FROM objects WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine) LIMIT 2",
+    limit: 2, params: (oid, most) => [most, oid], most: one,
+    columns: { type: TYPE, size: NUMBER, stored: NUMBER }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (_, most) => ({ bytes: most }), used: inlineCost,
+  }),
+  publishedTagPrefixes: charged<CandidateRow, [ids: string[], fit: boolean]>({
+    text: `SELECT oid, 'tag' AS type, size, length(z) AS stored, 0 AS quarantined, 0 AS rank,
+        NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ? THEN hex(substr(z, 1, ${TAG_COMPRESSED_PREFIX_BYTES})) END AS compressedHex, NULL AS pick FROM objects
+        WHERE oid IN (SELECT value FROM json_each(?)) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)
+      UNION ALL
+      SELECT j.value, 'tag', l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL, min(l.pack)
+        FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
+        WHERE l.type = 'tag' AND j.value NOT IN (SELECT oid FROM quarantine) AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)
+        GROUP BY j.value LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (ids, fit) => [Number(fit), JSON.stringify(ids), JSON.stringify(ids)], most: (ids) => ids.length,
+    columns: CANDIDATE_COLUMNS, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (ids, fit) => ({ bytes: fit ? TAG_COMPRESSED_PREFIX_BYTES * ids.length : 0 }),
+    used: looseTagPrefixesRead,
+  }),
+  tagPrefixes: charged<{ oid: string; compressedHex: string }, [tags: CandidateRow[]]>({
+    text: `SELECT oid, hex(substr(z, 1, ${TAG_COMPRESSED_PREFIX_BYTES})) AS compressedHex FROM objects WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (tags) => [JSON.stringify(tags.map((t) => t.oid))], most: (tags) => tags.length,
+    columns: { oid: ID }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (tags) => ({ bytes: tags.reduce((n, t) => n + tagPrefixReadCost(t), 0) }),
+  }),
+  toSend: fixed<CandidateRow, [ids: string[]]>({
+    text: `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored, 0 AS quarantined, 0 AS rank,
+    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, NULL AS compressedHex, NULL AS pick FROM json_each(?) j JOIN objects o ON o.oid = j.value
+  UNION ALL
+  SELECT j.value, l.type, l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL, min(l.pack)
+    FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
+    WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (ids) => [JSON.stringify(ids), JSON.stringify(ids)], most: (ids) => ids.length,
+    columns: { ...CANDIDATE_COLUMNS, compressedHex: 0 },
+  }),
+  storedCopyState: fixed<{ clean: number; tips: number; wanted: number }, [wants: string[]]>({
+    text: `SELECT
+          EXISTS (SELECT 1 FROM meta WHERE k = 'clean' AND v = '1') AND NOT EXISTS (SELECT 1 FROM quarantine) AS clean,
+          count(DISTINCT oid) AS tips, count(DISTINCT CASE WHEN oid IN (SELECT value FROM json_each(?)) THEN oid END) AS wanted FROM refs LIMIT 2`,
+    limit: 2, params: (wants) => [JSON.stringify(wants)], most: one, columns: { clean: NUMBER, tips: NUMBER, wanted: NUMBER },
+  }),
+  livePackCount: fixed<{ n: number }, []>({ text: "SELECT count(*) AS n FROM packs WHERE state = 'live' LIMIT 2", limit: 2, params: none, most: one, columns: { n: NUMBER } }),
+  livePacksToCopy: charged<{ id: number; bytes: number; rows: number; head: string }, [count: number]>({
+    text: `SELECT id, bytes, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows,
+          (SELECT hex(substr(z, 9, 4)) FROM pack_chunks c WHERE c.pack = packs.id AND c.seq = 0) AS head FROM packs WHERE state = 'live' ORDER BY id LIMIT ?`,
+    limit: "?", params: none, most: (count) => count,
+    columns: { id: NUMBER, bytes: NUMBER, rows: NUMBER, head: 8 }, sized: {},
+    charge: (count) => ({ items: count }),
+  }),
+  looseCount: fixed<{ n: number; last: number }, []>({
+    text: "SELECT count(*) AS n, coalesce(max(rowid), 0) AS last FROM objects LIMIT 2", limit: 2, params: none, most: one, columns: { n: NUMBER, last: NUMBER },
+  }),
+  entriesToSplice: page<{ at: number; len: number; baseAt: number | null; baseStored: number }, [pack: number, after: number]>({
+    text: `SELECT at, len, base_at AS baseAt,
+          base_at IS NULL OR EXISTS (SELECT 1 FROM located b WHERE b.pack = l.pack AND b.at = l.base_at) AS baseStored
+        FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ${LOCATED_PAGE_ROWS}`,
+    limit: LOCATED_PAGE_ROWS, params: (pack, after) => [pack, after], most: () => LOCATED_PAGE_ROWS,
+    columns: { at: NUMBER, len: NUMBER, baseAt: NUMBER, baseStored: NUMBER },
+  }),
+  looseAfter: page<{ n: number; oid: string; size: number; stored: number }, [after: number, last: number]>({
+    text: `SELECT rowid AS n, oid, size, length(z) AS stored FROM objects WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ${READ_BATCH_IDS}`,
+    limit: READ_BATCH_IDS, params: (after, last) => [after, last], most: () => READ_BATCH_IDS,
+    columns: { n: NUMBER, oid: ID, size: NUMBER, stored: NUMBER },
+  }),
+  looseToSend: charged<{ oid: string; type: ObjectType; size: number; stored: number; compressedHex: string | null }, [oids: string[], maxInline: number]>({
+    text: `SELECT oid, type, size, length(z) AS stored, CASE WHEN length(z) <= ? THEN hex(z) END AS compressedHex FROM objects WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (oids, maxInline) => [maxInline, JSON.stringify(oids)], most: (oids) => oids.length,
+    columns: { oid: ID, type: TYPE, size: NUMBER, stored: NUMBER }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (oids, maxInline) => ({ bytes: maxInline * oids.length }),
+    used: inlineStored,
+  }),
+  looseObjects: charged<{ oid: string; type: ObjectType; size: number; compressedHex: string }, [oids: string[], cost: number]>({
+    text: "SELECT oid, type, size, hex(z) AS compressedHex FROM objects WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ?",
+    limit: "?", params: (oids) => [JSON.stringify(oids)], most: (oids) => oids.length,
+    columns: { oid: ID, type: TYPE, size: NUMBER }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (_, cost) => ({ bytes: cost }),
+  }),
+  refsBetween: page<{ name: string; oid: string }, [after: string, end: string, most: number]>({
+    text: "SELECT name, oid FROM refs WHERE name > ? AND name < ? ORDER BY name LIMIT ?",
+    limit: "?", params: (after, end) => [after, end], most: (_, __, most) => most, columns: { name: REF_NAME, oid: ID },
+  }),
+  refByName: fixed<{ oid: string }, [name: string]>({ text: "SELECT oid FROM refs WHERE name = ? LIMIT 2", limit: 2, params: (name) => [name], most: one, columns: { oid: ID } }),
+  clashingRef: page<{ name: string }, [dirs: string[], from: string, to: string]>({
+    text: "SELECT name FROM refs WHERE name IN (SELECT value FROM json_each(?)) OR (name > ? AND name < ?) LIMIT 1",
+    limit: 1, params: (dirs, from, to) => [JSON.stringify(dirs), from, to], most: one, columns: { name: REF_NAME },
+  }),
+  baseIdsAt: fixed<{ i: number; base: string }, [at: [pack: number | null, at: number | null][]]>({
+    text: `SELECT j.key AS i, lower(hex(l.oid)) AS base FROM json_each(?) j JOIN located l ON l.pack = j.value ->> 0 AND l.at = j.value ->> 1 LIMIT ${FIXED_READ_ROWS + 1}`,
+    limit: FIXED_READ_ROWS + 1, params: (at) => [JSON.stringify(at)], most: (at) => at.length, columns: { i: NUMBER, base: ID },
+  }),
+  ancestors: charged<{ oid: string }, [oids: string[], fit: number]>({
+    text: `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
+       SELECT oid FROM walk WHERE oid <> '' LIMIT ?`,
+    limit: "?", params: (oids, fit) => [JSON.stringify(oids), fit + 1], most: (_, fit) => fit,
+    columns: { oid: ID }, sized: {},
+    charge: (_, fit) => ({ bytes: fit * PARENT_INDEX_ID_COST_BYTES }),
+    used: (rows) => rows.length * PARENT_INDEX_ID_COST_BYTES,
+  }),
+  singleParentLine: charged<{ oid: string; n: number }, [oid: string, most: number]>({
+    text: `WITH RECURSIVE line(oid, n) AS (SELECT ?, 0
+        UNION ALL SELECT p.parent, l.n + 1 FROM line l JOIN parents p ON p.oid = l.oid
+        WHERE l.n < ? AND NOT EXISTS (SELECT 1 FROM parents o WHERE o.oid = l.oid AND o.parent <> p.parent))
+      SELECT oid, max(n) AS n FROM line LIMIT 2`,
+    limit: 2, params: (oid, most) => [oid, most], most: one,
+    columns: { oid: ID, n: NUMBER }, sized: {},
+    charge: (_, most) => ({ items: most }),
+    used: (rows) => rows[0]?.n ?? 0,
+  }),
+  commitPrefix: charged<{ type: ObjectType; prefix: string }, [oid: string]>({
+    text: `SELECT type, hex(substr(z, 1, ${TIP_PREFIX_BYTES})) AS prefix FROM objects WHERE oid = ? LIMIT 2`,
+    limit: 2, params: (oid) => [oid], most: one,
+    columns: { type: TYPE }, sized: { prefix: HEX_PER_BYTE },
+    charge: () => ({ bytes: TIP_PREFIX_BYTES }),
+    used: () => 0,
+  }),
+  trigger: fixed<{ one: number }, [name: string]>({ text: "SELECT 1 AS one FROM sqlite_master WHERE type = 'trigger' AND name = ? LIMIT 2", limit: 2, params: (name) => [name], most: one, columns: { one: NUMBER } }),
+  commitsAfter: page<{ oid: string }, [after: string]>({
+    text: `SELECT oid FROM objects WHERE oid > ? AND type = 'commit' AND oid NOT IN (SELECT oid FROM quarantine)
+         UNION SELECT lower(hex(l.oid)) FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'
+         WHERE l.oid > unhex(?) AND l.type = 'commit' AND lower(hex(l.oid)) NOT IN (SELECT oid FROM quarantine)
+         ORDER BY 1 LIMIT ${READ_BATCH_IDS}`,
+    limit: READ_BATCH_IDS, params: (after) => [after, after], most: () => READ_BATCH_IDS, columns: { oid: ID },
+  }),
+  verdicts: fixed<{ oid: string; kind: string; problem: string | null }, [oids: string[]]>({
+    text: `SELECT oid, kind, problem FROM special WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ${2 * READ_BATCH_IDS + 1}`,
+    limit: 2 * READ_BATCH_IDS + 1, params: (oids) => [JSON.stringify(oids)], most: (oids) => 2 * oids.length,
+    columns: { oid: ID, kind: KIND, problem: PROBLEM },
+  }),
+  meta: fixed<{ v: string }, [k: string]>({ text: "SELECT v FROM meta WHERE k = ? LIMIT 2", limit: 2, params: (k) => [k], most: one, columns: { v: META_VALUE } }),
+  putParents: write({ text: "INSERT OR IGNORE INTO parents (oid, parent) SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j", params: (rows: [string, string][]) => [JSON.stringify(rows)] }),
+  quarantineNew: write({
+    text: `INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)
+        WHERE value NOT IN (SELECT oid FROM objects) AND NOT EXISTS (${IN_LIVE_PACK("value")})`,
+    params: (oids: string[]) => [JSON.stringify(oids)],
+  }),
+  putObjects: write({
+    text: `INSERT OR IGNORE INTO objects (oid, type, size, z) SELECT column1, column2, column3, column4 FROM (VALUES {values})
+        WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`,
+    values: { tuple: "(?, ?, ?, ?)", most: OBJECT_INSERT_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
+    params: (rows) => rows.flat(),
   }),
 };
 

@@ -1,13 +1,13 @@
-import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES, TIP_LINE_BYTES, TIP_PREFIX_BYTES } from "./limits.js";
+import { TAG_COMPRESSED_PREFIX_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES, TIP_LINE_BYTES, TIP_PREFIX_BYTES } from "./limits.js";
 import { tagTarget } from "./format/addon.js";
 import type { ObjectType, WalkBodyType } from "./format/objects.js";
 import { type PackEntry, type StoredObject, TYPE_NUM } from "./format/pack.js";
 import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
-import type { Gate } from "./sql.js";
-import { chunks, marks } from "./sql.js";
-import { type ObjectRow, storedObject } from "./storage.js";
+import { type Gate, chunks } from "./sql.js";
+import { type CandidateRow, PARENT_INDEX_ID_COST_BYTES, inflatedCost } from "./statements.js";
+import { storedObject } from "./storage.js";
 
 export const ROOT_COMMIT_PARENT = "";
 
@@ -61,39 +61,6 @@ export type Sendable = { oid: string; type: ObjectType; size: number; stored: nu
 
 type Visible = "stored" | { check: number | undefined };
 
-type CandidateRow = {
-  oid: string; type: ObjectType; size: number; stored: number; quarantined: number; rank: number;
-  pack: number | null; at: number | null; baseAt: number | null; base: string | null; compressedHex: string | null;
-};
-
-const ASKED = "json_each(?)";
-
-const OLDEST_LIVE_FIRST = `min(CASE WHEN p.state = 'live' THEN l.pack - ${Number.MAX_SAFE_INTEGER} ELSE l.pack END) AS pick`;
-
-const candidates = (types: string, inline: string) => `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored,
-    j.value IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank, NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base,
-    CASE WHEN ${inline} THEN hex(o.z) END AS compressedHex, NULL AS pick
-    FROM ${ASKED} j JOIN objects o ON o.oid = j.value${types.replace("type", "o.type")}
-  UNION ALL
-  SELECT j.value, l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN j.value IN (SELECT oid FROM quarantine) ELSE 1 END,
-    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL,
-    ${OLDEST_LIVE_FIRST}
-    FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack
-    WHERE (p.state = 'live' OR (? AND (p.state = 'dead' OR p.id = ?)))
-      AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)${types.replace("type", "l.type")}
-    GROUP BY j.value`;
-
-const SMALL_WALK_BODY = `? AND o.type <> 'blob' AND length(o.z) <= ${INLINE_OBJECT_BYTES} AND max(length(o.z), o.size) <= ? AND (NOT ? OR j.value IN (SELECT oid FROM quarantine))`;
-const CANDIDATES = candidates("", SMALL_WALK_BODY);
-const COMMIT_AND_TAG_CANDIDATES = candidates(" AND type IN ('commit', 'tag')", SMALL_WALK_BODY);
-
-const STORED = `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored, 0 AS quarantined, 0 AS rank,
-    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, NULL AS compressedHex, NULL AS pick FROM ${ASKED} j JOIN objects o ON o.oid = j.value
-  UNION ALL
-  SELECT j.value, l.type, l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL, min(l.pack)
-    FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
-    WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value`;
-
 const packedOf = (r: CandidateRow): Packed | undefined =>
   r.pack === null || r.at === null ? undefined : { pack: r.pack, at: r.at, len: r.stored, baseAt: r.baseAt, base: r.base };
 
@@ -115,7 +82,6 @@ export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number): Generator
   if (run.length) yield run;
 }
 
-const PARENT_INDEX_ID_COST_BYTES = 100;
 
 const TREE_LINE = /^tree ([0-9a-f]{40})\n/;
 
@@ -125,44 +91,7 @@ function treeLine(z: Buffer): string | null {
   return prefix === null ? null : (TREE_LINE.exec(prefix.subarray(0, 46).toString("latin1"))?.[1] ?? null);
 }
 
-const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
 
-function inlineCost(rows: { stored: number; size: number; compressedHex: string | null }[]): number {
-  let n = 0;
-
-  for (const r of rows) if (r.compressedHex !== null) n += inflatedCost(r);
-
-  return n;
-}
-
-function inlineStored(rows: { stored: number; compressedHex: string | null }[]): number {
-  let n = 0;
-
-  for (const r of rows) if (r.compressedHex !== null) n += r.stored;
-
-  return n;
-}
-
-function looseTagPrefixesRead(rows: CandidateRow[]): number {
-  let n = 0;
-
-  for (const r of rows) if (r.pack === null && r.compressedHex !== null) n += tagPrefixReadCost(r);
-
-  return n;
-}
-
-const nothing = () => 0;
-
-const stepsTaken = (rows: { n: number }[]) => rows[0]?.n ?? 0;
-
-const parentIdsCost = (rows: unknown[]) => rows.length * PARENT_INDEX_ID_COST_BYTES;
-
-function tagPrefixReadCost({ size, stored }: { size: number; stored: number }): number {
-  const wholeTag = size <= TAG_COMPRESSED_PREFIX_BYTES && stored <= TAG_COMPRESSED_PREFIX_BYTES;
-  const inspectedBytes = wholeTag ? size : Math.min(size, TAG_INFLATED_HEADER_BYTES);
-
-  return Math.max(Math.min(stored, TAG_COMPRESSED_PREFIX_BYTES), inspectedBytes);
-}
 
 function refPrefixRangeEnd(prefix: string): string {
   return prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
@@ -189,19 +118,21 @@ export class Db {
     return this.sql.transaction((tx) => fn(new Tx(tx, this.meter, this.cache)));
   }
 
-  async #candidates(oids: string[], visible: Visible, maxInlineBytes = 0, query = CANDIDATES): Promise<CandidateRow[]> {
+  async #candidates(oids: string[], visible: Visible, maxInlineBytes = 0, query: "candidates" | "commitAndTagCandidates" = "candidates"): Promise<CandidateRow[]> {
     if (!oids.length) return [];
 
     const check = Number(visible !== "stored");
     const own = visible === "stored" ? null : visible.check ?? null;
     const ids = [...new Set(oids)];
-    const asked = JSON.stringify(ids);
 
-    return this.sql.chargedText<CandidateRow>(this.meter, { rows: ids.length, bytes: maxInlineBytes * ids.length, used: inlineCost },
-      query, Number(maxInlineBytes > 0), maxInlineBytes, check, asked, asked, check, own);
+    if (query === "commitAndTagCandidates") return this.sql.fixed(query, ids);
+
+    if (maxInlineBytes === 0 && query === "candidates") return this.sql.fixed("candidatesWithoutBodies", ids, check, own);
+
+    return this.sql.charged(this.meter, "candidates", ids, maxInlineBytes, check, own);
   }
 
-  async #found(oids: string[], visible: Visible, maxInlineBytes = 0, query = CANDIDATES): Promise<SizedForCheck[]> {
+  async #found(oids: string[], visible: Visible, maxInlineBytes = 0, query: "candidates" | "commitAndTagCandidates" = "candidates"): Promise<SizedForCheck[]> {
     return (await this.#candidates(oids, visible, maxInlineBytes, query)).map((row) => ({
       ...this.#decodeSized(row),
       quarantined: Boolean(row.quarantined),
@@ -212,9 +143,7 @@ export class Db {
   async #body(oid: string, visible: Visible, published: boolean): Promise<GitObject | null> {
     const most = this.#sqlBytes();
 
-    const [loose] = await this.sql.chargedText<{ type: ObjectType; size: number; stored: number; compressedHex: string | null }>(this.meter, { rows: 1, bytes: most, used: inlineCost },
-      `SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS compressedHex FROM objects
-      WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, most, oid);
+    const [loose] = await this.sql.charged(this.meter, published ? "publishedLooseObject" : "looseObject", oid, most);
 
     if (loose) {
       if (loose.compressedHex === null) this.meter.charge("bytes", inflatedCost(loose));
@@ -310,22 +239,13 @@ export class Db {
     const prefixesFit = this.meter.left("bytes") >= TAG_COMPRESSED_PREFIX_BYTES * oids.length;
     const ids = [...new Set(oids)];
 
-    return this.sql.chargedText<CandidateRow>(this.meter, { rows: ids.length, bytes: prefixesFit ? TAG_COMPRESSED_PREFIX_BYTES * oids.length : 0, used: looseTagPrefixesRead }, `SELECT oid, 'tag' AS type, size, length(z) AS stored, 0 AS quarantined, 0 AS rank,
-        NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS compressedHex, NULL AS pick FROM objects
-        WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)
-      UNION ALL
-      SELECT j.value, 'tag', l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL, min(l.pack)
-        FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
-        WHERE l.type = 'tag' AND j.value NOT IN (SELECT oid FROM quarantine) AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)
-        GROUP BY j.value`,
-    Number(prefixesFit), TAG_COMPRESSED_PREFIX_BYTES, ...oids, JSON.stringify(ids));
+    return this.sql.charged(this.meter, "publishedTagPrefixes", ids, prefixesFit);
   }
 
   async #readTagPrefixes(tags: CandidateRow[]): Promise<Map<string, string>> {
     if (tags.length === 0) return new Map();
 
-    const rows = await this.sql.chargedText<{ oid: string; compressedHex: string }>(this.meter, { rows: tags.length, bytes: tags.reduce((n, t) => n + tagPrefixReadCost(t), 0) },
-      `SELECT oid, hex(substr(z, 1, ?)) AS compressedHex FROM objects WHERE oid IN (${marks(tags.length)})`, TAG_COMPRESSED_PREFIX_BYTES, ...tags.map((t) => t.oid));
+    const rows = await this.sql.charged(this.meter, "tagPrefixes", tags);
 
     return new Map(rows.map(({ oid, compressedHex }) => [oid, compressedHex]));
   }
@@ -339,7 +259,7 @@ export class Db {
   }
 
   lookUpCommitsAndTags(oids: string[]): Promise<Sized[]> {
-    return this.#found(oids, "stored", 0, COMMIT_AND_TAG_CANDIDATES);
+    return this.#found(oids, "stored", 0, "commitAndTagCandidates");
   }
 
   lookUpForCheck(oids: string[], own?: number): Promise<SizedForCheck[]> {
@@ -386,10 +306,7 @@ export class Db {
   async toSend(oids: string[]): Promise<Map<string, Sendable>> {
     const out = new Map<string, Sendable>();
 
-    const ids = [...new Set(oids)];
-    const asked = JSON.stringify(ids);
-
-    for (const r of await this.sql.fixedText<CandidateRow>(ids.length, STORED, asked, asked)) {
+    for (const r of await this.sql.fixed("toSend", [...new Set(oids)])) {
       const packed = packedOf(r);
 
       out.set(r.oid, packed ? { oid: r.oid, type: r.type, size: r.size, stored: r.stored, packed } : { oid: r.oid, type: r.type, size: r.size, stored: r.stored });
@@ -425,19 +342,16 @@ export class Db {
 
   storedCopy(wants: string[]): Promise<StoredCopy | undefined> {
     return this.transaction(async (tx) => {
-      const [state] = await tx.sql.fixedText<{ clean: number; tips: number; wanted: number }>(1, `SELECT
-          EXISTS (SELECT 1 FROM meta WHERE k = 'clean' AND v = '1') AND NOT EXISTS (SELECT 1 FROM quarantine) AS clean,
-          count(DISTINCT oid) AS tips, count(DISTINCT CASE WHEN oid IN (SELECT value FROM json_each(?)) THEN oid END) AS wanted FROM refs`, JSON.stringify(wants));
+      const [state] = await tx.sql.fixed("storedCopyState", wants);
 
       if (!state?.clean || state.tips !== state.wanted) return undefined;
 
-      const [live] = await tx.sql.fixedText<{ n: number }>(1, "SELECT count(*) AS n FROM packs WHERE state = 'live'");
+      const [live] = await tx.sql.fixed("livePackCount");
       const n = live?.n ?? 0;
 
-      const packs = await tx.sql.chargedText<{ id: number; bytes: number; rows: number; head: string }>(this.meter, { rows: n, items: n }, `SELECT id, bytes, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows,
-          (SELECT hex(substr(z, 9, 4)) FROM pack_chunks c WHERE c.pack = packs.id AND c.seq = 0) AS head FROM packs WHERE state = 'live' ORDER BY id`);
+      const packs = await tx.sql.charged(this.meter, "livePacksToCopy", n);
 
-      const [loose] = await tx.sql.fixedText<{ n: number; last: number }>(1, "SELECT count(*) AS n, coalesce(max(rowid), 0) AS last FROM objects");
+      const [loose] = await tx.sql.fixed("looseCount");
 
       return {
         objects: packs.reduce((n, p) => n + p.rows, loose?.n ?? 0),
@@ -457,9 +371,7 @@ export class Db {
 
   async *entryRows(pack: number): AsyncGenerator<EntryRow[]> {
     for (let after = -1; ;) {
-      const rows = await this.sql.pageText<EntryRow>(LOCATED_PAGE_ROWS, `SELECT at, len, base_at AS baseAt,
-          base_at IS NULL OR EXISTS (SELECT 1 FROM located b WHERE b.pack = l.pack AND b.at = l.base_at) AS baseStored
-        FROM located l WHERE pack = ? AND at > ? ORDER BY at`, pack, after);
+      const rows = await this.sql.page("entriesToSplice", pack, after);
 
       if (rows.length) yield rows;
 
@@ -471,8 +383,7 @@ export class Db {
 
   async *looseUpTo(last: number): AsyncGenerator<StoredObject> {
     for (let after = 0; ;) {
-      const page = await this.sql.pageText<{ n: number; oid: string; size: number; stored: number }>(READ_BATCH_IDS,
-        "SELECT rowid AS n, oid, size, length(z) AS stored FROM objects WHERE rowid > ? AND rowid <= ? ORDER BY rowid", after, last);
+      const page = await this.sql.page("looseAfter", after, last);
 
       yield* this.#looseObjects(page, (i) => i.stored);
 
@@ -490,10 +401,7 @@ export class Db {
 
     const maxInlineBytes = Math.min(INLINE_OBJECT_BYTES, this.#inlineBytesPerId(oids.length));
 
-    const rows = await this.sql.chargedText<{ oid: string; type: ObjectType; size: number; stored: number; compressedHex: string | null }>(this.meter,
-      { rows: oids.length, bytes: maxInlineBytes * oids.length, used: inlineStored },
-      `SELECT oid, type, size, length(z) AS stored, CASE WHEN length(z) <= ? THEN hex(z) END AS compressedHex FROM objects WHERE oid IN (${marks(oids.length)})`,
-      maxInlineBytes, ...oids);
+    const rows = await this.sql.charged(this.meter, "looseToSend", oids, maxInlineBytes);
 
     for (const { oid, type, size, stored, compressedHex } of rows) {
       if (compressedHex === null) {
@@ -515,7 +423,7 @@ export class Db {
     for (const i of items) if ("z" in i && i.z) yield { oid: i.oid, type: i.type, size: i.size, z: i.z };
 
     for (const run of runs(items.filter((i) => !("z" in i && i.z)), (i) => i.stored)) {
-      const rows = await this.sql.chargedText<ObjectRow>(this.meter, { rows: run.length, bytes: run.reduce((n, i) => n + cost(i), 0) }, `SELECT oid, type, size, hex(z) AS compressedHex FROM objects WHERE oid IN (${marks(run.length)})`, ...run.map((i) => i.oid));
+      const rows = await this.sql.charged(this.meter, "looseObjects", run.map((i) => i.oid), run.reduce((n, i) => n + cost(i), 0));
       const byOid = new Map(rows.map((r) => [r.oid, r]));
 
       for (const { oid } of run) {
@@ -531,8 +439,7 @@ export class Db {
     let after = prefix;
 
     for (;;) {
-      const rows = await this.sql.pageText<{ name: string; oid: string }>(Math.min(REF_PAGE_ROWS, this.meter.left("items") + 1),
-        "SELECT name, oid FROM refs WHERE name > ? AND name < ? ORDER BY name", after, end);
+      const rows = await this.sql.page("refsBetween", after, end, Math.min(REF_PAGE_ROWS, this.meter.left("items") + 1));
 
       this.meter.charge("items", rows.length);
 
@@ -553,7 +460,7 @@ export class Db {
   }
 
   async ref(name: string): Promise<string | null> {
-    const [r] = await this.sql.fixedText<{ oid: string }>(1, "SELECT oid FROM refs WHERE name = ?", name);
+    const [r] = await this.sql.fixed("refByName", name);
 
     return r?.oid ?? null;
   }
@@ -561,8 +468,7 @@ export class Db {
   async clashingRef(dirs: string[], name: string): Promise<string | null> {
     const childPrefix = `${name}/`;
 
-    const [r] = await this.sql.pageText<{ name: string }>(1,
-      "SELECT name FROM refs WHERE name IN (SELECT value FROM json_each(?)) OR (name > ? AND name < ?)", JSON.stringify(dirs), childPrefix, refPrefixRangeEnd(childPrefix));
+    const [r] = await this.sql.page("clashingRef", dirs, childPrefix, refPrefixRangeEnd(childPrefix));
 
     return r?.name ?? null;
   }
@@ -607,9 +513,7 @@ export class Db {
       for (const r of found) if (r.base !== null) out.set(r.oid, r.base);
 
       if (byEntry.length) {
-        const rows = await this.sql.fixedText<{ i: number; base: string }>(byEntry.length,
-          "SELECT j.key AS i, lower(hex(l.oid)) AS base FROM json_each(?) j JOIN located l ON l.pack = j.value ->> 0 AND l.at = j.value ->> 1",
-          JSON.stringify(byEntry.map((r) => [r.pack, r.baseAt])));
+        const rows = await this.sql.fixed("baseIdsAt", byEntry.map((r): [number | null, number | null] => [r.pack, r.baseAt]));
 
         for (const r of rows) {
           const delta = byEntry[r.i];
@@ -625,25 +529,19 @@ export class Db {
   async ancestors(oids: string[]): Promise<string[]> {
     const fit = Math.floor(this.#sqlBytes() / PARENT_INDEX_ID_COST_BYTES);
 
-    const rows = await this.sql.chargedText<{ oid: string }>(this.meter, { rows: fit, bytes: fit * PARENT_INDEX_ID_COST_BYTES, used: parentIdsCost },
-      `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
-       SELECT oid FROM walk WHERE oid <> ?`, JSON.stringify(oids), fit + 1, ROOT_COMMIT_PARENT);
+    const rows = await this.sql.charged(this.meter, "ancestors", oids, fit);
 
     return rows.map((r) => r.oid);
   }
 
   async singleParentLine(oid: string, most: number): Promise<{ oid: string; n: number }> {
-    const [end] = await this.sql.chargedText<{ oid: string; n: number }>(this.meter, { rows: 1, items: most, used: stepsTaken }, `WITH RECURSIVE line(oid, n) AS (SELECT ?, 0
-        UNION ALL SELECT p.parent, l.n + 1 FROM line l JOIN parents p ON p.oid = l.oid
-        WHERE l.n < ? AND NOT EXISTS (SELECT 1 FROM parents o WHERE o.oid = l.oid AND o.parent <> p.parent))
-      SELECT oid, max(n) AS n FROM line`, oid, most);
+    const [end] = await this.sql.charged(this.meter, "singleParentLine", oid, most);
 
     return end ?? { oid, n: 0 };
   }
 
   async commitTreeFromPrefix(oid: string): Promise<string | null> {
-    const [loose] = await this.sql.chargedText<{ type: ObjectType; prefix: string }>(this.meter, { rows: 1, bytes: TIP_PREFIX_BYTES, used: nothing },
-      "SELECT type, hex(substr(z, 1, ?)) AS prefix FROM objects WHERE oid = ?", TIP_PREFIX_BYTES, oid);
+    const [loose] = await this.sql.charged(this.meter, "commitPrefix", oid);
 
     if (loose) return loose.type === "commit" ? treeLine(Buffer.from(loose.prefix, "hex")) : null;
 
@@ -659,16 +557,12 @@ export class Db {
   }
 
   async hasTrigger(name: string): Promise<boolean> {
-    return (await this.sql.fixedText(1, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)).length > 0;
+    return (await this.sql.fixed("trigger", name)).length > 0;
   }
 
   async *commitsAfter(after: string): AsyncGenerator<Body> {
     for (;;) {
-      const page = await this.sql.pageText<{ oid: string }>(READ_BATCH_IDS,
-        `SELECT oid FROM objects WHERE oid > ? AND type = 'commit' AND oid NOT IN (SELECT oid FROM quarantine)
-         UNION SELECT lower(hex(l.oid)) FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'
-         WHERE l.oid > unhex(?) AND l.type = 'commit' AND lower(hex(l.oid)) NOT IN (SELECT oid FROM quarantine)
-         ORDER BY 1`, after, after);
+      const page = await this.sql.page("commitsAfter", after);
 
       const last = page.at(-1);
 
@@ -683,8 +577,7 @@ export class Db {
     const out = new Map<string, string | null>();
 
     for (const part of chunks(oids, READ_BATCH_IDS)) {
-      const rows = await this.sql.fixedText<{ oid: string; kind: string; problem: string | null }>(2 * part.length,
-        `SELECT oid, kind, problem FROM special WHERE oid IN (${marks(part.length)})`, ...part);
+      const rows = await this.sql.fixed("verdicts", part);
 
       for (const r of rows) out.set(`${r.oid} ${r.kind}`, r.problem);
     }
@@ -693,17 +586,15 @@ export class Db {
   }
 
   async meta(k: string): Promise<string | null> {
-    const [r] = await this.sql.fixedText<{ v: string }>(1, "SELECT v FROM meta WHERE k = ?", k);
+    const [r] = await this.sql.fixed("meta", k);
 
     return r?.v ?? null;
   }
 }
 
 export async function insertParentRows(sql: Gate, rows: [string, string][]): Promise<void> {
-  if (rows.length) await sql.writeText(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
+  if (rows.length) await sql.write("putParents", rows);
 }
-
-const IN_LIVE_PACK = (oid: string) => `SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(${oid})`;
 
 export interface NewObject {
   o: StoredObject;
@@ -716,11 +607,9 @@ export class Tx extends Db {
 
   async putObjects(rows: NewObject[]): Promise<void> {
     for (const part of chunks(rows, OBJECT_INSERT_ROWS)) {
-      await this.sql.writeText(`INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)
-        WHERE value NOT IN (SELECT oid FROM objects) AND NOT EXISTS (${IN_LIVE_PACK("value")})`, JSON.stringify(part.map((r) => r.o.oid)));
+      await this.sql.write("quarantineNew", part.map((r) => r.o.oid));
 
-      await this.sql.writeText(`INSERT OR IGNORE INTO objects (oid, type, size, z) SELECT column1, column2, column3, column4 FROM (VALUES ${part.map(() => "(?, ?, ?, ?)").join(",")})
-        WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`, ...part.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
+      await this.sql.write("putObjects", part.map(({ o }): [string, ObjectType, number, Uint8Array] => [o.oid, o.type, o.size, o.z]));
     }
   }
 }
