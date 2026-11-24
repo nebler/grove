@@ -236,9 +236,9 @@ again (on workerd's `main`, 132,651 objects: 34,135 chunk rows read for one clon
 19,928 slices after). A fetch's stream reads its chunks whole. It inflates each entry in Node's zlib
 and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
-on the object asked for, not on its bases. It charges the meter for each chunk it reads, before the read, by what the chunk stores (a pack's last
-chunk is short: its length comes from `packs`, learned once a pack and kept by the repository, at most
-4,096 packs, `PACK_LENGTHS_KEPT`), and each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
+on the object asked for, not on its bases. It charges the meter for each chunk it reads whole a full 256 KiB before the read, and gives back
+after it what the chunk did not hold (a pack's last chunk is short), so a chunk costs what it stores
+and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
 Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
 cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
 caller a copy, so a caller that edits what it was given changes no later read.

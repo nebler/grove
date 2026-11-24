@@ -1,4 +1,4 @@
-import { PUSH_HELD_BYTES, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, PACK_LENGTHS_KEPT, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
+import { PUSH_HELD_BYTES, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import { ofsBytes } from "./format/pack-write.js";
@@ -65,19 +65,6 @@ class Lru {
 export class PackCache {
   readonly chunks = new Lru(CHUNK_CACHE_BYTES);
   readonly objects = new Lru(OBJECT_CACHE_BYTES);
-  readonly #lengths = new Map<number, number>();
-
-  length(pack: number): number | undefined {
-    return this.#lengths.get(pack);
-  }
-
-  keepLength(pack: number, bytes: number) {
-    const [oldest] = this.#lengths.keys();
-
-    if (oldest !== undefined && this.#lengths.size >= PACK_LENGTHS_KEPT) this.#lengths.delete(oldest);
-
-    this.#lengths.set(pack, bytes);
-  }
 }
 
 const HELD_BLOCKS = PUSH_HELD_BYTES / CHUNK_BYTES - 2 * READ_BACK_ROWS;
@@ -419,13 +406,13 @@ export class PackReader {
       } else sparse.push(...pieces);
     }
 
-    await this.#learnLengths([...whole.keys()]);
-
     for (const [pack, seqs] of whole) {
-      this.#meter.charge("bytes", this.#storedBytes(pack, seqs));
+      this.#meter.charge("bytes", seqs.length * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq IN (SELECT value FROM json_each(?))", pack, JSON.stringify(seqs));
+
+      this.#giveBackShort(seqs.length, rows);
 
       for (const r of rows) {
         const z = Buffer.from(r.hex, "hex");
@@ -461,15 +448,15 @@ export class PackReader {
   async #direct(e: Packed, first: number, last: number): Promise<Buffer> {
     const parts: Buffer[] = [];
 
-    await this.#learnLengths([e.pack]);
-
     for (let from = first; from <= last; from += CHUNK_GROUP) {
       const to = Math.min(last, from + CHUNK_GROUP - 1);
 
-      this.#meter.charge("bytes", this.#storedBytes(e.pack, range(from, to)));
+      this.#meter.charge("bytes", (to - from + 1) * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", e.pack, from, to);
+
+      this.#giveBackShort(to - from + 1, rows);
 
       if (rows.length !== to - from + 1) lost(e);
 
@@ -479,24 +466,8 @@ export class PackReader {
     return joined(e, piecesOf(e).map((p, i) => parts[i]?.subarray(p.from, p.to) ?? lost(e)));
   }
 
-  async #learnLengths(packs: number[]): Promise<void> {
-    const unknown = packs.filter((p) => this.#cache.length(p) === undefined);
-
-    if (!unknown.length) return;
-
-    const rows = await this.#sql.execute<{ id: number; bytes: number }>("SELECT id, bytes FROM packs WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(unknown));
-
-    for (const r of rows) if (r.bytes > 0) this.#cache.keepLength(r.id, r.bytes);
-  }
-
-  #storedBytes(pack: number, seqs: number[]): number {
-    const length = this.#cache.length(pack) ?? 0;
-
-    return seqs.reduce((n, seq) => {
-      const stored = length - seq * CHUNK_BYTES;
-
-      return n + (stored > 0 ? Math.min(CHUNK_BYTES, stored) : CHUNK_BYTES);
-    }, 0);
+  #giveBackShort(reserved: number, rows: { hex: string }[]) {
+    this.#meter.giveBack("bytes", reserved * CHUNK_BYTES - rows.reduce((n, r) => n + r.hex.length / 2, 0));
   }
 
   rows(pack: number, first: number, last: number): Promise<{ seq: number; hex: string }[]> {
@@ -513,6 +484,8 @@ export class PackReader {
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, end);
+
+      this.#giveBackShort(end - first + 1, rows);
 
       if (rows.length !== end - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${end}`);
 

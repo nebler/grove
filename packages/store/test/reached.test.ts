@@ -31,7 +31,6 @@ const logging = (sql: Sql, log: string[]): Sql => ({
     else if (query.includes("AS quarantined, 0 AS rank")) log.push(`lookup ${JSON.parse(String(params[3])).length}`);
     else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${params.length}`);
     else if (query.includes("pack_chunks")) log.push("read chunks");
-    else if (query.startsWith("SELECT id, bytes FROM packs")) log.push("read pack lengths");
     else if (query.includes("JOIN located l ON l.pack =")) log.push("read bases");
     else log.push(query);
 
@@ -121,7 +120,7 @@ describe("the want/have walk", () => {
       ...Array.from({ length: 10 }, () => "lookup 4"),
       "list refs refs/ refs0 2000",
     ]);
-    assert.deepEqual(["read chunks", "read pack lengths"].map((k) => r.statements.filter((s) => s === k).length), [1, 1]);
+    assert.equal(r.statements.filter((s) => s === "read chunks").length, 1);
 
     assert.deepEqual(r.found, [[at("main~10")], [at("main")]]);
   });

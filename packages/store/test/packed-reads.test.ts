@@ -79,26 +79,27 @@ describe("reads of packed objects", () => {
     }
   });
 
-  it("a whole chunk is charged before it is read: a meter one byte short of a small pack's one chunk refuses with no chunk selected, one with room reads it", async () => {
+  it("a whole chunk is reserved before it is read and charged what it stores: 256 KiB less a byte refuses with no statement run, 256 KiB reads a small pack and keeps its length's worth", async () => {
     const git = new Git();
     const sql = memorySql();
-    let chunkReads = 0;
-    const watched = spied(sql, (q) => void (q.includes("FROM pack_chunks") && chunkReads++));
+    const statements: string[] = [];
+    const watched = spied(sql, (q) => void statements.push(q));
 
     try {
       git.write("f", "small\n");
       await push(git, await newRepo(sql), [git.commit("c")]);
 
-      const [packed] = await sql.execute<{ pack: number; at: number; len: number; bytes: number }>("SELECT l.pack, l.at, l.len, p.bytes FROM located l JOIN packs p ON p.id = l.pack WHERE l.type = 'blob'");
+      const [packed] = await sql.execute<{ pack: number; at: number; len: number }>("SELECT pack, at, len FROM located WHERE type = 'blob'");
       const entry = { pack: packed?.pack ?? 0, at: packed?.at ?? 0, len: packed?.len ?? 0, baseAt: null, base: null };
-      const bytes = packed?.bytes ?? 0;
+      const packBytes = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset").length;
 
-      await assert.rejects(dbOf(watched, meterOf({ bytes: bytes - 1 })).storedEntries([entry]), LimitError);
-      assert.equal(chunkReads, 0);
+      await assert.rejects(dbOf(watched, meterOf({ bytes: (256 << 10) - 1 })).storedEntries([entry]), LimitError);
+      assert.deepEqual(statements, []);
 
-      const [read] = await dbOf(watched, meterOf({ bytes })).storedEntries([entry]);
+      const meter = meterOf({ bytes: 256 << 10 });
+      const [read] = await dbOf(watched, meter).storedEntries([entry]);
 
-      assert.deepEqual([read?.length, chunkReads, bytes < 1024], [entry.len, 1, true]);
+      assert.deepEqual([read?.length, statements.length, meter.left("bytes")], [entry.len, 1, (256 << 10) - packBytes]);
     } finally {
       git.remove();
     }

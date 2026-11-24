@@ -439,7 +439,7 @@ describe("Repository: log", () => {
     }
   });
 
-  it("an offset of 998 on a line of 1,000 commits skips them in one query, 9 statements in all", async () => {
+  it("an offset of 998 on a line of 1,000 commits skips them in one query, 8 statements in all", async () => {
     const git = fastImported(1000, Infinity);
     const statements: string[] = [];
     const repo = await newRepo(spied(memorySql(), (q) => void statements.push(q)));
@@ -452,7 +452,7 @@ describe("Repository: log", () => {
 
       assert.deepEqual(logged, git.run("log", "--skip=998", "-n", "5", "--format=%H", "main").split("\n"));
       assert.equal(statements.filter((q) => q.includes("FROM parents")).length, 1);
-      assert.equal(statements.length, 9);
+      assert.equal(statements.length, 8);
     } finally {
       git.remove();
     }
