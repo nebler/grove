@@ -36,7 +36,7 @@ function reachable(c: Compiled, t: ts.Type): ts.Type[] {
 
   if (checkedWhereDeclared(t)) return KEPT.has(t.getSymbol()?.name ?? "") ? [] : args;
 
-  if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length || t.getConstructSignatures().length) return args;
+  if (!(t.flags & ts.TypeFlags.Object)) return args;
 
   return [
     ...args,
@@ -121,7 +121,7 @@ describe("what the store keeps past a call grows only through a charge", () => {
     });
   });
 
-  it("every form a growing structure has been held in across five reviews is found, and none of the kept or fixed ones is", () => {
+  it("every form a growing structure has been held in across six reviews is found, and none of the kept or fixed ones is", () => {
     const forms: [form: string, text: string, found: boolean][] = [
       ["a Map field", "export class C { held = new Map<string, string>(); }", true],
       ["an array field", "export class C { held: string[] = []; }", true],
@@ -152,12 +152,19 @@ describe("what the store keeps past a call grows only through a charge", () => {
       ["a type parameter's constraint", "export class C<T extends Map<string, string>> { held!: T; }", true],
       ["a type parameter's default", "interface Box<T = Set<string>> { value: T }\nexport class C { held!: Box; }", true],
       ["any", "export class C { held: any; }", true],
+      ["a callable interface with a Map property", "interface Plan { (): void; rows: Map<string, Buffer> }\nexport class C { held!: Plan; }", true],
+      ["a constructable interface with a Map property", "interface Plan { new (): object; rows: Map<string, Buffer> }\nexport class C { held!: Plan; }", true],
+      ["a hybrid made with Object.assign", "interface Plan { (): void; rows: Map<string, Buffer> }\nexport class C { held: Plan = Object.assign(() => {}, { rows: new Map<string, Buffer>() }); }", true],
+      ["typeof a function with a property assigned", "function make() {}\nmake.rows = new Map<string, Buffer>();\nexport class C { held = make; }", true],
+      ["a module-level function with a Set property", "export const seen = Object.assign(() => 1, { ids: new Set<string>() });", true],
       ["a KeptMap", 'import { Allowance, KeptMap } from "./kept.js";\nexport class C { held = new KeptMap<string, Buffer>(new Allowance(1, "x"), (_, v) => v.length); }', false],
       ["a KeptList", 'import { Allowance, KeptList } from "./kept.js";\nexport class C { held = new KeptList<number>(new Allowance(1, "x")); }', false],
       ["a Buffer", "export class C { held = Buffer.alloc(1); }", false],
       ["a Uint8Array", "export class C { held = new Uint8Array(1); }", false],
       ["a string, a number", 'export class C { held = "x"; n = 1; }', false],
       ["a record of primitives", 'export class C { held = { mode: "100644", size: 1 }; }', false],
+      ["a function field", "export class C { held = () => 1; }", false],
+      ["a function that returns a Map, not one that holds one", "export class C { held = () => new Map<string, string>(); }", false],
       ["a generic interface of a string", "interface Box<T> { value: T }\nexport class C { held!: Box<string>; }", false],
     ];
 
