@@ -30,7 +30,9 @@ await ws.diff(first.commit, next.commit);
 | clone it | 6.6 s | 6.4 s | 8 s |
 | the container's anonymous memory at the peak of that push | 967 MiB | 50 MiB | 40 MB peak, of what is not published |
 
-Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. A push of that size is over grove's default limits, which are Cloudflare's (64 MiB and 50,000 objects a push); the run raised them. [Every figure, the method, and the command that reruns it](docs/benchmarks.md).
+Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. A push of that size is over grove's default limits, which are Cloudflare's (64 MiB and 50,000 objects a push); the run raised them.
+
+Where that memory goes, measured: in two pushes of that size grove's process peaked near 455 MiB of anonymous memory; separate post-GC snapshots suggest roughly 130–135 MiB of incremental live data during the check, including 64 MiB of retained bodies, 31 MiB of object-index entries and 17 MiB of caches. About 90 MiB was accounted to RivetKit's SQLite caches; GC, idle release and actor sleep brought the process to 112–125 MiB in the observed idle period, though the peak was not fully attributed. The rest of the container is the engine's own process ([the tables](docs/perf.md#where-a-pushs-memory-goes-on-rivet-2026-11-24-34e05ee)). [Every figure, the method, and the command that reruns it](docs/benchmarks.md).
 
 Two things are built on the store: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
 
