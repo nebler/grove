@@ -15,30 +15,27 @@ const FAKE_CLI = `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
   "container inspect grove-perf-git") [ -z "$FAKE_NO_GIT" ]; exit ;;
-  *"{{.State.Status}}"*) echo exited; exit 0 ;;
-  *"{{.Id}}"*)
-    for t; do :; done
-    if [ "$t" = grove ]; then
-      [ -z "$FAKE_MAIN_INSPECT_FAILS" ] || { echo "Error: permission denied"; exit 125; }
-      [ -n "$FAKE_MAIN" ] || { echo "Error: no such container grove"; exit 125; }
-      echo "$FAKE_MAIN"; exit 0
-    fi
-    echo "c0ffee0123456789|\${FAKE_NAME:-/grove-qs}|img1|\${FAKE_DATA_MOUNT-/srv/grove-qs/data}"; exit "\${FAKE_INSPECT_STATUS:-0}" ;;
-  "stop "*) exit 0 ;;
-  "start "*) [ -z "$FAKE_START_FAILS" ] || exit 1; echo start >> "$FAKE_STATE.starts"; exit 0 ;;
-  "run --name grove-bench-emptying-"*)
-    [ -z "$FAKE_EMPTY_SLOW" ] || sleep 4
-    [ -z "$FAKE_EMPTY_FAILS" ] || exit 1
-    for script; do :; done
-    [ -n "$FAKE_NOT_MOUNTED" ] || echo "36 35 98:0 /data $FAKE_DATA_DIR rw" > "$FAKE_STATE.mountinfo"
-    exec sh -c "$(printf '%s' "$script" | sed "s|/root/.rivetkit|$FAKE_DATA_DIR|g; s|/proc/self/mountinfo|$FAKE_STATE.mountinfo|g")" ;;
-  "rm grove-bench-emptying-"*) exit 0 ;;
+  "container exists "*) [ -n "$FAKE_NAME_TAKEN" ]; exit ;;
+  "volume inspect "*) [ -n "$FAKE_VOLUME_EXISTS" ]; exit ;;
+  "volume create "*) [ "$FAKE_SLOW" != volume-create ] || sleep 4; [ -z "$FAKE_VOLUME_CREATE_FAILS" ] || exit 125; exit 0 ;;
+  "volume rm "*) [ -z "$FAKE_VOLUME_RM_FAILS" ] || exit 1; exit 0 ;;
+  "create "*)
+    [ "$FAKE_SLOW" != create ] || sleep 4
+    [ -z "$FAKE_CREATE_FAILS" ] || exit 125
+    n=$(($(cat "$FAKE_STATE.ids" 2>/dev/null | wc -l) + 1)); id=$(printf 'c0ffee%06d' "$n"); echo "$id" >> "$FAKE_STATE.ids"
+    [ "$2" != --cidfile ] || printf '%s' "$id" > "$3"
+    echo "$id"; exit 0 ;;
+  "start "*) [ "$FAKE_SLOW" != start ] || sleep 4; [ -z "$FAKE_START_FAILS" ] || exit 125; exit 0 ;;
+  "stop "*) [ "$FAKE_SLOW" != stop ] || sleep 4; exit 0 ;;
+  "rm c0ffee"*) [ -z "$FAKE_RM_FAILS" ]; exit ;;
+  *" node -e "*) exit 0 ;;
   "container inspect "*|"image inspect "*) exit 0 ;;
-  "logs "*) [ -z "$FAKE_LOGS_DOWN" ] || exit 1; echo "grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git"; sed 's|.*|grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git|' "$FAKE_STATE.starts" 2>/dev/null; [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
+  "logs "*) [ -z "$FAKE_LOGS_DOWN" ] || exit 1; echo "grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git"; [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
   "rm -f "*|"rmi -f "*) [ -z "$FAKE_RM_FAILS" ]; exit ;;
   *" exists") for a; do ns=$last; last=$a; done; if grep -qx "$ns" "$FAKE_STATE.ns" 2>/dev/null; then echo true; else echo false; fi; exit "\${FAKE_EXISTS_STATUS:-0}" ;;
   *"api.ts "*" create "*|*"api.ts "*" fork "*) echo '{ "token": "secret-api-token", "forkMs": 5 }'; exit "\${FAKE_API_STATUS:-0}" ;;
   *"many.ts create "*|*"many.ts fork "*)
+    [ "$FAKE_SLOW" != part ] || sleep 4
     set -- $(printf '%s' "$*" | sed 's/.*many\\.ts [a-z]* //')
     echo "$1" >> "$FAKE_STATE.ns"
     i=$3
@@ -174,88 +171,125 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.match(readFileSync(join(out, "summary.md"), "utf8"), /The run failed; its figures are partial:\n\n- sessions failed \(exit 1\)/);
   });
 
-  const owning = (name: string, env: Record<string, string> = {}, stopWhen?: RegExp) => {
-    const data = join(dir, `own-data-${name}`);
-    const out = join(dir, `own-out-${name}`);
+  const starting = (name: string, env: Record<string, string> = {}, stopWhen?: RegExp, parts = ["sessions", "forks"]) => {
+    const bin = join(dir, "podman-bin");
+    const out = join(dir, `start-out-${name}`);
 
-    mkdirSync(data, { recursive: true });
-    writeFileSync(join(data, "left.db"), "x");
-    writeFileSync(join(data, "\n"), "x");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(join(dir, "grove-bench-checkout"), { recursive: true });
+    writeFileSync(join(bin, "podman"), FAKE_CLI);
+    chmodSync(join(bin, "podman"), 0o755);
+    writeFileSync(join(dir, "start-meminfo"), "MemTotal: 8000000 kB\nMemAvailable: 5120000 kB\n");
 
-    return run("bench.sh", ["sessions", "forks"], {
-      EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, SESSIONS: "1", COMMITS: "1", FORKS: "1", FORK_WRITES: "0", IDLE: "0", BENCH_OWN_INSTANCE: "1", FAKE_DATA_DIR: data, ...env,
-    }, stopWhen).then((r) => ({ ...r, data, out, summary: existsSync(join(out, "summary.md")) ? readFileSync(join(out, "summary.md"), "utf8") : "" }));
+    return run("bench.sh", parts, {
+      PATH: onPath(bin), EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, SESSIONS: "1", COMMITS: "1", FORKS: "1", FORK_WRITES: "0", IDLE: "0",
+      BENCH_START_INSTANCES: "1", GROVE_DIR: join(dir, "grove-bench-checkout"), GROVE_MEMORY: "3g", HOST_MEMINFO: join(dir, "start-meminfo"), ...env,
+    }, stopWhen).then((r) => ({ ...r, out, summary: existsSync(join(out, "summary.md")) ? readFileSync(join(out, "summary.md"), "utf8") : "" }));
   };
 
-  const restarts = (calls: string[]) => calls.flatMap((c) => (/^(stop|start|run|rm) |many\.ts create /.test(c) ? [c
-    .replace(/^run --name grove-bench-emptying-[0-9]+ (.*) sh -c .*/s, "run $1").replace(/^rm grove-bench-emptying-[0-9]+$/, "rm emptier").replace(/.*many\.ts create (churn|forks)-.*/, "create $1")] : []));
+  const lifecycle = (calls: string[]) => calls.flatMap((c) => (/^(container exists|volume inspect|volume create|create|start|stop|rm|volume rm|volume prune|system prune|rmi) /.test(c)
+    ? [c.replace(/^create .* -v (grove-bench-[0-9]+-[a-z]+):\/root\/\.rivetkit .*/, "create on $1").replace(/grove-bench-[0-9]+-/g, "grove-bench-<id>-")] : []));
 
-  it("bench.sh owning its instance resolves it by name, id or id prefix to its full id and, before each part, stops it, empties its data from a container sharing its volumes and starts it", async () => {
-    const id = "c0ffee0123456789";
-    const restart = [`stop -t 30 ${id}`, `run --memory 256m --network none --volumes-from ${id} img1`, "rm emptier", `start ${id}`];
+  const removed = (calls: string[]) => lifecycle(calls).filter((c) => /^(rm|volume rm|volume prune|system prune|rmi) /.test(c));
 
-    for (const ref of ["grove-qs", id, "c0ffee"]) {
-      const { calls, data, summary } = await owning(ref, { GROVE_CONTAINER: ref });
-      const started = (part: string) => new RegExp(`## ${part}\\n\\nStarted on a fresh instance: ${ref} \\(${id}\\) restarted with its data emptied by a container sharing its volumes, answering [0-9]+ s after it was stopped\\. At the start: container anon 100 MiB, grove process RSS 50 MiB, engine process RSS 50 MiB\\.\\n`);
+  it("bench.sh starting its own instances makes a new volume and a new container on it for each part, runs the part on the container's id, and removes both after it", async () => {
+    const { calls, summary } = await starting("each-part");
+    const part = (p: string, id: string) => [`volume inspect grove-bench-<id>-${p}`, `volume create grove-bench-<id>-${p}`, `create on grove-bench-<id>-${p}`, `start ${id}`, `stop -t 30 ${id}`, `rm ${id}`, `volume rm grove-bench-<id>-${p}`];
 
-      assert.deepEqual(restarts(calls), [...restart, "create churn", ...restart, "create forks"], ref);
-      assert.deepEqual(readdirSync(data), [], ref);
-      assert.match(summary, started("sessions"), ref);
-      assert.match(summary, started("forks"), ref);
-    }
+    assert.deepEqual(lifecycle(calls), ["container exists grove-qs", ...part("sessions", "c0ffee000001"), ...part("forks", "c0ffee000002")]);
+    assert.deepEqual(calls.filter((c) => /^(exec|logs) /.test(c) && / grove-qs( |$)/.test(c)), []);
+    assert.ok(calls.some((c) => /^exec -w \/w\/packages\/rivet c0ffee000002 npx tsx scripts\/many\.ts create forks-/.test(c)), calls.join("\n"));
+    assert.match(summary, /^Started on a fresh instance: container c0ffee000001 on volume grove-bench-[0-9]+-sessions, both created by this run for this part, answering [0-9]+ s after it was created\./m);
+    assert.match(summary, /^Started on a fresh instance: container c0ffee000002 on volume grove-bench-[0-9]+-forks, both created by this run for this part, answering [0-9]+ s after it was created\./m);
   });
 
-  it("bench.sh refuses the main instance by name or id, a mount the main instance shares, no mount, and an inspect that fails, and stops and empties nothing", async () => {
-    const cases: [string, Record<string, string>, RegExp][] = [
-      ["main-by-name", { GROVE_CONTAINER: "grove", FAKE_MAIN: "m1|/grove|img1|/srv/grove/data" }, /^grove is the main instance \(grove\); bench\.sh never restarts or empties it$/m],
-      ["main-by-id", { GROVE_CONTAINER: "c0ffee", FAKE_NAME: "/grove" }, /^c0ffee is the main instance \(grove\); bench\.sh never restarts or empties it$/m],
-      ["shared-mount", { FAKE_MAIN: "m1|/grove|img1|/srv/grove-qs/data" }, /^grove-qs's \/root\/\.rivetkit is mounted from \/srv\/grove-qs\/data, as the main instance's is; bench\.sh never empties the main instance's data$/m],
-      ["no-mount", { FAKE_DATA_MOUNT: "" }, /^grove-qs has no mount at \/root\/\.rivetkit, so a container sharing its volumes cannot empty its data$/m],
-      ["inspect-fails", { FAKE_INSPECT_STATUS: "125" }, /^could not inspect container grove-qs \(.*\); bench\.sh restarts and empties only a container it can identify$/m],
-      ["main-inspect-fails", { FAKE_MAIN_INSPECT_FAILS: "1" }, /^could not inspect container grove \(Error: permission denied\); without the main instance's mount bench\.sh cannot tell that grove-qs's data is not the main instance's$/m],
+  it("bench.sh starting its own instances refuses a container name that is taken or the main instance's, before it creates anything", async () => {
+    const taken = await starting("taken", { FAKE_NAME_TAKEN: "1" });
+    const main = await starting("main", { GROVE_CONTAINER: "grove" });
+
+    assert.deepEqual([taken.status, lifecycle(taken.calls).filter((c) => !c.startsWith("container exists")), existsSync(taken.out)], [2, [], false]);
+    assert.match(taken.stderr, /^a container named grove-qs exists; the run creates grove-qs anew for each part and touches no container it did not create: remove it, or name another$/m);
+    assert.deepEqual([main.status, lifecycle(main.calls), existsSync(main.out)], [2, [], false]);
+    assert.match(main.stderr, /^grove is the main instance; a benchmark runs on an instance of its own$/m);
+  });
+
+  it("a part whose volume exists, whose volume or container cannot be made, or whose container does not start is not run, the run fails, and only what the run made is removed", async () => {
+    const cases: [string, Record<string, string>, RegExp, string[]][] = [
+      ["volume-exists", { FAKE_VOLUME_EXISTS: "1" }, /a volume named grove-bench-[0-9]+-sessions exists; the run uses only volumes it creates/, []],
+      ["volume-fails", { FAKE_VOLUME_CREATE_FAILS: "1" }, /could not create volume grove-bench-[0-9]+-sessions/, []],
+      ["create-fails", { FAKE_CREATE_FAILS: "1" }, /grove did not start in a new container grove-qs on volume grove-bench-[0-9]+-sessions/, ["volume rm grove-bench-<id>-sessions"]],
+      ["start-fails", { FAKE_START_FAILS: "1" }, /grove did not start in a new container grove-qs on volume grove-bench-[0-9]+-sessions/, ["rm -f c0ffee000001", "volume rm grove-bench-<id>-sessions"]],
     ];
 
-    for (const [name, env, said] of cases) {
-      const { status, stderr, calls, data, out } = await owning(`refused-${name}`, env);
+    for (const [name, env, said, gone] of cases) {
+      const { status, calls, summary } = await starting(name, env);
 
-      assert.deepEqual([name, status, restarts(calls), readdirSync(data).length, existsSync(out)], [name, 2, [], 2, false]);
-      assert.match(stderr, said, name);
+      assert.deepEqual([name, status, removed(calls), calls.filter((c) => c.includes("many.ts create"))], [name, 1, gone, []]);
+      assert.match(summary, new RegExp(`^- sessions not run: ${said.source}.*; the run stops here$`, "m"), name);
+      assert.doesNotMatch(summary, /Started on a fresh instance/, name);
     }
   });
 
-  it("a failure after the stop says the container is stopped, runs no part, labels none fresh and fails the run: the emptying container fails, leaves entries (a name that is only a newline counts), or the start fails", async () => {
-    const keeping = join(dir, "find-deletes-nothing");
-    const realFind = spawnSync("sh", ["-c", "command -v find"], { encoding: "utf8" }).stdout.trim();
+  it("an interrupt at any step removes exactly the volume and container the run has made by then, and nothing else", async () => {
+    const both = ["rm -f c0ffee000001", "volume rm grove-bench-<id>-sessions"];
 
-    mkdirSync(keeping, { recursive: true });
-    writeFileSync(join(keeping, "find"), `#!/bin/sh\ncase "$*" in *-delete*) exit 0 ;; esac\nexec ${realFind} "$@"\n`);
-    chmodSync(join(keeping, "find"), 0o755);
-
-    const cases: [string, Record<string, string>, string][] = [
-      ["emptier-fails", { FAKE_EMPTY_FAILS: "1" }, "the container that empties grove-qs's data failed"],
-      ["not-a-mount", { FAKE_NOT_MOUNTED: "1" }, "the container that empties grove-qs's data failed"],
-      ["left", { PATH: onPath(keeping) }, "grove-qs's data is not empty after emptying it: 2 entries left"],
-      ["start-fails", { FAKE_START_FAILS: "1" }, "could not start grove-qs"],
+    const steps: [string, Record<string, string>, RegExp, string[]][] = [
+      ["volume-create", { FAKE_SLOW: "volume-create" }, /^volume create /m, ["volume rm grove-bench-<id>-sessions"]],
+      ["create", { FAKE_SLOW: "create" }, /^create /m, both],
+      ["start", { FAKE_SLOW: "start" }, /^start /m, both],
+      ["part", { FAKE_SLOW: "part" }, /many\.ts create/, both],
+      ["stop", { FAKE_SLOW: "stop" }, /^stop /m, both],
     ];
 
-    for (const [name, env, said] of cases) {
-      const { status, calls, summary } = await owning(`after-stop-${name}`, env);
+    for (const [name, env, when, gone] of steps) {
+      const { status, calls } = await starting(`interrupt-${name}`, env, when, ["sessions"]);
 
-      assert.deepEqual([name, status, calls.filter((c) => c.includes("many.ts create"))], [name, 1, []]);
-      assert.ok(summary.includes(`- sessions not run: no fresh instance: ${said}; the run stops here\n`), `${name}\n${summary}`);
-      assert.match(summary, /^- grove's container grove-qs \(c0ffee0123456789\) is exited, its restart cut short: start it with \S+ start c0ffee0123456789$/m, name);
-      assert.doesNotMatch(summary, /Started on a fresh instance|^## forks/m, name);
+      assert.deepEqual([name, status, removed(calls)], [name, 143, gone]);
     }
   });
 
-  it("an interrupt between the stop and the start removes the emptying container, starts nothing, and the summary says the container is stopped", async () => {
-    const { status, calls, summary } = await owning("interrupted", { FAKE_EMPTY_SLOW: "1" }, /--volumes-from/);
+  it("a volume the run cannot remove is named with its command, and fails the run", async () => {
+    const { status, summary } = await starting("volume-stays", { FAKE_VOLUME_RM_FAILS: "1" }, undefined, ["sessions"]);
 
-    assert.equal(status, 143);
-    assert.deepEqual(calls.filter((c) => /^(start|rm -f) /.test(c)).map((c) => c.replace(/[0-9]+$/, "")), ["rm -f grove-bench-emptying-"]);
-    assert.match(summary, /^- interrupted \(exit 143\)$/m);
-    assert.match(summary, /^- grove's container grove-qs \(c0ffee0123456789\) is exited, its restart cut short: start it with \S+ start c0ffee0123456789$/m);
-    assert.doesNotMatch(summary, /Started on a fresh instance/);
+    assert.equal(status, 1);
+    assert.match(summary, /^- cleanup: could not remove volume (grove-bench-[0-9]+-sessions) of part sessions: podman volume rm \1$/m);
+    assert.match(summary, /^- cleanup: could not remove volume (grove-bench-[0-9]+-sessions), which this run made: podman volume rm \1$/m);
+  });
+
+  it("dev.sh start takes only a volume's name, and the main instance's names are refused, before it runs anything", () => {
+    const start = (env: Record<string, string>) => spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), "start"], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(join(dir, "podman-bin")), FAKE_LOG: join(dir, "dev-start-log"), GROVE_HOST: "local", GROVE_CONTAINER: "grove-bench", GROVE_DIR: "/srv/grove-bench", ...env },
+    });
+
+    writeFileSync(join(dir, "dev-start-log"), "");
+
+    const outcomes = [{ GROVE_DATA_VOLUME: "/root/grove/data" }, { GROVE_DATA_VOLUME: "../data" }, { GROVE_DATA_VOLUME: "v1", GROVE_CONTAINER: "grove" }, { GROVE_DATA_VOLUME: "v1", GROVE_DIR: "/root//grove/" }, { GROVE_DATA_VOLUME: "v1", GROVE_DIR: "" }].map((env) => start(env).status);
+
+    assert.deepEqual(outcomes, [2, 2, 2, 2, 2]);
+    assert.equal(readFileSync(join(dir, "dev-start-log"), "utf8"), "");
+  });
+
+  it("dev.sh restart, logs and sh issue exactly the commands they did before start and build were added", () => {
+    const bin = join(dir, "dev-sh-bin");
+    const log = join(dir, "dev-sh-log");
+
+    mkdirSync(bin, { recursive: true });
+
+    for (const tool of ["ssh", "rsync"]) {
+      writeFileSync(join(bin, tool), `#!/bin/sh\nprintf '%s %s\\n' "${tool}" "$*" >> "$DEV_LOG"\n`);
+      chmodSync(join(bin, tool), 0o755);
+    }
+
+    const issued = ["restart", "logs", "sh true"].flatMap((cmd) => ["", "GROVE_TEST_MAX_PUSH_BYTES=1 GROVE_LOW_MEMORY=1 SELFHOST=1 GROVE_ENV=-eX=1"].flatMap((set) => {
+      writeFileSync(log, "");
+      spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), ...cmd.split(" ")], {
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_PORT: "8793", GROVE_MEMORY: "3g", ...Object.fromEntries(set.split(" ").filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)])) },
+      });
+
+      return [`== ${cmd} [${set}]`, ...readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.replace(/^(ssh u@h echo )\S*( > \/root\/grove-perf\/\.revision)$/, "$1<revision>$2"))];
+    }));
+
+    assert.equal(`${issued.join("\n")}\n`, readFileSync(join(ROOT, "packages", "rivet", "test", "fixtures", "dev-sh-commands.txt"), "utf8"));
   });
 
   it("parts on an instance bench.sh does not own run on it as it stands, and each part's section says what ran before it", async () => {
@@ -272,12 +306,12 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
   it("the plan counts grove's disk as the largest part's when each part starts fresh, and as their sum when they share an instance, with a minute for each restart", async () => {
     const shared = await run("bench.sh", ["--plan", "sessions", "forks"], { EXPRESS_REPO: join(dir, "src") });
-    const fresh = await run("bench.sh", ["--plan", "sessions", "forks"], { EXPRESS_REPO: join(dir, "src"), BENCH_OWN_INSTANCE: "1" });
-    const said = (stdout: string) => [/(\d+) MiB beside grove's data/, /about (\d+) minutes/, /^(before each part|the parts run one after another)/m].map((r) => stdout.match(r)?.[1]);
+    const fresh = await starting("plan", { SESSIONS: "400", COMMITS: "15", FORKS: "300", FORK_WRITES: "50", IDLE: "" }, undefined, ["--plan", "sessions", "forks"]);
+    const said = (stdout: string) => [/(\d+) MiB beside grove's data/, /about (\d+) minutes/, /^(for each part|the parts run one after another)/m].map((r) => stdout.match(r)?.[1]);
 
     assert.deepEqual([shared.status, fresh.status], [0, 0]);
     assert.deepEqual(said(shared.stdout), ["189", "9", "the parts run one after another"]);
-    assert.deepEqual(said(fresh.stdout), ["146", "11", "before each part"]);
+    assert.deepEqual(said(fresh.stdout), ["146", "11", "for each part"]);
   });
 
   it("sessions.sh stopped by TERM after it made a repository deletes that repository, leaves the server empty, and passes no token to the container's command line", async () => {
@@ -427,7 +461,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     assert.equal(status, 0);
     assert.equal(calls.length, 1);
-    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan GROVE_DIR=\/root\/grove-perf GROVE_MEMORY=3g BENCH_OWN_INSTANCE=1 bash -s -- --plan$/);
+    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan GROVE_DIR=\/root\/grove-perf GROVE_MEMORY=3g BENCH_START_INSTANCES=1 bash -s -- --plan$/);
     assert.ok(sent.includes(readFileSync(join(ROOT, "scripts", "bench-lib.sh"), "utf8")));
     assert.ok(!sent.includes('. "$HERE/bench-lib.sh"'));
   });
@@ -569,7 +603,7 @@ esac
     mkdirSync(fakes, { recursive: true });
     writeFileSync(join(fakes, "ssh"), `#!/bin/sh\nprintf '%s\\n' "ssh $*" >> "$FAKE_LOG"\nshift\ncase "$*" in *"bash -s"*) exec sh -c "$*" ;; esac\n`);
     writeFileSync(join(fakes, "rsync"), `#!/bin/sh\nprintf '%s\\n' "rsync $*" >> "$FAKE_LOG"\n`);
-    writeFileSync(join(fakes, "podman"), `#!/bin/sh\ncase "$*" in *"{{.Id}}"*" 0123456789ab") echo "0123456789abcdef|grove|img1|/root/grove/data"; exit 0 ;; esac\necho "Error: no such container" >&2\nexit 1\n`);
+    writeFileSync(join(fakes, "podman"), "#!/bin/sh\ncase \"$*\" in \"container exists 0123456789ab\") exit 0 ;; esac\nexit 1\n");
 
     for (const tool of ["ssh", "rsync", "podman"]) chmodSync(join(fakes, tool), 0o755);
 
@@ -580,7 +614,7 @@ esac
     assert.deepEqual([slashed.status, slashed.calls], [2, []]);
     assert.match(slashed.stderr, /are the main instance; a benchmark runs on an instance of its own/);
     assert.deepEqual([byId.status, byId.calls.map((c) => c.split(" ")[0])], [2, ["ssh"]]);
-    assert.match(byId.stderr, /^0123456789ab is the container named grove: name it by its name \(GROVE_CONTAINER=grove\)$/m);
+    assert.match(byId.stderr, /^a container named 0123456789ab exists; the run creates 0123456789ab anew for each part and touches no container it did not create: remove it, or name another$/m);
   });
 
   it("bench-server.sh checks the server's room before it syncs or builds, refuses without it, and limits the build and install containers' memory", async () => {
@@ -648,26 +682,26 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
     const short = await plan(2000);
 
     const restart = [
-      "the restart (scripts/dev.sh restart) creates or replaces, and keeps:",
-      "  container grove-perf, grove with the test limits, under 3072 MiB: not there, created",
-      `  directory ${target}, this checkout synced into it with --delete, and the cargo registry, target, node_modules and data inside it: not there, created`,
+      "the build (scripts/dev.sh build) creates or replaces, and keeps:",
+      `  directory ${target}, this checkout synced into it with --delete, and the cargo registry, target and node_modules inside it: not there, created`,
       "  image docker.io/library/rust:1.99.1-slim-bookworm: not there, pulled",
       "  image docker.io/library/node:22-bookworm-slim: not there, pulled",
       "  and runs two throwaway --rm containers, under 3072 MiB each, that build the addon and install the dependencies",
+      "  then bench.sh starts grove, with the test limits and under 3072 MiB, in a container of its own on a volume of its own for each part",
     ].join("\n");
 
     assert.equal(fits.status, 0, fits.stderr);
     assert.ok(fits.stdout.startsWith(`${restart}\nparts: git sessions forks cloudflare\n`), fits.stdout);
-    assert.ok(fits.stdout.includes("\nbefore each part, grove-perf is stopped, its data emptied by a throwaway container that shares its volumes, and started again: each part's figures are its own\n"), fits.stdout);
+    assert.ok(fits.stdout.includes("\nfor each part, a new volume grove-bench-<id>-<part> and a new container grove-perf on it, created for the part and removed after it: each part's figures are its own\n"), fits.stdout);
     assert.match(fits.stdout, /^ {2}a plain git server: container grove-perf-git, and image localhost\/grove-perf-git if it is not there already \(podman\)$/m);
     assert.match(fits.stdout, /^the server has room to build, install and run: 1534 MiB of disk for the build and install, 3072 MiB of memory for their containers$/m);
-    assert.match(fits.stdout, /^checks passed; nothing was created; grove's answer and its limits are checked when the run starts, after the restart that sets them$/m);
+    assert.match(fits.stdout, /^checks passed; nothing was created; grove's answer, its limits and its data's disk are checked in each part, on the instance started for it$/m);
     assert.equal(short.status, 1);
     assert.ok(short.stdout.startsWith(restart), short.stdout);
     assert.match(short.stderr, /^not enough room to prepare the server: 3072 MiB of memory needed for the build and install containers' limit, 2000 available/m);
 
     for (const { calls } of [fits, short]) {
-      assert.deepEqual(calls.filter((c) => !/^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan |^podman (image|container) exists |^podman container inspect -f /.test(c)), []);
+      assert.deepEqual(calls.filter((c) => !/^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan |^podman (image|container) exists /.test(c)), []);
     }
 
     assert.equal(existsSync(target), false);

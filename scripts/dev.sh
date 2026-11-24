@@ -3,18 +3,27 @@ set -euo pipefail
 CMD=${1:-restart}
 case "$CMD" in
   -h|--help)
-    echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]"
+    echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>|build|start]"
     echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
     echo "restart rsyncs with --delete into GROVE_DIR and replaces GROVE_CONTAINER; sh rsyncs too, and needs both named"
+    echo "build rsyncs, builds the addon and installs, and starts nothing"
+    echo "start syncs nothing: it creates GROVE_CONTAINER on the named volume GROVE_DATA_VOLUME, starts it, waits for it and prints its id;"
+    echo "  it removes nothing, so a container of that name already there is a refusal; GROVE_CIDFILE gets the id as soon as it exists;"
+    echo "  GROVE_HOST=local runs it on this machine"
     exit 0 ;;
-  restart|logs|sh) ;;
-  *) echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]" >&2; exit 2 ;;
+  restart|logs|sh|build|start) ;;
+  *) echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>|build|start]" >&2; exit 2 ;;
 esac
 HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 if [ "$CMD" = sh ] && { [ -z "${GROVE_DIR:-}" ] || [ -z "${GROVE_CONTAINER:-}" ]; }; then
   echo "dev.sh sh syncs with --delete into GROVE_DIR: name it and GROVE_CONTAINER (the main instance: GROVE_CONTAINER=grove GROVE_DIR=/root/grove)" >&2
   exit 2
+fi
+if [ "$CMD" = start ]; then
+  { [ -n "${GROVE_DIR:-}" ] && [ -n "${GROVE_CONTAINER:-}" ]; } || { echo "dev.sh start needs GROVE_DIR and GROVE_CONTAINER named" >&2; exit 2; }
+  [ "$GROVE_CONTAINER" != grove ] && [ "$(printf '%s' "$GROVE_DIR" | tr -s /)" != /root/grove ] && [ "$(printf '%s' "$GROVE_DIR" | tr -s /)" != /root/grove/ ] ||
+    { echo "dev.sh start runs a benchmark's instance; grove and /root/grove are the main instance's" >&2; exit 2; }
 fi
 NAME=${GROVE_CONTAINER:-grove}
 DIR=${GROVE_DIR:-/root/grove}
@@ -40,20 +49,37 @@ TEST_LIMITS=
 for v in GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES; do
   if [ -n "${!v:-}" ]; then TEST_LIMITS="$TEST_LIMITS -e $v=${!v}"; fi
 done
+BUILD="cd $DIR && mkdir -p .cargo-registry && podman run --rm --memory $MEM -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
+INSTALL="( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm --memory $MEM -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) )"
+RUNS="--name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
+HEALTH="node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))'"
 cd "$(dirname "$0")/.."
-rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools \
-  --exclude target --exclude '*.node' --exclude /.cargo-registry ./ "$HOST:$DIR/"
-ssh "$HOST" "echo $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . 2>/dev/null || echo +) > $DIR/.revision"
+if [ "$CMD" != start ]; then
+  rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools \
+    --exclude target --exclude '*.node' --exclude /.cargo-registry ./ "$HOST:$DIR/"
+  ssh "$HOST" "echo $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . 2>/dev/null || echo +) > $DIR/.revision"
+fi
 case "$CMD" in
   restart)
-    ssh "$HOST" "cd $DIR && mkdir -p .cargo-registry && podman run --rm --memory $MEM -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
+    ssh "$HOST" "$BUILD"
     ssh "$HOST" "cd $DIR && mkdir -p data && \
-      ( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm --memory $MEM -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) ) && \
+      $INSTALL && \
       podman rm -f --ignore $NAME >/dev/null && \
-      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
-      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; \
+      podman run -d $RUNS -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
+      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME $HEALTH 2>/dev/null && break; sleep 1; done; \
       podman logs $NAME 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line (scripts/dev.sh logs)\" >&2; exit 1; }; \
       echo $NAME up $WHERE" ;;
+  build)
+    ssh "$HOST" "$BUILD"
+    ssh "$HOST" "cd $DIR && $INSTALL" ;;
+  start)
+    VOLUME=${GROVE_DATA_VOLUME:-}
+    [[ $VOLUME =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "dev.sh start needs GROVE_DATA_VOLUME, the name of a volume (letters, digits, . _ -), got '$VOLUME'" >&2; exit 2; }
+    CID=; [ -z "${GROVE_CIDFILE:-}" ] || CID="--cidfile $(printf '%q' "$GROVE_CIDFILE")"
+    START="cd $DIR && id=\$(podman create $CID $RUNS -v $VOLUME:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts) && echo \$id && { podman start \$id >/dev/null || exit 1; } && \
+      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec \$id $HEALTH 2>/dev/null && break; sleep 1; done; \
+      podman logs \$id 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line\" >&2; exit 1; }"
+    if [ "$HOST" = local ]; then bash -c "$START"; else ssh "$HOST" "$START"; fi ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;
 esac

@@ -92,7 +92,7 @@ fresh_namespace() {
 
 start_work() {
   W=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench.XXXXXX") || exit 1
-  : > "$W/repos"; : > "$W/namespaces"; : > "$W/unlisted"; : > "$W/finish.txt"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"
+  : > "$W/repos"; : > "$W/namespaces"; : > "$W/unlisted"; : > "$W/finish.txt"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"; : > "$W/cidfiles"; : > "$W/volumes"
   trap finish EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -100,6 +100,9 @@ start_work() {
 own_repo() { echo "$1 $2 $3 ${4:-repo}" >> "$W/repos"; }
 own_created() { awk -v ns="$1" -v kind="${2:-repo}" '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print ns, $1, $2, kind; fflush() }' >> "$W/repos"; }
 own_container() { echo "$1" >> "$W/containers"; }
+own_cidfile() { echo "$1" >> "$W/cidfiles"; }
+own_volume() { echo "$1" >> "$W/volumes"; }
+disowned() { grep -vxF "$2" "$W/$1" > "$W/$1.left"; mv "$W/$1.left" "$W/$1"; }
 own_image() { echo "$1" >> "$W/images"; }
 token_of() { awk -v ns="$1" -v n="$2" '$1 == ns && $2 == n { print $3; exit }' "$W/repos"; }
 url_of() { echo "http://127.0.0.1:$P/$1/$2.git"; }
@@ -204,7 +207,9 @@ finish() {
     [ ! -s "$W/unlisted" ] || echo "could not list what is left in namespaces $(paste -sd ' ' "$W/unlisted"), which this run made" | tee -a "$W/finish.txt" >&2
     [ "$left" = 0 ] || [ "$status" != 0 ] || status=1
   fi
+  while read -r c; do [ ! -s "$c" ] || printf '%s\n' "$(cat "$c")" >> "$W/containers"; done < "$W/cidfiles"
   while read -r c; do "$CLI" rm -f "$c" >/dev/null 2>&1 || { echo "could not remove container $c, which this run made: $CLI rm -f $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/containers"
+  while read -r c; do "$CLI" volume rm "$c" >/dev/null 2>&1 || { echo "could not remove volume $c, which this run made: $CLI volume rm $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/volumes"
   while read -r c; do "$CLI" rmi -f "$c" >/dev/null 2>&1 || { echo "could not remove image $c, which this run made: $CLI rmi -f $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/images"
   if declare -F on_finish >/dev/null; then on_finish "$status" || [ "$status" != 0 ] || status=1; fi
   if ! { cd / && rm -rf "$W"; }; then echo "could not remove $W, which holds this run's repository tokens: remove it" >&2; [ "$status" != 0 ] || status=1; fi
