@@ -219,7 +219,7 @@ export async function putLocated(tx: Tx, pack: number, entries: NewEntry[]): Pro
   for (let start = 0; start < entries.length; start += LOCATED_INSERT_ROWS) {
     const rows = entries.slice(start, start + LOCATED_INSERT_ROWS).map((e) => [e.at, e.oid, e.type, e.size, e.len, e.baseAt, e.base]);
 
-    await tx.sql.write("putLocated", pack, JSON.stringify(rows));
+    await tx.sql.write("putLocated", pack, rows);
   }
 }
 

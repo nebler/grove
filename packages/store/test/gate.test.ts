@@ -113,6 +113,20 @@ describe("the gate checks what a host returns against the statement's declaratio
     assert.equal(await kind(gateOf(host([{ one: 1 }]).sql).write("setMeta", "k", "v")), "Error");
   });
 
+  it("a write of a value wider than the column a fixed read returns it from runs nothing: a million-character meta value, a ref name past 4,096, an id list with a longer id, an object whose id is not 40 characters", async () => {
+    const h = host([]);
+    const gate = gateOf(h.sql);
+
+    const outcomes = [
+      await kind(gate.write("setMeta", "k", "x".repeat(1_000_000))),
+      await kind(gate.write("setRef", "r".repeat(4097), "a".repeat(40))),
+      await kind(gate.write("quarantineIds", ["a".repeat(40), "b".repeat(41)])),
+      await kind(gate.write("putObjects", [["a".repeat(41), "blob", 1, new Uint8Array(1)]])),
+    ];
+
+    assert.deepEqual({ outcomes, ran: h.ran }, { outcomes: ["RangeError", "RangeError", "RangeError", "RangeError"], ran: [] });
+  });
+
   it("a write of a VALUES list longer than it declares runs nothing", async () => {
     const h = host([]);
     const rows = Array.from({ length: 33 }, (_, i): [number, number, Uint8Array] => [1, i, new Uint8Array(1)]);

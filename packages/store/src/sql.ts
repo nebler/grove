@@ -1,5 +1,5 @@
 import type { Counter, Meter } from "./meter.js";
-import { type Declared, STATEMENTS, type Values } from "./statements.js";
+import { type Declared, STATEMENTS, type Values, fits, width } from "./statements.js";
 
 export type SqlValue = string | number | bigint | Uint8Array | null;
 
@@ -20,7 +20,6 @@ type ArgsOf<N extends Name> = Parameters<Catalogue[N]["params"]>;
 
 export type RowOf<N extends Name> = Catalogue[N] extends { readonly row?: infer R } ? R : never;
 
-const width = (v: SqlValue) => (typeof v === "string" || v instanceof Uint8Array ? v.length : 0);
 
 interface Compiled {
   declared: Declared;
@@ -147,8 +146,12 @@ export class Gate {
     if (declared.kind !== "write") throw new Error(`${name} is not a write`);
 
     const text = declared.values ? declared.text.replace(VALUES, tuples(name, declared.values, args)) : declared.text;
+    const params = declared.params(...args);
+    const widths = declared.values?.widths ?? declared.widths;
 
-    if ((await this.#sql.execute(text, ...declared.params(...args))).length) throw new Error(`the write ${name} returned rows`);
+    if (widths) fits(params, widths);
+
+    if ((await this.#sql.execute(text, ...params)).length) throw new Error(`the write ${name} returned rows`);
   }
 
   transaction<T>(fn: (gate: Gate) => Promise<T>): Promise<T> {

@@ -46,9 +46,9 @@ export default defineConfig({
       },
     },
     {
-      // The gate measures the values in the rows a host returned against the widths each
-      // statement declares, which means looking at whether a value is text or bytes.
-      files: ["packages/store/src/sql.ts"],
+      // The gate measures the values a statement writes and the rows a host returns against the
+      // widths each statement declares, which means looking at whether a value is text or bytes.
+      files: ["packages/store/src/sql.ts", "packages/store/src/statements.ts"],
       rules: { "anti-slop/no-runtime-typeof": "off" },
     },
     {

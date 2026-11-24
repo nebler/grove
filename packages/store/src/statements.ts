@@ -34,6 +34,7 @@ export interface ChargedRead<R, A extends unknown[]> extends Read<R, A> {
 
 export interface Values<A extends unknown[]> {
   readonly tuple: string;
+  readonly widths: readonly number[];
   readonly most: number;
   count(...a: A): number;
 }
@@ -42,6 +43,7 @@ export interface Write<A extends unknown[]> {
   readonly kind: "write";
   readonly text: string;
   readonly values?: Values<A>;
+  readonly widths?: readonly number[];
   params(...a: A): SqlValue[];
 }
 
@@ -61,6 +63,29 @@ export type ChainRow = { oid: string; pack: number; at: number; len: number; siz
 export type BaseRow = { oid: string; pack: number | null; at: number | null; len: number | null; size: number; stored: number; baseAt: number | null; base: string | null; pick: number | null };
 
 const none = (): SqlValue[] => [];
+
+export const width = (v: SqlValue) => (typeof v === "string" || v instanceof Uint8Array ? v.length : 0);
+
+export function fits(values: readonly SqlValue[], widths: readonly number[]): void {
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i] ?? null;
+
+    if (width(v) > (widths[i % widths.length] ?? 0)) throw new RangeError(`a value of ${width(v)} is wider than the ${widths[i % widths.length]} its column holds`);
+  }
+}
+
+const ids = (list: readonly string[]): string => {
+  fits(list, [ID]);
+
+  return JSON.stringify(list);
+};
+
+const rowsOf = (rows: readonly (readonly SqlValue[])[], widths: readonly number[]): string => {
+  for (const row of rows) fits(row, widths);
+
+  return JSON.stringify(rows);
+};
+
 const one = () => 1;
 
 const NUMBER = 0;
@@ -177,8 +202,8 @@ export const STATEMENTS = {
   }),
   dropQuarantineTrigger: write({ text: "DROP TRIGGER quarantine_new", params: none }),
 
-  setMeta: write({ text: "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params: (k: string, v: string) => [k, v] }),
-  initMeta: write({ text: "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", params: (k: string, v: string) => [k, v] }),
+  setMeta: write({ text: "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", widths: [META_VALUE, META_VALUE], params: (k: string, v: string) => [k, v] }),
+  initMeta: write({ text: "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", widths: [META_VALUE, META_VALUE], params: (k: string, v: string) => [k, v] }),
   deleteMeta: write({ text: "DELETE FROM meta WHERE k = ?", params: (k: string) => [k] }),
   markCleanIfEmpty: write({
     text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${CLEAN}, '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
@@ -265,11 +290,11 @@ export const STATEMENTS = {
     text: `SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: none, most: () => GC_PAGE_ROWS, columns: { id: NUMBER },
   }),
-  quarantineIds: write({ text: "INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)", params: (oids: string[]) => [JSON.stringify(oids)] }),
+  quarantineIds: write({ text: "INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)", params: (oids: string[]) => [ids(oids)] }),
   deleteEntriesAt: write({ text: "DELETE FROM located WHERE pack = ? AND at IN (SELECT value FROM json_each(?))", params: (pack: number, ats: number[]) => [pack, JSON.stringify(ats)] }),
   restoreObjects: write({
     text: "INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES {values}",
-    values: { tuple: "(?, ?, ?, ?)", most: GC_DELETE_BATCH_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
+    values: { tuple: "(?, ?, ?, ?)", widths: [ID, TYPE, NUMBER, Number.POSITIVE_INFINITY], most: GC_DELETE_BATCH_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
   }),
   forgetObjects: write({ text: "DELETE FROM objects WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
@@ -278,10 +303,10 @@ export const STATEMENTS = {
   forgetSpecial: write({ text: "DELETE FROM special WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
 
   deleteRef: write({ text: "DELETE FROM refs WHERE name = ?", params: (name: string) => [name] }),
-  setRef: write({ text: "INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", params: (name: string, oid: string) => [name, oid] }),
+  setRef: write({ text: "INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", widths: [REF_NAME, ID], params: (name: string, oid: string) => [name, oid] }),
 
   forgetVerdicts: write({ text: "DELETE FROM special", params: none }),
-  keepVerdict: write({ text: "INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", params: (oid: string, kind: string, problem: string | null) => [oid, kind, problem] }),
+  keepVerdict: write({ text: "INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", widths: [ID, KIND, PROBLEM], params: (oid: string, kind: string, problem: string | null) => [oid, kind, problem] }),
   publishIds: write({ text: "DELETE FROM quarantine WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
   quarantineRestOfPack: write({
     text: `INSERT OR IGNORE INTO quarantine (oid) SELECT lower(hex(l.oid)) FROM located l WHERE l.pack = ?
@@ -302,13 +327,13 @@ export const STATEMENTS = {
   }),
   writeChunks: write({
     text: "INSERT INTO pack_chunks (pack, seq, z) VALUES {values}",
-    values: { tuple: "(?, ?, ?)", most: CHUNK_WRITE_ROWS, count: (rows: [number, number, Uint8Array][]) => rows.length },
+    values: { tuple: "(?, ?, ?)", widths: [NUMBER, NUMBER, Number.POSITIVE_INFINITY], most: CHUNK_WRITE_ROWS, count: (rows: [number, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
   }),
   putLocated: write({
     text: `INSERT INTO located (pack, at, oid, type, size, len, base_at, base)
       SELECT ?, j.value ->> 0, unhex(j.value ->> 1), j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5, unhex(j.value ->> 6) FROM json_each(?) j`,
-    params: (pack: number, rows: string) => [pack, rows],
+    params: (pack: number, rows: readonly (readonly SqlValue[])[]) => [pack, rowsOf(rows, [NUMBER, ID, TYPE, NUMBER, NUMBER, NUMBER, ID])],
   }),
   deleteLocatedOfPack: write({ text: "DELETE FROM located WHERE pack = ?", params: (pack: number) => [pack] }),
   chunkSeqsOfPack: page<{ seq: number }, [pack: number]>({
@@ -517,16 +542,16 @@ export const STATEMENTS = {
     columns: { oid: ID, kind: KIND, problem: PROBLEM },
   }),
   meta: fixed<{ v: string }, [k: string]>({ text: "SELECT v FROM meta WHERE k = ? LIMIT 2", limit: 2, params: (k) => [k], most: one, columns: { v: META_VALUE } }),
-  putParents: write({ text: "INSERT OR IGNORE INTO parents (oid, parent) SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j", params: (rows: [string, string][]) => [JSON.stringify(rows)] }),
+  putParents: write({ text: "INSERT OR IGNORE INTO parents (oid, parent) SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j", params: (rows: [string, string][]) => [rowsOf(rows, [ID, ID])] }),
   quarantineNew: write({
     text: `INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)
         WHERE value NOT IN (SELECT oid FROM objects) AND NOT EXISTS (${IN_LIVE_PACK("value")})`,
-    params: (oids: string[]) => [JSON.stringify(oids)],
+    params: (oids: string[]) => [ids(oids)],
   }),
   putObjects: write({
     text: `INSERT OR IGNORE INTO objects (oid, type, size, z) SELECT column1, column2, column3, column4 FROM (VALUES {values})
         WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`,
-    values: { tuple: "(?, ?, ?, ?)", most: OBJECT_INSERT_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
+    values: { tuple: "(?, ?, ?, ?)", widths: [ID, TYPE, NUMBER, Number.POSITIVE_INFINITY], most: OBJECT_INSERT_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
   }),
 };
