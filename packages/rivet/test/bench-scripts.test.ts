@@ -351,13 +351,13 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     const started = (cmd: string, defaults: string) => {
       writeFileSync(log, "");
       spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), cmd], {
-        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", ...(defaults ? { GROVE_ENGINE_DEFAULTS: defaults } : {}) },
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_ENGINE_DEFAULTS: defaults },
       });
 
       return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => [l.split(cap).length - 1, l.split("RIVET__").length - 1]);
     };
 
-    assert.deepEqual([started("restart", ""), started("start", ""), started("restart", "1"), started("start", "1")], [[[1, 1]], [[1, 1]], [[0, 0]], [[0, 0]]]);
+    assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[1, 1]], [[1, 1]], [[0, 0]], [[0, 0]]]);
   });
 
   it("bench-server.sh passes GROVE_ENGINE_DEFAULTS on to bench.sh on the server, whose dev.sh start reads it", async () => {
