@@ -165,31 +165,42 @@ request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push'
 passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
 request's `Db` (`db.ts`) carries it. Every statement the store runs is declared once, by name, in `statements.ts`:
 its text with the `LIMIT` that bounds it, whether it reads or writes, the rows it may return, the width
-of each column it returns, and, for a read of stored bytes, the charge it makes before it runs and what
-of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and runs a
-statement by its name; it takes no SQL text. `gateOf` makes the one `Gate` a `Repository` keeps, and
-lint refuses an import of the `Sql` type, of `node:sqlite` or of a test helper anywhere in the store's
-source but `sql.ts` and the public entry that re-exports `Sql` for hosts. So a read of stored bytes
-cannot be written without its declared charge, nor a write that returns rows: each is a type error
-(`gate-escapes.ts`, which the typecheck covers). At run time the gate checks what the host returns
-against the declaration: the columns and their widths, a fixed read's claimed rows (it asks for one
-more), a charged read's rows (one past its bound is refused as a limit, with the meter as it was) and
-the stored bytes it returned against what it charged; a write that returns a row is refused
-(`gate.test.ts`). `statements.test.ts` holds the catalogue to its rules: no comment or second statement
-in a text, every read ending in the `LIMIT` it declares, every write an `INSERT`, `UPDATE`, `DELETE`,
-`CREATE` or `DROP` that SQLite says returns no column, and every read's columns as SQLite reports them.
-What is kept past a call grows only through a `KeptMap` or `KeptList` (`kept.ts`), made with a budget
-(the request's meter, or an `Allowance` of its own) and charged on every insert: the pack caches evict
-within theirs, a push's index refuses past `maxObjects` entries and stops keeping bodies past
-`PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a commit's edited
-directories are charged to the request's meter; a test fails the build when a class field or a
-module-level value of the store is a plain `Map`, `Set` or array outside a short list, each with its
-reason (`kept.test.ts`). What remains discipline: that a declaration's widths, charge and `used` are
-the right ones (they sit in one file, and the gate checks the rows against them, but whether a charge
-covers what is made from the rows, an inflated body, is its author's claim); that a value wider than
-its column is refused only once the host has returned it, so the statement's `LIMIT` bounds that waste;
-that a function's local maps and lists are bounded by the batch or the charged rows they come from (the
-check sees class fields and module-level values only); that gc, seal, migration and settings run on an
+of each column it returns or writes, and, for a read of stored bytes, the charge it makes before it
+runs and what of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and
+runs a statement by its name; it takes no SQL text, so a read of stored bytes cannot be written without
+its declared charge, nor a write that returns rows: each is a type error (`gate-escapes.ts`, which the
+typecheck covers). A test reads the store's source through the TypeScript compiler and refuses any
+value of the `Sql` type outside `sql.ts`, the public entry and the `Repository` constructor that hands
+it to `gateOf`, however it was imported or named, and any identifier `execute` however it is spelled;
+lint refuses an import of the `Sql` type, of the public entry, of `node:sqlite` or of a test helper
+inside the store (`gate.test.ts`). Before a write runs, the gate holds each value it writes to the
+width its column declares (its lists of ids and rows are made by helpers that check each one), so a
+fixed read of what the store wrote cannot be wider than declared. After a read, it checks what the
+host returned: the first row's columns by name, each value's width, the rows against the bound for
+every read (a charged read's row past it is refused as a limit, with the meter as it was) and the stored
+bytes a charged read returned against what it charged; a write that returns a row is refused.
+`statements.test.ts` holds the catalogue to its rules: no comment or second statement in a text, every
+read ending in the `LIMIT` it declares, every write an `INSERT`, `UPDATE`, `DELETE`, `CREATE` or `DROP`
+that SQLite says returns no column, and every read's columns as SQLite reports them. A class field or a
+module-level value of the store that grows with data is a `KeptMap` or `KeptList` (`kept.ts`), made
+with a budget (the request's meter, or an `Allowance` of its own) and charged on every insert; a kept
+value is frozen as it is kept and may hold no array, so its cost, a function of its key and its value,
+is what is given back when it goes; a list builds an item for keeping only after its charge is taken.
+The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
+keeping bodies past `PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
+commit's edited directories are charged to the request's meter. A test reads the source's types and
+fails on any class field or module-level value whose type is a `Map`, `Set` or array outside a short
+list, each with its reason (`kept.test.ts`). What remains discipline: that a declaration's widths,
+charge, `used` and cost function are the right ones (they sit in one file and the gate checks values
+against them, but whether a charge covers what is made from the rows, an inflated body, is its
+author's claim, and a cost must be a function of the key and the frozen value alone); that a value
+written before the write check, or into the database by anything but the store, is refused only after
+the host has returned it, and nothing but the database bounds the bytes that wastes; that widths count
+characters, not bytes, and a number or a NULL is not checked against a row's declared type; that
+SQLite's own work inside a statement (a sort, a recursive walk) is bounded by its `LIMIT`s and its
+inputs, not charged; that a function's local or returned maps and lists (a diff's tree cache,
+`objectsMade`'s set of ids) are bounded by the batch or the charged rows they come from, since the
+checks see class fields and module-level values only; that gc, seal, migration and settings run on an
 unmetered meter bounded by their page and batch sizes; that a page of refs is counted as items after it
 is read, the page's size being declared; and that the `Repository` constructor names the host's `Sql`
 only as `Parameters<typeof gateOf>[0]`. The hosts, `packages/rivet` and `packages/artifacts`, hold a
