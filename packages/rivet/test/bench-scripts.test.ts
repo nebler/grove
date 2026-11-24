@@ -169,6 +169,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     const { calls } = await run("bench.sh", ["sessions", "forks"], {
       EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, SESSIONS: "1", COMMITS: "1", FORKS: "1", FORK_WRITES: "0", IDLE: "0", BENCH_FRESH_DATA: data, FAKE_DATA_MOUNT: data,
     });
+
     const order = calls.filter((c) => /^(stop|start) |many\.ts create /.test(c)).map((c) => c.replace(/.*many\.ts create (churn|forks)-.*/, "create $1"));
     const summary = readFileSync(join(out, "summary.md"), "utf8");
     const started = (part: string) => new RegExp(`## ${part}\\n\\nStarted on a fresh instance: grove-qs restarted with its data \\(${data}\\) emptied, answering [0-9]+ s after it was stopped\\. At the start: container anon 100 MiB, grove process RSS 50 MiB, engine process RSS 50 MiB\\.\\n`);
@@ -639,6 +640,7 @@ sleep 1 while 1;
     chmodSync(join(bin, "perf"), 0o755);
 
     const script = `. scripts/perf.sh; W=$(mktemp -d); OUT=$W; C=x; sh -c "trap '' USR2; sleep 8" & gp=$!; sleep 0.2; profile_one clone "$1" "$gp" >/dev/null 2>&1; kill "$gp"; grep perf "$W/failed_steps"; rm -r "$W"`;
+
     const recorded = (status: string) => spawnSync("bash", ["-c", script, "x", join(dir, "src")], {
       cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${failingPodman()}`, FAKE_PERF_STATUS: status },
     }).stdout;
