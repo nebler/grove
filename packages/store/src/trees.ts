@@ -36,7 +36,7 @@ const isNew = (e: RawEntry | NewFile): e is NewFile => "content" in e;
 async function openDir(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
   edit.charge("bytes", EDITED_DIR_BYTES);
 
-  const entries = new KeptMap<PathKey, RawEntry | NewFile | Dir>(meterBudget(edit, "bytes"));
+  const entries = new KeptMap<PathKey, RawEntry | NewFile | Dir>(meterBudget(edit, "bytes"), entryBytes);
 
   if (oid === null) return { entries };
 
@@ -45,14 +45,14 @@ async function openDir(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
   for await (const e of treeEntries(d, oid)) {
     const key = e.name.toString("latin1");
 
-    entries.add(key, e, entryBytes(key));
+    entries.add(key, e);
   }
 
   return { entries };
 }
 
 function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir) {
-  dir.entries.add(name, e, entryBytes(name));
+  dir.entries.add(name, e);
 }
 
 function bytesOf(c: Content): Uint8Array {

@@ -47,17 +47,14 @@ export class Allowance implements Budget {
   }
 }
 
-interface Held<V> {
-  value: V;
-  cost: number;
-}
-
 export class KeptMap<K, V> {
   readonly #budget: Budget;
-  readonly #items = new Map<K, Held<V>>();
+  readonly #cost: (k: K, v: V) => number;
+  readonly #items = new Map<K, V>();
 
-  constructor(budget: Budget) {
+  constructor(budget: Budget, cost: (k: K, v: V) => number) {
     this.#budget = budget;
+    this.#cost = cost;
   }
 
   get size(): number {
@@ -69,33 +66,30 @@ export class KeptMap<K, V> {
   }
 
   get(k: K): V | undefined {
-    return this.#items.get(k)?.value;
+    return this.#items.get(k);
   }
 
-  tryAdd(k: K, value: V, cost: number): boolean {
+  tryAdd(k: K, value: V): boolean {
     const held = this.#items.get(k);
+    const more = this.#cost(k, value) - (held === undefined ? 0 : this.#cost(k, held));
 
-    if (held) {
-      held.value = value;
+    if (more > 0 && !this.#budget.take(more)) return false;
 
-      return true;
-    }
+    if (more < 0) this.#budget.giveBack(-more);
 
-    if (!this.#budget.take(cost)) return false;
-
-    this.#items.set(k, { value, cost });
+    this.#items.set(k, value);
 
     return true;
   }
 
-  add(k: K, value: V, cost: number): void {
-    if (!this.tryAdd(k, value, cost)) throw this.#budget.refusal();
+  add(k: K, value: V): void {
+    if (!this.tryAdd(k, value)) throw this.#budget.refusal();
   }
 
   touch(k: K): void {
     const held = this.#items.get(k);
 
-    if (!held) return;
+    if (held === undefined) return;
 
     this.#items.delete(k);
     this.#items.set(k, held);
@@ -110,26 +104,26 @@ export class KeptMap<K, V> {
   evict(k: K): void {
     const held = this.#items.get(k);
 
-    if (!held) return;
+    if (held === undefined) return;
 
     this.#items.delete(k);
-    this.#budget.giveBack(held.cost);
+    this.#budget.giveBack(this.#cost(k, held));
   }
 
   drop(k: K): void {
     this.#items.delete(k);
   }
 
-  *keys(): Generator<K> {
-    yield* this.#items.keys();
+  keys(): IterableIterator<K> {
+    return this.#items.keys();
   }
 
-  *values(): Generator<V> {
-    for (const held of this.#items.values()) yield held.value;
+  values(): IterableIterator<V> {
+    return this.#items.values();
   }
 
-  *entries(): Generator<[K, V]> {
-    for (const [k, held] of this.#items) yield [k, held.value];
+  entries(): IterableIterator<[K, V]> {
+    return this.#items.entries();
   }
 }
 

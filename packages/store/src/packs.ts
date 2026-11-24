@@ -34,7 +34,7 @@ class Lru {
 
   constructor(readonly maxBytes: number) {
     this.#room = new Allowance(maxBytes, `a cache of over ${maxBytes} bytes`);
-    this.#held = new KeptMap(this.#room);
+    this.#held = new KeptMap(this.#room, (_, z) => z.length);
   }
 
   get(key: string): Buffer | undefined {
@@ -52,7 +52,7 @@ class Lru {
   put(key: string, z: Buffer) {
     if (this.#held.has(key) || z.length > this.maxBytes) return;
 
-    for (let old = this.#held.oldest(); !this.#held.tryAdd(key, z, z.length) && old !== undefined; old = this.#held.oldest()) this.#held.evict(old);
+    for (let old = this.#held.oldest(); !this.#held.tryAdd(key, z) && old !== undefined; old = this.#held.oldest()) this.#held.evict(old);
   }
 }
 

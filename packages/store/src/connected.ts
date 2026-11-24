@@ -15,7 +15,7 @@ export class PushedObjects {
   pack: number | undefined;
 
   constructor(maxObjects: number, retainedByteLimit = PUSHED_BODY_BYTES) {
-    this.#objects = new KeptMap(new Allowance(maxObjects * PACK_INDEX_ENTRY_BYTES, `a push of over ${maxObjects} objects`));
+    this.#objects = new KeptMap(new Allowance(maxObjects * PACK_INDEX_ENTRY_BYTES, `a push of over ${maxObjects} objects`), () => PACK_INDEX_ENTRY_BYTES);
     this.#bodies = new Allowance(retainedByteLimit, `over ${retainedByteLimit} bytes of pushed bodies`);
   }
 
@@ -24,7 +24,7 @@ export class PushedObjects {
 
     const keep = type !== "blob" && this.#bodies.take(data.length);
 
-    this.#objects.add(oid, keep ? { type, data } : { type }, PACK_INDEX_ENTRY_BYTES);
+    this.#objects.add(oid, keep ? { type, data } : { type });
   }
 
   get(oid: string): { type: ObjectType; data?: Buffer } | undefined {

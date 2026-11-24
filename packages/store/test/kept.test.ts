@@ -60,10 +60,10 @@ describe("KeptMap and KeptList", () => {
 
   it("an evicted item gives its charge back, a dropped one keeps it charged", () => {
     const room = new Allowance(10, "over 10");
-    const map = new KeptMap<string, number>(room);
+    const map = new KeptMap<string, number>(room, () => 4);
 
-    map.add("a", 1, 4);
-    map.add("b", 2, 4);
+    map.add("a", 1);
+    map.add("b", 2);
     map.evict("a");
     map.drop("b");
 
@@ -72,10 +72,10 @@ describe("KeptMap and KeptList", () => {
 
   it("a key added again replaces its value and is not charged twice", () => {
     const room = new Allowance(10, "over 10");
-    const map = new KeptMap<string, number>(room);
+    const map = new KeptMap<string, number>(room, () => 4);
 
-    map.add("a", 1, 4);
-    map.add("a", 2, 4);
+    map.add("a", 1);
+    map.add("a", 2);
 
     assert.deepEqual({ value: map.get("a"), left: room.left() }, { value: 2, left: 6 });
   });
