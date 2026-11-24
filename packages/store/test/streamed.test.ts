@@ -76,7 +76,8 @@ describe("a push read as it arrives", () => {
   it("bytes its caller changes after they were read are stored as they were read: a piece written across a flush is copied whole before it", async () => {
     const git = new Git();
     const sql = memorySql();
-    const repo = await newRepo(sql);
+
+    await newRepo(sql);
 
     try {
       for (const f of ["a", "b", "c"]) git.write(f, randomBytes(4 << 20));
