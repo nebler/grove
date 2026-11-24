@@ -10,8 +10,8 @@ npm ci                        # rivetkit 3.1.1, the version and integrity grove'
 node 01-action-bytes.mjs      # each entry below gives its command
 ```
 
-03a, 07 and 09 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (09 on
-2026-11-23, with `--memory 3g --cpus 2`), in
+03a, 07, 09 and 10 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (09 on
+2026-11-23 and 10 on 2026-11-24, both with `--memory 3g --cpus 2`), in
 `docker.io/library/node:22-bookworm-slim` (Node 22.23.5) under Podman with `--memory 2g --cpus 2`, on
 an arm64 server with 4 vCPU and 8 GB:
 
@@ -471,3 +471,81 @@ can still return several slices.
 
 Question: is about 0.2 ms per awaited `c.db.execute` of a statement that makes no VFS page request
 the expected cost from an actor?
+
+## 10. The engine's caches after a write
+
+`node 10-engine-caches.mjs`: an actor (`sleepTimeout: 3000`) whose `onRequest` writes 128 MiB of
+random bytes into its SQLite (32 transactions of 16 rows of 256 KiB), and refuses (409) if its table
+already holds rows. The script reads, before the write, during it, after it and 40 s after the actor
+slept: the engine process's RSS and anonymous memory and two of its gauges (its `/metrics`, on the
+guard port + 10: the cold store's data block cache, its unflushed memtables), and this process's
+anonymous memory and RivetKit's pager cache gauge (`registry.routes.prometheusMetrics()`). The
+engine inherits this process's environment, so its settings go on the command line. It fails, and
+shuts the engine down, if it finds other than one `rivet-engine` process, if the write fails, or if
+the actor does not sleep within 60 s.
+
+Run each command in its own fresh Linux container with a new, unmounted /root/.rivetkit directory, no
+RIVET_ENDPOINT, and no other Rivet engine in its PID namespace. Leave ports 6420 and 6430 free. The
+measurements below are one run per configuration, under 3 GiB and two CPUs. Reusing state appends
+another 128 MiB to actor ["one"] and is not the displayed experiment (the script now refuses it).
+Each peak column is its own sampled maximum; the columns need not describe the same instant. The
+sampler waits 100 ms between completed samples. The engine's gauges are in bytes and shown here in
+MiB. The outputs below were recorded with the script as of `60f7acc`; later changes touch only its
+failure paths (the sampler's errors, the start inside the shutdown), not what a successful run measures.
+
+```sh
+npm ci
+for e in "" "-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432" "-e RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864" \
+  "-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 -e RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864"; do
+  podman run --rm --memory 3g --cpus 2 $e -v "$PWD":/w -w /w docker.io/library/node:22-bookworm-slim node 10-engine-caches.mjs
+done
+```
+
+RivetKit's defaults:
+
+```
+before (actor awake)       engine RSS   51 MiB, anonymous   13 MiB, block cache    0 MiB, unflushed    0 MiB; host anonymous   54 MiB, pager cache    0 MiB
+each one's peak (stored 134217728 bytes) engine RSS  371 MiB, anonymous  334 MiB, block cache  111 MiB, unflushed   58 MiB; host anonymous  375 MiB, pager cache  136 MiB
+after the write            engine RSS  380 MiB, anonymous  341 MiB, block cache  111 MiB, unflushed   21 MiB; host anonymous  377 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  273 MiB, anonymous  233 MiB, block cache  132 MiB, unflushed    0 MiB; host anonymous  185 MiB, pager cache    0 MiB
+```
+
+The block cache at 32 MiB:
+
+```
+before (actor awake)       engine RSS   55 MiB, anonymous   16 MiB, block cache    0 MiB, unflushed    0 MiB; host anonymous   57 MiB, pager cache    0 MiB
+each one's peak (stored 134217728 bytes) engine RSS  278 MiB, anonymous  237 MiB, block cache   32 MiB, unflushed   66 MiB; host anonymous  378 MiB, pager cache  136 MiB
+after the write            engine RSS  285 MiB, anonymous  245 MiB, block cache   32 MiB, unflushed   17 MiB; host anonymous  376 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  173 MiB, anonymous  133 MiB, block cache   32 MiB, unflushed    0 MiB; host anonymous  181 MiB, pager cache    0 MiB
+```
+
+The unflushed budget at 64 MiB:
+
+```
+before (actor awake)       engine RSS   54 MiB, anonymous   15 MiB, block cache    0 MiB, unflushed    0 MiB; host anonymous   57 MiB, pager cache    0 MiB
+each one's peak (stored 134217728 bytes) engine RSS  318 MiB, anonymous  269 MiB, block cache  111 MiB, unflushed   33 MiB; host anonymous  358 MiB, pager cache  132 MiB
+after the write            engine RSS  312 MiB, anonymous  272 MiB, block cache  111 MiB, unflushed   17 MiB; host anonymous  367 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  297 MiB, anonymous  258 MiB, block cache  132 MiB, unflushed    0 MiB; host anonymous  180 MiB, pager cache    0 MiB
+```
+
+Both:
+
+```
+before (actor awake)       engine RSS   53 MiB, anonymous   14 MiB, block cache    0 MiB, unflushed    0 MiB; host anonymous   57 MiB, pager cache    0 MiB
+each one's peak (stored 134217728 bytes) engine RSS  246 MiB, anonymous  206 MiB, block cache   32 MiB, unflushed   29 MiB; host anonymous  373 MiB, pager cache  136 MiB
+after the write            engine RSS  297 MiB, anonymous  258 MiB, block cache   32 MiB, unflushed   25 MiB; host anonymous  375 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  161 MiB, anonymous  122 MiB, block cache   32 MiB, unflushed    0 MiB; host anonymous  181 MiB, pager cache    0 MiB
+```
+
+The block cache goes on filling after the write and keeps its bytes after the actor sleeps; the
+memtables are flushed to nothing. 40 s after the sleep the engine's anonymous memory is above its
+start by 220 MiB with the defaults, 117 with the block cache capped, 243 with the unflushed budget
+capped and 108 with both. Of that increase, about 88, 85, 111 and 76 MiB are not explained by the
+block-cache gauge, and what they are is not found here. The host's pager cache holds 136 MiB, more
+than the data written, until the actor sleeps, and then reads 0. There was one run per
+configuration, so these measurements do not estimate run-to-run variation or establish whether the
+smaller differences between configurations are reproducible.
+
+Question: these are bounded process-wide caches that can benefit later reads, and actor sleep does
+not close the engine; could the embedded defaults or an idle cache policy trade some of that reuse
+for lower memory on small hosts?

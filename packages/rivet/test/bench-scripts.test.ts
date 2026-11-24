@@ -298,7 +298,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(readFileSync(join(dir, "dev-start-log"), "utf8"), "");
   });
 
-  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, and a removal that fails stopping the restart", () => {
+  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, the engine's block cache capped, and a removal that fails stopping the restart", () => {
     const bin = join(dir, "dev-sh-bin");
     const log = join(dir, "dev-sh-log");
     const main = join(dir, "dev-sh-main", "scripts", "dev.sh");
@@ -328,11 +328,65 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       .replace(" podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=", " podman run --rm --memory 3g -e COREPACK_ENABLE_DOWNLOAD_PROMPT=")
       .replace("podman rm -f grove-perf >/dev/null 2>&1;", "podman rm -f --ignore grove-perf >/dev/null &&")
       .replace(/(npx tsx src\/server\.ts >\/dev\/null) &&(\s+)(for i in )/, '$1 ||$2{ echo "grove-perf was not restarted: the install, the removal of the old container or the start failed" >&2; exit 1; };$2$3')
-      .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 "));
+      .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 ")
+      .replace(/(-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024(?: -e RIVETKIT_SQLITE_OPT_\S+)*) /, "$1 -e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 "));
 
     assert.equal(onMain.length, 26);
     assert.equal(onMain.filter((l, k) => l !== edited[k]).length, 4);
     assert.deepEqual(issued(join(ROOT, "scripts", "dev.sh")), edited);
+  });
+
+  it("dev.sh restart and start cap the embedded engine's block cache and no other of its budgets, and GROVE_ENGINE_DEFAULTS=1 leaves it out", () => {
+    const bin = join(dir, "dev-caps-bin");
+    const log = join(dir, "dev-caps-log");
+    const cap = "-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 ";
+
+    mkdirSync(bin, { recursive: true });
+
+    for (const tool of ["ssh", "rsync"]) {
+      writeFileSync(join(bin, tool), `#!/bin/sh\nprintf '%s %s\\n' "${tool}" "$*" >> "$DEV_LOG"\n`);
+      chmodSync(join(bin, tool), 0o755);
+    }
+
+    const started = (cmd: string, defaults: string) => {
+      writeFileSync(log, "");
+      spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), cmd], {
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_ENGINE_DEFAULTS: defaults },
+      });
+
+      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => [l.split(cap).length - 1, l.split("RIVET__").length - 1]);
+    };
+
+    assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[1, 1]], [[1, 1]], [[0, 0]], [[0, 0]]]);
+  });
+
+  it("bench-server.sh passes GROVE_ENGINE_DEFAULTS on to bench.sh on the server, whose dev.sh start reads it", async () => {
+    const fakes = join(dir, "engine-defaults-fakes");
+    const host = join(dir, "engine-defaults-host");
+
+    mkdirSync(join(host, "grove-perf"), { recursive: true });
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "ssh"), `#!/bin/sh
+printf '%s\\n' "ssh $*" >> "$FAKE_LOG"
+shift
+case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
+`);
+    writeFileSync(join(fakes, "rsync"), `#!/bin/sh\nprintf '%s\\n' "rsync $*" >> "$FAKE_LOG"\n`);
+    writeFileSync(join(fakes, "podman"), "#!/bin/sh\necho \"Error: no such container\" >&2\nexit 1\n");
+
+    for (const tool of ["ssh", "rsync", "podman"]) chmodSync(join(fakes, tool), 0o755);
+
+    writeFileSync(join(host, "meminfo"), "MemTotal: 8000000 kB\nMemAvailable: 5120000 kB\n");
+
+    const { calls } = await run("bench-server.sh", [], {
+      PATH: `${fakes}:${fakeDf(76000, 7000)}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"), GROVE_PORT: "8793",
+      HOST_MEMINFO: join(host, "meminfo"), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master", GROVE_ENGINE_DEFAULTS: "1",
+    });
+
+    const benches = calls.filter((c) => c.includes(" scripts/bench.sh"));
+
+    assert.equal(benches.length, 1, calls.join("\n"));
+    assert.match(benches[0] ?? "", /^ssh u@h cd \S+ && GROVE_CONTAINER=grove-perf .* env .* GROVE_ENGINE_DEFAULTS=1 .*scripts\/bench\.sh$/);
   });
 
   it("parts on an instance bench.sh does not own run on it as it stands, and each part's section says what ran before it", async () => {

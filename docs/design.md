@@ -260,6 +260,18 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 
 - `sqlite-settings.ts` checks RivetKit 3.1.1's undocumented
   `RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES` setting on first wake and warns if ignored.
+- `scripts/dev.sh` (`restart` and `start`, so the server's instances and those `bench.sh` starts;
+  not `quickstart.sh`, which does not use it) caps the embedded engine's cold-store data block cache
+  at 32 MiB (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`; RivetKit 3.1.1's default is 512 MiB).
+  The engine inherits the container's environment; neither the grove library nor a self-hosted
+  engine (`SELFHOST=1`) is changed by it. The block cache is shared by every database of the
+  engine's process and keeps entries across an actor's sleep, so it fills with what was written and
+  read: after three workerd-sized pushes, two default instances held 805–811 MiB of engine anonymous
+  memory and one instance with the block cap alone held 192 MiB; its three push and three clone times
+  showed no clearly resolved cost for that workload (docs/perf.md). The unflushed memtable budget
+  remains at 1 GiB: one instance with it capped alone at 64 MiB showed no reduction in engine peak or
+  retained anon for this workload, and SlateDB pauses writes while unflushed bytes exceed it. `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's default
+  (`bench-server.sh` passes it on to the server).
 - `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across
   its JavaScript and native layers.
 - `server.ts` moves `Authorization` to `x-grove-authorization` (Rivet's gateway consumes

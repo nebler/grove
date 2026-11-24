@@ -42,6 +42,7 @@ Every grove and plain-git figure below comes from one run of `scripts/bench.sh`,
   engine, or lighttpd and git); its peak is the largest of samples taken every 100 ms, so a spike shorter than that can be missed,
   and file-backed memory and page cache are not in it. *Process RSS*: the resident set of grove's Node process, or of the
   engine's process, read once at the part's start and once 5 s after the push.
+- **Engine settings.** These figures were measured before scripts/dev.sh capped the embedded engine's cold-store block cache at 32 MiB. That run used RivetKit 3.1.1's default of 512 MiB. The commands below now use the cap; this table has not been rerun with it. A separate workerd-sized comparison is in docs/perf.md; its results do not replace this table. To rerun with the default, set `GROVE_ENGINE_DEFAULTS=1`; `bench-server.sh` passes it on to the server.
 - **Against Cloudflare's 40 MB.** grove's memory is far above Cloudflare's published figure: its container anon peak during workerd's push was
   967 MiB, and 5 s after the push grove's process held 522 MiB and the engine's 430 MiB; Cloudflare published a 40 MB
   peak whose scope it has not said. The two are given as they are, not as a ratio.
