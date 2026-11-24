@@ -478,8 +478,8 @@ export class Repository {
       const d = this.#unmetered();
 
       return (await d.meta("clean")) === null || (await d.meta("gcNeeded")) !== null
-        || (await d.sql.page(1, "SELECT 1 FROM quarantine")).length > 0
-        || (await d.sql.page(1, "SELECT 1 FROM packs WHERE state <> 'live'")).length > 0 || (await joinDue(d));
+        || (await d.sql.page("anyQuarantined")).length > 0
+        || (await d.sql.page("anyPackNotLive")).length > 0 || (await joinDue(d));
     });
   }
 

@@ -34,7 +34,7 @@ async function* pages(d: Db, query: string): AsyncGenerator<Row[]> {
   let after = "";
 
   for (;;) {
-    const rows = await d.sql.page<Row & { k: string }>(GC_PAGE_ROWS, query, after);
+    const rows = await d.sql.pageText<Row & { k: string }>(GC_PAGE_ROWS, query, after);
 
     yield rows;
 
@@ -50,7 +50,7 @@ async function* entryPages(d: Db, pack: number): AsyncGenerator<EntryRow[]> {
   let after = -1;
 
   for (;;) {
-    const rows = await d.sql.page<EntryRow>(GC_PAGE_ROWS, `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
+    const rows = await d.sql.pageText<EntryRow>(GC_PAGE_ROWS, `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
         EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid)))
           OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = l.oid AND b.pack < l.pack) AS elsewhere
       FROM located l WHERE pack = ? AND at > ? ORDER BY at`, pack, after);
@@ -67,7 +67,7 @@ async function* packPages(d: Db): AsyncGenerator<{ id: number; state: string; ro
   let after = 0;
 
   for (;;) {
-    const page = await d.sql.page<{ id: number; state: string; rows: number }>(GC_PAGE_ROWS,
+    const page = await d.sql.pageText<{ id: number; state: string; rows: number }>(GC_PAGE_ROWS,
       "SELECT id, state, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs WHERE id > ? ORDER BY id", after);
 
     yield page;
@@ -288,13 +288,13 @@ function* deleteBatches<T extends { size: number }>(rows: Iterable<T>): Generato
 
 async function quarantine(d: Tx, oids: string[]) {
   for (const part of chunks(oids, READ_BATCH_IDS)) {
-    await d.sql.write("INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)", JSON.stringify(part));
+    await d.sql.writeText("INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)", JSON.stringify(part));
   }
 }
 
 async function deleteEntries(d: Tx, entries: Entry[]) {
   for (const [pack, ats] of Map.groupBy(entries, (e) => e.pack)) {
-    await d.sql.write("DELETE FROM located WHERE pack = ? AND at IN (SELECT value FROM json_each(?))", pack, JSON.stringify(ats.map((e) => e.at)));
+    await d.sql.writeText("DELETE FROM located WHERE pack = ? AND at IN (SELECT value FROM json_each(?))", pack, JSON.stringify(ats.map((e) => e.at)));
   }
 }
 
@@ -305,13 +305,13 @@ async function rematerialize(d: Db, doomed: Entry[]) {
 
     for await (const o of d.bodies(items)) rows.push([o.oid, o.type, o.data.length, compress(o.data)]);
 
-    await d.transaction((tx) => tx.sql.write(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${marks(rows.length).replaceAll("?", "(?, ?, ?, ?)")}`, ...rows.flat()));
+    await d.transaction((tx) => tx.sql.writeText(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${marks(rows.length).replaceAll("?", "(?, ?, ?, ?)")}`, ...rows.flat()));
   }
 
   for (const batch of deleteBatches(doomed)) await d.transaction((tx) => deleteEntries(tx, batch));
 }
 
-const emptyPacks = (d: Db) => d.sql.page<{ id: number }>(GC_PAGE_ROWS, "SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id");
+const emptyPacks = (d: Db) => d.sql.pageText<{ id: number }>(GC_PAGE_ROWS, "SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id");
 
 export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
   const t = performance.now();
@@ -336,7 +336,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
     const oids = batch.map((r) => r.oid);
 
     await d.transaction(async (tx) => {
-      for (const table of ["objects", "quarantine", "parents", "special"]) await tx.sql.write(`DELETE FROM ${table} WHERE oid IN (${marks(oids.length)})`, ...oids);
+      for (const table of ["objects", "quarantine", "parents", "special"]) await tx.sql.writeText(`DELETE FROM ${table} WHERE oid IN (${marks(oids.length)})`, ...oids);
     });
   }
 

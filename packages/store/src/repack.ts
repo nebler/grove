@@ -24,7 +24,7 @@ function mostlyDead(p: LivePack, forkedAt: number): boolean {
 }
 
 export async function joinDue(d: Db): Promise<boolean> {
-  const [small] = await d.sql.fixed<{ n: number }>(1, "SELECT count(*) AS n FROM (SELECT 1 FROM packs WHERE state = 'live' AND bytes < ? LIMIT ?)", SMALL_PACK_BYTES, JOIN_PACKS + 1);
+  const [small] = await d.sql.fixed("smallLivePacks");
 
   return (small?.n ?? 0) > JOIN_PACKS;
 }
@@ -33,9 +33,7 @@ async function* livePacks(d: Db, spend: (bytes: number) => void): AsyncGenerator
   for (let after = 0; ;) {
     spend(GC_PAGE_ROWS * PLANNED_PACK_BYTES);
 
-    const page = await d.sql.page<LivePack>(GC_PAGE_ROWS, `SELECT id, bytes, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows,
-        (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) AS live
-      FROM packs p WHERE state = 'live' AND id > ? ORDER BY id`, after);
+    const page = await d.sql.page("livePacksAfter", after);
 
     yield page;
 
@@ -79,10 +77,7 @@ type Row = { at: number; oid: string; type: ObjectType; size: number; len: numbe
 
 async function* rowsOf(d: Db, pack: number): AsyncGenerator<Row[]> {
   for (let after = -1; ;) {
-    const page = await d.sql.page<Row>(LOCATED_PAGE_ROWS, `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
-        (SELECT b.pack FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS basePack,
-        (SELECT b.at FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS baseEntry
-      FROM located l WHERE pack = ? AND at > ? ORDER BY at`, pack, after);
+    const page = await d.sql.page("repackRowsAfter", pack, after);
 
     if (page.length) yield page;
 
@@ -198,8 +193,8 @@ export async function repack(d: Db, spend: (bytes: number) => void, forkedAt: nu
   if (id === undefined) throw new Error("a repack wrote no pack");
 
   await d.transaction(async (tx) => {
-    await tx.sql.write("UPDATE packs SET state = 'live' WHERE id = ?", id);
-    await tx.sql.write("UPDATE packs SET state = 'dead' WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(sources.map((p) => p.id)));
+    await tx.sql.write("packLive", id);
+    await tx.sql.write("packsDead", sources.map((p) => p.id));
   });
 
   for (const p of sources) await deletePack(d, p.id);

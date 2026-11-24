@@ -44,6 +44,12 @@ export default defineConfig({
       },
     },
     {
+      // The gate measures the values in the rows a host returned against the widths each
+      // statement declares, which means looking at whether a value is text or bytes.
+      files: ["packages/store/src/sql.ts"],
+      rules: { "anti-slop/no-runtime-typeof": "off" },
+    },
+    {
       // The public entry re-exports Sql for hosts, and the gate is where it is held.
       files: ["packages/store/src/index.ts", "packages/store/src/sql.ts"],
       rules: { "no-restricted-imports": "off" },

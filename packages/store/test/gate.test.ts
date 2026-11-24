@@ -49,9 +49,9 @@ describe("the gate's refusals", () => {
     const refused = (p: Promise<Row[]>) => p.then(() => "ran", (e: Error) => e.constructor.name);
 
     const outcomes = [
-      await refused(gate.fixed(1, "SELECT hex(z) FROM objects WHERE oid = ?", "a")),
-      await refused(gate.page(10, "SELECT o.z FROM objects o")),
-      await refused(gate.page(4097, "SELECT oid FROM objects")),
+      await refused(gate.fixedText(1, "SELECT hex(z) FROM objects WHERE oid = ?", "a")),
+      await refused(gate.pageText(10, "SELECT o.z FROM objects o")),
+      await refused(gate.pageText(4097, "SELECT oid FROM objects")),
     ];
 
     assert.deepEqual({ outcomes, seen }, { outcomes: ["RangeError", "RangeError", "RangeError"], seen: [] });
@@ -61,13 +61,13 @@ describe("the gate's refusals", () => {
     const { seen, gate } = statements();
     const refused = (p: Promise<void>) => p.then(() => "ran", (e: Error) => e.constructor.name);
 
-    assert.deepEqual({ outcomes: [await refused(gate.write("SELECT 1")), await refused(gate.write("INSERT INTO t VALUES (1) RETURNING 1"))], seen }, { outcomes: ["RangeError", "RangeError"], seen: [] });
+    assert.deepEqual({ outcomes: [await refused(gate.writeText("SELECT 1")), await refused(gate.writeText("INSERT INTO t VALUES (1) RETURNING 1"))], seen }, { outcomes: ["RangeError", "RangeError"], seen: [] });
   });
 
   it("a fixed read that returns more rows than it claims fails, having asked for one row more", async () => {
     const { seen, gate } = statements();
 
-    await assert.rejects(gate.fixed(1, "SELECT 1 UNION ALL SELECT 2"), /bounded by 1 rows returned more/);
+    await assert.rejects(gate.fixedText(1, "SELECT 1 UNION ALL SELECT 2"), /bounded by 1 rows returned more/);
     assert.deepEqual(seen, ["SELECT 1 UNION ALL SELECT 2 LIMIT 2"]);
   });
 
@@ -76,7 +76,7 @@ describe("the gate's refusals", () => {
     const left: number[] = [];
     const gate = new Gate(spied(memorySql(), () => void left.push(m.left("bytes"))));
 
-    await gate.charged(m, { rows: 2, bytes: 60, used: (rows) => 10 * rows.length }, "SELECT 1 UNION ALL SELECT 2");
+    await gate.chargedText(m, { rows: 2, bytes: 60, used: (rows) => 10 * rows.length }, "SELECT 1 UNION ALL SELECT 2");
 
     assert.deepEqual({ atStatement: left, after: m.left("bytes") }, { atStatement: [40], after: 80 });
   });
@@ -84,14 +84,14 @@ describe("the gate's refusals", () => {
   it("a charged read whose rows pass its bound is refused as a limit, and the meter is as it was", async () => {
     const m = meter(100);
 
-    await assert.rejects(new Gate(memorySql()).charged(m, { rows: 1, bytes: 50 }, "SELECT 1 UNION ALL SELECT 2"), LimitError);
+    await assert.rejects(new Gate(memorySql()).chargedText(m, { rows: 1, bytes: 50 }, "SELECT 1 UNION ALL SELECT 2"), LimitError);
     assert.equal(m.left("bytes"), 100);
   });
 
   it("a charged read that cannot get its reservation runs no statement", async () => {
     const { seen, gate } = statements();
 
-    await assert.rejects(gate.charged(meter(10), { rows: 1, bytes: 11 }, "SELECT 1"), LimitError);
+    await assert.rejects(gate.chargedText(meter(10), { rows: 1, bytes: 11 }, "SELECT 1"), LimitError);
     assert.deepEqual(seen, []);
   });
 });

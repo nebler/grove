@@ -17,8 +17,7 @@ export async function seal(sql: Gate, opts: SealOptions, log: Log): Promise<void
   const keep = fullRef((await readSettings(d)).defaultBranch);
   let dropped = false;
 
-  await d.transaction((tx) => tx.sql.write(`INSERT INTO meta (k, v) SELECT 'forkedAt', coalesce(max(id), 0) FROM packs WHERE true
-    ON CONFLICT(k) DO UPDATE SET v = excluded.v`));
+  await d.transaction((tx) => tx.sql.write("forkedAt"));
 
   for await (const page of opts.defaultBranchOnly ? d.refPages() : []) {
     const drop = page.filter((r) => r.name !== keep).map((r) => ({ name: r.name, expect: r.oid, to: null }));
