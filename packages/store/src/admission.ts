@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
 import type { Limits } from "./seams.js";
 
 export type Release = () => void;
@@ -54,7 +54,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
     case "gc":
       return GC_WALK_BYTES + GC_PLAN_BYTES;
     case "commit":
-      return limits.maxPushBytes + PUSH_BATCH_BYTES + CHECK_BYTES;
+      return limits.maxPushBytes + PUSH_BATCH_BYTES + fileLimit(limits.maxFileBytes) + 2 * deflateBound(fileLimit(limits.maxFileBytes)) + CHECK_BYTES;
     case "updateRefs":
       return CHECK_BYTES + limits.maxRefBytes;
     case "clone":

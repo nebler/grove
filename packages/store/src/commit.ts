@@ -1,4 +1,4 @@
-import { MAX_FILE_BYTES, MAX_PATH_BYTES } from "./limits.js";
+import { MAX_PATH_BYTES, fileLimit } from "./limits.js";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
@@ -59,13 +59,11 @@ function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
   }
 }
 
-export const fileLimit = (limits: Limits) => Math.min(limits.maxFileBytes, MAX_FILE_BYTES);
-
 export function checkCommit(c: CommitInput, limits: Limits) {
   if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
 
   let left = limits.maxPushBytes;
-  const maxFile = fileLimit(limits);
+  const maxFile = fileLimit(limits.maxFileBytes);
 
   const hold = (s: string | Uint8Array) => {
     left -= bytesOf(s, left);

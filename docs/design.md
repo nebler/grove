@@ -695,8 +695,11 @@ reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 Mi
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
 `GC_WALK_BYTES + GC_PLAN_BYTES` (512 MiB), within which a repack's blocks being written (16 MiB) and
-one run of entries read (8 MiB) fit, since the walk is closed by then; file-API `commit` reserves `maxPushBytes + PUSH_BATCH_BYTES + CHECK_BYTES`
-(136 MiB: its input, the batch of compressed objects it holds before an insert, and its check); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
+one run of entries read (8 MiB) fit, since the walk is closed by then; file-API `commit` reserves `maxPushBytes + PUSH_BATCH_BYTES + f + 2 × deflateBound(f) + CHECK_BYTES`,
+where `f` is the largest file it writes, `min(maxFileBytes, MAX_FILE_BYTES)` (232 MiB: its input; the
+batch of compressed objects it holds, under 8 MiB, when it compresses the next; that object's bytes,
+and its compressed output twice, as `deflateSync`'s pieces and then joined, each at most zlib's
+`deflateBound`; and its check); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
 `Admission` before taking the repository lock for the reserved work and releases the lock first.
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.

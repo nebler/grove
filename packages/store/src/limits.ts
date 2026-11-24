@@ -2,6 +2,8 @@ export const PUSH_BYTES = 1 << 30;
 export const FETCH_BYTES = 2 ** 32;
 export const MAX_FILE_BYTES = 32 << 20;
 export const READ_BYTES = 2 * MAX_FILE_BYTES;
+export const fileLimit = (maxFileBytes: number) => Math.min(maxFileBytes, MAX_FILE_BYTES);
+export const deflateBound = (bytes: number) => bytes + Math.floor(bytes / 4096) + Math.floor(bytes / 16384) + Math.floor(bytes / 2 ** 25) + 13;
 export const REACH_BYTES = 256 << 20;
 export const DEFAULT_METER_ITEMS = 1 << 18;
 export const FETCH_ITEMS = 1 << 20;

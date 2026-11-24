@@ -94,7 +94,7 @@ describe("Admission", () => {
     assert.equal(worstCase("unbundle", PROD_LIMITS), worstCase("push", PROD_LIMITS) + PROD_LIMITS.maxPushBytes);
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
-    assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + PUSH_BATCH_BYTES + CHECK_BYTES);
+    assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + PUSH_BATCH_BYTES + (32 << 20) + 2 * ((32 << 20) + 8192 + 2048 + 1 + 13) + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("unbundle", PROD_LIMITS));
     assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS) + worstCase("fetch", PROD_LIMITS));
@@ -130,7 +130,7 @@ describe("Admission", () => {
       unbundle: 360_170_112,
       fetch: 285_212_672,
       gc: 536_870_912,
-      commit: 142_606_336,
+      commit: 243_290_140,
       updateRefs: 68_157_440,
       clone: 645_382_784,
       minimum: 930_595_456,
