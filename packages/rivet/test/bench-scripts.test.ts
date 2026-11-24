@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { randomBytes } from "node:crypto";
@@ -176,7 +176,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     const order = calls.filter((c) => /^(stop|start) |many\.ts create /.test(c)).map((c) => c.replace(/.*many\.ts create (churn|forks)-.*/, "create $1"));
     const summary = readFileSync(join(out, "summary.md"), "utf8");
-    const started = (part: string) => new RegExp(`## ${part}\\n\\nStarted on a fresh instance: grove-qs restarted with its data \\(${data}\\) emptied, answering [0-9]+ s after it was stopped\\. At the start: container anon 100 MiB, grove process RSS 50 MiB, engine process RSS 50 MiB\\.\\n`);
+    const started = (part: string) => new RegExp(`## ${part}\\n\\nStarted on a fresh instance: grove-qs restarted with its data \\(${realpathSync(data)}\\) emptied, answering [0-9]+ s after it was stopped\\. At the start: container anon 100 MiB, grove process RSS 50 MiB, engine process RSS 50 MiB\\.\\n`);
 
     assert.deepEqual(order, ["stop -t 30 grove-qs", "start grove-qs", "create churn", "stop -t 30 grove-qs", "start grove-qs", "create forks"]);
     assert.equal(existsSync(join(data, "left.db")), false);
