@@ -9,10 +9,11 @@ import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
 import { moveRefs } from "../src/refs.js";
 import { PackReader } from "../src/packs.js";
+import { Repository } from "../src/repository.js";
 import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
 import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
-import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
+import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, smallPushes, stored, text } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
 
 function chainOfAppends(deltas: number) {
@@ -59,6 +60,48 @@ describe("reads of packed objects", () => {
     assert.equal(rows, 0);
     await assert.rejects(dbOf(counting, meterOf({ bytes: 64 << 10 })).object(oid), LimitError);
     assert.ok(rows <= (64 << 10) / CHAIN_ROW_BYTES, `${rows} rows`);
+  });
+
+  it("a chunk is charged what it stores: a cold read through 300 small pushes, a delta in each, reads as git does before any gc", async () => {
+    const git = new Git();
+    const sql = memorySql();
+
+    try {
+      await smallPushes(git, await newRepo(sql), 300);
+
+      const cold = new Repository(sql);
+
+      const files = ["f0", "f3", "f6"];
+
+      assert.deepEqual(await Promise.all(files.map(async (f) => text(await cold.read("main", f)))), files.map((f) => `${git.run("show", `main:${f}`)}\n`));
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a whole chunk is charged before it is read: a meter one byte short of a small pack's one chunk refuses with no chunk selected, one with room reads it", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    let chunkReads = 0;
+    const watched = spied(sql, (q) => void (q.includes("FROM pack_chunks") && chunkReads++));
+
+    try {
+      git.write("f", "small\n");
+      await push(git, await newRepo(sql), [git.commit("c")]);
+
+      const [packed] = await sql.execute<{ pack: number; at: number; len: number; bytes: number }>("SELECT l.pack, l.at, l.len, p.bytes FROM located l JOIN packs p ON p.id = l.pack WHERE l.type = 'blob'");
+      const entry = { pack: packed?.pack ?? 0, at: packed?.at ?? 0, len: packed?.len ?? 0, baseAt: null, base: null };
+      const bytes = packed?.bytes ?? 0;
+
+      await assert.rejects(dbOf(watched, meterOf({ bytes: bytes - 1 })).storedEntries([entry]), LimitError);
+      assert.equal(chunkReads, 0);
+
+      const [read] = await dbOf(watched, meterOf({ bytes })).storedEntries([entry]);
+
+      assert.deepEqual([read?.length, chunkReads, bytes < 1024], [entry.len, 1, true]);
+    } finally {
+      git.remove();
+    }
   });
 
   it("a caller can edit a file it was given without changing what the next read gives", async () => {

@@ -236,8 +236,9 @@ again (on workerd's `main`, 132,651 objects: 34,135 chunk rows read for one clon
 19,928 slices after). A fetch's stream reads its chunks whole. It inflates each entry in Node's zlib
 and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
-on the object asked for, not on its bases. It charges the meter for each chunk it reads and each
-body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
+on the object asked for, not on its bases. It charges the meter for each chunk it reads, before the read, by what the chunk stores (a pack's last
+chunk is short: its length comes from `packs`, learned once a pack and kept by the repository, at most
+4,096 packs, `PACK_LENGTHS_KEPT`), and each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
 Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
 cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
 caller a copy, so a caller that edits what it was given changes no later read.
@@ -803,10 +804,10 @@ or values whose byte count overflows safe integers).
   pack them.
 - **Delta chains are as deep as the pushes made them.** A thin push makes a changed tree a delta on
   the version the server has, so after 1,000 small pushes a tree that each one changed has a chain
-  1,000 deep; gc keeps the chains, and a cold read of a file there made 87 statements (18 ms) once
-  the packs were joined. Before they are, each level is in a pack of its own whose last chunk a read
-  charges as a whole 256 KiB, so a cold read through some 250 such levels is refused at the 64 MiB
-  read limit (measured after 1,000 pushes, before gc; gc runs once 16 small packs are there).
+  1,000 deep; gc keeps the chains, and a cold read of a file there made 88 statements (16 ms) once
+  the packs were joined. Before they are, each level is in a pack of its own, and the same read made
+  2,092 statements (75 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
+  there).
 - **An object a push resends is stored again** in that push's pack (git resends what the server's
   refs do not show it has). Reads take one row for it, and clones walk until gc deletes the copy's
   row; its bytes stay until its pack goes.
