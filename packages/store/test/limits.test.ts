@@ -248,6 +248,17 @@ describe("limits charged where bytes are read", () => {
     assert.deepEqual(writes, []);
   });
 
+  it("the largest commit a push's objects allow lands within its edited trees' budget: 49,898 files in 100 directories, 50,000 objects", async () => {
+    const repo = new Repository(memorySql(), { limits: LIMITS });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const changes = Object.fromEntries(Array.from({ length: 49_898 }, (_, i) => [`d${i % 100}/f${i}`, String(i)]));
+
+    await repo.commit({ changes, message: "50,000 objects" });
+    assert.equal((await repo.metrics()).objects, 50_000);
+  });
+
   it("include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does", async () => {
     for (const refs of [["refs/tags/outer"], ["refs/tags/a=outer", "refs/tags/b=v1"]]) {
       const git = source();

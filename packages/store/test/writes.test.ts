@@ -8,11 +8,12 @@ import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon } from "../src/format/addon.js";
 import { parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
+import { editTree } from "../src/trees.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { clonesWhole, dbOf, newRepo, push, source, stored, text } from "./repos.js";
+import { clonesWhole, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
@@ -361,6 +362,33 @@ describe("writes", () => {
     await assert.rejects(new Repository(changing(sql)).commit({ changes: { f: buffer, "d/x": "new" }, message: "changed" }), /changed while it was committed/);
     assert.deepEqual([await repo.resolve("main"), await repo.metrics(), text(await repo.read("main", "d/x"))], [before.commit, metrics, "old"]);
     await clonesWhole(repo, before.commit);
+  });
+
+  it("a commit's edited trees are charged before they are held: with no room the root's tree is not read, and nothing is", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
+    const root = (await repo.readCommit(commit))?.tree ?? "";
+    const statements: string[] = [];
+    const d = dbOf(spied(sql, (q) => void statements.push(q)));
+
+    await assert.rejects(editTree(d, root, [["d/y", "new"]], meterOf({ bytes: 0 })), LimitError);
+    assert.deepEqual(statements, []);
+  });
+
+  it("a commit whose edited directories come to over 64 MiB is refused before a row is written: 50 paths 2,000 directories deep are, 10 land", async () => {
+    const writes: string[] = [];
+    const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
+    const repo = await newRepo(sql);
+    const deep = (paths: number) => Object.fromEntries(Array.from({ length: paths }, (_, i) => [`p${i}/${"a/".repeat(1999)}f`, "x"]));
+
+    writes.length = 0;
+    await assert.rejects(repo.commit({ changes: deep(50), message: "deep" }), (e: Error) => e instanceof LimitError && /edited trees/.test(e.message));
+    assert.deepEqual(writes, []);
+
+    const { commit } = await repo.commit({ changes: deep(10), message: "deep" });
+
+    assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p9/${"a/".repeat(1999)}f`))], [commit, "x"]);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {

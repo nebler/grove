@@ -1,4 +1,5 @@
-import { MAX_PATH_BYTES, fileLimit } from "./limits.js";
+import { EDITED_ENTRY_BYTES, MAX_PATH_BYTES, fileLimit } from "./limits.js";
+import { editMeter } from "./meter.js";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
@@ -100,21 +101,33 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };
 
-export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: number, maxObjects: number): Promise<Written> {
-  const at = new Date();
-  const current = await tx.ref(branch);
+function pathsBytes(changes: CommitInput["changes"]): number {
+  let bytes = 0;
 
-  if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
+  for (const path in changes) if (Object.hasOwn(changes, path)) bytes += EDITED_ENTRY_BYTES + 3 * Buffer.byteLength(path);
 
+  return bytes;
+}
+
+const commitBytes = (c: Commit) =>
+  46 + 48 * c.parents.length + 8 + Buffer.byteLength(c.author) + 11 + Buffer.byteLength(c.committer) + 1 + Buffer.byteLength(c.message);
+
+async function stored(tx: Tx, current: string | null, c: CommitInput, max: number, maxObjects: number): Promise<string> {
+  const edit = editMeter();
+  const reads = tx.metered(edit);
+  const paths = pathsBytes(c.changes);
+
+  edit.charge("bytes", paths);
   checkWritesDoNotOverlapChanges(c.changes);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const edited = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes);
-  const { tree, made } = objectsMade(edited, max);
+  const edited = await editTree(reads, current ? (await commitAt(reads, current)).commit.tree : null, changes, edit);
+  const { tree, made } = objectsMade(edited, max, edit);
 
   if (made.size + 1 > maxObjects) throw new LimitError(`the commit makes ${made.size + 1} objects, over the limit of ${maxObjects} objects of a push`);
 
   const who = c.author ?? GROVE;
+  const at = new Date();
 
   const commit: Commit = {
     tree,
@@ -124,18 +137,27 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
     message: c.message.endsWith("\n") ? c.message : `${c.message}\n`,
   };
 
-  const body = encodeCommit(commit);
+  const bytes = commitBytes(commit);
 
-  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
+  if (bytes > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
 
   const batch = new ObjectBatch(tx);
 
-  await writeTree(batch, edited, max);
+  await writeTree(batch, edited, max, edit);
 
-  const oid = await batch.put("commit", body);
+  const oid = await batch.put("commit", encodeCommit(commit));
 
   await batch.flush();
 
+  return oid;
+}
+
+export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: number, maxObjects: number): Promise<Written> {
+  const current = await tx.ref(branch);
+
+  if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
+
+  const oid = await stored(tx, current, c, max, maxObjects);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
   if (result?.ok) return { commit: oid, moved: result.change };

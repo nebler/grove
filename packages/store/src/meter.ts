@@ -1,4 +1,4 @@
-import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
+import { EDIT_BYTES, FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -16,14 +16,16 @@ const SAY: Record<Counter, (limit: number) => string> = {
 export class Meter {
   readonly #limit: Allowance;
   readonly #left: Allowance;
+  readonly #say: Record<Counter, (limit: number) => string>;
 
-  constructor(allowance: Allowance) {
+  constructor(allowance: Allowance, say: Partial<Record<Counter, (limit: number) => string>> = {}) {
     this.#limit = { ...allowance };
     this.#left = { ...allowance };
+    this.#say = { ...SAY, ...say };
   }
 
   charge(c: Counter, n: number): void {
-    if (!this.take(c, n)) throw new LimitError(SAY[c](this.#limit[c]));
+    if (!this.take(c, n)) throw new LimitError(this.#say[c](this.#limit[c]));
   }
 
   take(c: Counter, n: number): boolean {
@@ -45,7 +47,7 @@ export class Meter {
   }
 
   exhausted(c: Counter, cause: Error): LimitError {
-    return new LimitError(SAY[c](this.#limit[c]), { cause });
+    return new LimitError(this.#say[c](this.#limit[c]), { cause });
   }
 }
 
@@ -54,6 +56,8 @@ export const pushMeter = (bytes = PUSH_BYTES) => new Meter({ bytes, items: DEFAU
 export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITEMS, reach: REACH_BYTES });
 
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
+
+export const editMeter = () => new Meter({ bytes: EDIT_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` });
 
 export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 

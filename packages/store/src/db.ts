@@ -142,6 +142,10 @@ export class Db {
     this.#packs = new PackReader(sql, meter, cache);
   }
 
+  metered(meter: Meter): Db {
+    return new Db(this.#sql, meter, this.cache);
+  }
+
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
     return this.#sql.transaction((tx) => fn(new Tx(tx, this.meter, this.cache)));
   }
