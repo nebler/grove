@@ -87,7 +87,7 @@ export class PackWriter {
   async pack(): Promise<number> {
     if (this.#id !== undefined) return this.#id;
 
-    const [row] = await this.#d.transaction((tx) => tx.sql.fixed("newPack"));
+    const [row] = await this.#d.transaction((tx) => tx.sql.page("newPack"));
 
     if (!row) throw new Error("a new pack got no id");
 

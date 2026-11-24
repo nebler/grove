@@ -291,7 +291,7 @@ export const STATEMENTS = {
     params: (pack: number, checked: string) => [pack, checked],
   }),
   packDead: write({ text: "UPDATE packs SET state = 'dead' WHERE id = ?", params: (id: number) => [id] }),
-  newPack: fixed<{ id: number }, []>({ text: "INSERT INTO packs (state, bytes) VALUES ('quarantine', 0) RETURNING id", limit: 1, params: none, most: one, columns: { id: NUMBER } }),
+  newPack: page<{ id: number }, []>({ text: "INSERT INTO packs (state, bytes) VALUES ('quarantine', 0) RETURNING id", limit: 1, params: none, most: one, columns: { id: NUMBER } }),
   setPackBytes: write({ text: "UPDATE packs SET bytes = ? WHERE id = ?", params: (bytes: number, id: number) => [bytes, id] }),
   readBackChunks: charged<{ seq: number; hex: string }, [pack: number, first: number, last: number]>({
     text: `SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ${READ_BACK_ROWS + 1}`,
