@@ -65,8 +65,13 @@ restarts nothing. It needs no instance, so it can be run before the first run; g
 its test limits are checked when the run starts, after the restart that sets them.
 
 Each part starts on a fresh instance: before it, bench.sh stops the container, empties grove's data
-(`GROVE_DIR/data`, which it checks is the container's `/root/.rivetkit` before it removes anything)
-and starts it again, so a part's memory and disk are its own and not what the parts before it left.
+(`GROVE_DIR/data`) and starts it again, so a part's memory and disk are its own and not what the
+parts before it left. It empties only a directory it has checked: the container must be named by
+its own name and not be the main instance, the path must not be a symbolic link, and its resolved
+path must be the container's `/root/.rivetkit` and not the main instance's data; an inspect that
+fails is a refusal. A part is called fresh only once the directory was found empty and the started
+container was found to be the same one with that directory mounted; otherwise it does not run and
+the run fails.
 Each part's section of `summary.md` says so and gives the container's anon memory and grove's and
 the engine's RSS at the part's start, beside its peaks. The plan counts grove's disk as the largest
 part's rather than the sum, and a minute for each restart (an allowance, not a measurement; the

@@ -150,13 +150,41 @@ restart_plan() {
   for img in "$RUST_IMAGE" "$NODE_IMAGE"; do echo "  image $img: $(not_there="not there, pulled" there podman image exists "$img")"; done
   echo "  and runs two throwaway --rm containers, under $1 MiB each, that build the addon and install the dependencies"
 }
+MAIN_NAME=grove; MAIN_DIR=/root/grove
+refused() { echo "$*" >&2; exit 2; }
+resolved() { (cd "$1" 2>/dev/null && pwd -P); }
+identity() { "$CLI" container inspect -f '{{.Id}}|{{.Name}}|{{range .Mounts}}{{if eq .Destination "/root/.rivetkit"}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null; }
+owned_container() {
+  local v name
+  v=$(identity "$C") || refused "could not inspect container $C; bench.sh restarts only a container it can identify"
+  IFS='|' read -r TARGET_ID name TARGET_MOUNT <<< "$v"; name=${name#/}
+  [ -n "$TARGET_ID" ] && [ -n "$name" ] || refused "inspecting container $C gave no id and name"
+  [ "$name" = "$C" ] || refused "$C is the container named $name: name it by its name (GROVE_CONTAINER=$name)"
+  [ "$name" != "$MAIN_NAME" ] || refused "$C is the main instance; a benchmark runs on an instance of its own"
+  MAIN_MOUNT=
+  if v=$(identity "$MAIN_NAME"); then IFS='|' read -r _ _ MAIN_MOUNT <<< "$v"; fi
+}
+fresh_data() {
+  local real m
+  [ ! -L "$FRESH" ] || refused "BENCH_FRESH_DATA=$FRESH is a symbolic link; name the directory itself"
+  real=$(resolved "$FRESH") && [ -n "$real" ] && [ "$real" != / ] || refused "BENCH_FRESH_DATA=$FRESH is not a directory bench.sh may empty"
+  for m in "$MAIN_DIR" "$MAIN_DIR/data" "$MAIN_MOUNT"; do
+    [ -z "$m" ] || [ "$(resolved "$m")" != "$real" ] || refused "BENCH_FRESH_DATA=$FRESH is the main instance's data; bench.sh never empties it"
+  done
+  [ -n "$TARGET_MOUNT" ] && [ "$(resolved "$TARGET_MOUNT")" = "$real" ] ||
+    refused "BENCH_FRESH_DATA=$FRESH is not $C's data (its /root/.rivetkit is ${TARGET_MOUNT:-not a directory of this machine}); bench.sh empties only the data of the container it restarts"
+  DATA=$real
+}
 mib_of() { case $1 in *[gG]) num "${1%[gG]}" >/dev/null && echo $(( ${1%[gG]} * 1024 )) ;; *[mM]) num "${1%[mM]}" ;; *) return 1 ;; esac; }
 precheck() {
-  local limit build=$((BUILT_MIB + INSTALLED_MIB)) d t avail problems='' img
+  local limit build=$((BUILT_MIB + INSTALLED_MIB)) d t avail problems='' img m
   limit=$(mib_of "${GROVE_MEMORY:-}") || { echo "GROVE_MEMORY must be a size such as 3g or 1500m, got '${GROVE_MEMORY:-}'" >&2; exit 2; }
   [ -d "${GROVE_DIR:-}" ] || [ -d "$(dirname "${GROVE_DIR:-/nonexistent}")" ] || { echo "GROVE_DIR's parent does not exist" >&2; exit 2; }
   command -v podman >/dev/null || { echo "the server needs podman, which scripts/dev.sh runs grove with" >&2; exit 1; }
-  if [ "$BENCH_PRECHECK" = plan ]; then CLI=podman; restart_plan "$limit"; describe; fi
+  CLI=podman
+  ! podman container exists "$C" 2>/dev/null || owned_container
+  m=$(resolved "$MAIN_DIR"); [ -z "$m" ] || [ "$(resolved "$GROVE_DIR")" != "$m" ] || refused "GROVE_DIR=$GROVE_DIR is the main instance's directory; a benchmark runs on an instance of its own"
+  if [ "$BENCH_PRECHECK" = plan ]; then restart_plan "$limit"; describe; fi
   for img in "$RUST_IMAGE:$RUST_IMAGE_MIB" "$NODE_IMAGE:$NODE_IMAGE_MIB"; do
     podman image exists "${img%:*}" 2>/dev/null || build=$((build + ${img##*:}))
   done
@@ -184,12 +212,7 @@ precheck() {
 if [ -n "${BENCH_PRECHECK:-}" ]; then precheck; exit 0; fi
 
 find_cli || exit 1
-if [ -n "$FRESH" ]; then
-  [ "$C" != grove ] || { echo "BENCH_FRESH_DATA empties grove's data; $C is the main instance" >&2; exit 2; }
-  mount=$("$CLI" container inspect -f '{{range .Mounts}}{{if eq .Destination "/root/.rivetkit"}}{{.Source}}{{end}}{{end}}' "$C" 2>/dev/null)
-  real=$(cd "$FRESH" 2>/dev/null && pwd -P) && [ -n "$mount" ] && [ "$(cd "$mount" 2>/dev/null && pwd -P)" = "$real" ] || {
-    echo "BENCH_FRESH_DATA=$FRESH is not $C's data (its /root/.rivetkit is ${mount:-not a directory of this machine}); bench.sh empties only the data of the container it restarts" >&2; exit 2; }
-fi
+if [ -n "$FRESH" ]; then owned_container; fresh_data; fi
 if { has git || has cloudflare; } && "$CLI" container inspect "$GC" >/dev/null 2>&1; then
   echo "a container named $GC exists already; the run removes only what it creates: remove it, or set GIT_CONTAINER to a free name" >&2
   exit 2
@@ -323,11 +346,14 @@ fi
 echo "room estimate: $need_here MiB of disk for work trees, $need_grove MiB beside grove's data, grove's container allowed $need_peak MiB, the machine $need_extra MiB more" >> "$OUT/run.txt"
 starts() { local v; v=$("$CLI" logs "$C" 2>&1) || return 1; printf '%s\n' "$v" | awk '/^grove: git on / { n++ } END { print n + 0 }'; }
 fresh_instance() {
-  local before n t i
+  local before n t i left v id mount
   if ! { t=$(now) && before=$(starts); }; then echo "could not read the clock or $C's log"; return 1; fi
   "$CLI" stop -t 30 "$C" >/dev/null 2>&1 || { echo "could not stop $C"; return 1; }
-  find "$FRESH" -mindepth 1 -delete || { echo "could not empty $FRESH"; return 1; }
+  find "$DATA" -mindepth 1 -delete || { echo "could not empty $DATA"; return 1; }
+  left=$(ls -A "$DATA") && [ -z "$left" ] || { echo "$DATA is not empty after emptying it (${left:-unreadable}); $C is left stopped"; return 1; }
   "$CLI" start "$C" >/dev/null 2>&1 || { echo "could not start $C"; return 1; }
+  v=$(identity "$C") && IFS='|' read -r id _ mount <<< "$v" && [ "$id" = "$TARGET_ID" ] && [ "$(resolved "$mount")" = "$DATA" ] ||
+    { echo "after its start $C is not the container $TARGET_ID with its data in $DATA"; return 1; }
   for ((i = 0; i < 180; i++)); do
     if n=$(starts) && [ "$n" -gt "$before" ] && curl -s -o /dev/null "http://127.0.0.1:$P/" && probe=$(api bench-probe exists) && [ "$probe" = false ]; then
       elapsed "$t"; return
@@ -343,7 +369,7 @@ begin_part() {
   if [ -n "$FRESH" ]; then
     echo "== $part: restarting $C with its data emptied"
     ms=$(fresh_instance) || { echo "$part not run: no fresh instance: $ms" | tee -a "$OUT/parts.txt" "$OUT/status.txt" >&2; return 1; }
-    how="a fresh instance: $C restarted with its data ($FRESH) emptied, answering $(( (ms + 999) / 1000 )) s after it was stopped"
+    how="a fresh instance: $C restarted with its data ($DATA) emptied, answering $(( (ms + 999) / 1000 )) s after it was stopped"
   else
     if kib=$(data_kib); then kib="$kib KiB"; else kib=missing; echo "missing: $part: grove's data at the start" >> "$OUT/status.txt"; fi
     if [ -z "$RAN" ]; then how="the instance as it stood before this run, holding $kib of grove's data"

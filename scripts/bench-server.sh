@@ -19,7 +19,8 @@ esac
 for v in GROVE_HOST GROVE_CONTAINER GROVE_DIR GROVE_PORT; do
   [ -n "${!v:-}" ] || { echo "$USAGE: set $v; the run creates, replaces and owns GROVE_CONTAINER and GROVE_DIR" >&2; exit 2; }
 done
-if [ "$GROVE_CONTAINER" = grove ] || [ "$GROVE_DIR" = /root/grove ]; then
+squeezed=$(printf '%s' "$GROVE_DIR" | tr -s /); squeezed=${squeezed%/}
+if [ "$GROVE_CONTAINER" = grove ] || [ "$squeezed" = /root/grove ]; then
   echo "GROVE_CONTAINER=grove and GROVE_DIR=/root/grove are the main instance; a benchmark runs on an instance of its own" >&2
   exit 2
 fi
@@ -41,7 +42,7 @@ fresh=" BENCH_FRESH_DATA=$(printf '%q' "$GROVE_DIR/data")"
 seen=" GROVE_DIR=$(printf '%q' "$GROVE_DIR") GROVE_MEMORY=$(printf '%q' "$GROVE_MEMORY")$fresh"
 [ -z "${HOST_MEMINFO:-}" ] || seen="$seen HOST_MEMINFO=$(printf '%q' "$HOST_MEMINFO")"
 if [ "$plan" = 1 ]; then remote_bench " BENCH_PRECHECK=plan$seen"; exit; fi
-remote_bench " BENCH_PRECHECK=1$seen" || exit 1
+remote_bench " BENCH_PRECHECK=1$seen" || exit
 GROVE_TEST_HOOKS=0 GROVE_MEMORY=$GROVE_MEMORY GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592 \
   "$HERE/dev.sh" restart || exit
 exec "$HERE/dev.sh" sh "env$vars$fresh scripts/bench.sh$args"
