@@ -7,6 +7,7 @@ import { type PackEntry, PACK_HEADER_BYTES, PACK_TRAILER_BYTES, TYPE_NUM } from 
 import { entryHeader, packHeader, packStream } from "./format/pack-write.js";
 import { withDistance } from "./packs.js";
 import { type Entry, selected } from "./format/selected.js";
+import { KeptList, meterBudget } from "./kept.js";
 import { closeOnStreamEnd } from "./stream.js";
 import { unreachable } from "./select.js";
 import type { Log } from "./seams.js";
@@ -139,14 +140,11 @@ async function* storedPack(d: Db, copy: StoredCopy): AsyncGenerator<Buffer> {
 }
 
 async function* spliced(d: Db, pack: number): AsyncGenerator<Buffer> {
-  const shifts: { at: number; removed: number }[] = [];
+  const shifts = new KeptList<{ at: number; removed: number }>(meterBudget(d.meter, "items"));
   let removed = 0;
   let next = PACK_HEADER_BYTES;
 
-  const shift = (at: number) => {
-    d.meter.charge("items", 1);
-    shifts.push({ at, removed });
-  };
+  const shift = (at: number) => shifts.push({ at, removed }, 1);
 
   for await (const page of d.entryRows(pack)) {
     for (const run of runs(page, (r) => r.len)) {
@@ -175,17 +173,17 @@ async function* spliced(d: Db, pack: number): AsyncGenerator<Buffer> {
   }
 }
 
-function removedBefore(shifts: { at: number; removed: number }[], at: number): number {
+function removedBefore(shifts: KeptList<{ at: number; removed: number }>, at: number): number {
   let [lo, hi] = [0, shifts.length];
 
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
 
-    if ((shifts[mid]?.at ?? 0) <= at) lo = mid + 1;
+    if ((shifts.at(mid)?.at ?? 0) <= at) lo = mid + 1;
     else hi = mid;
   }
 
-  return shifts[lo - 1]?.removed ?? 0;
+  return shifts.at(lo - 1)?.removed ?? 0;
 }
 
 const missing = (oid: string): never => {

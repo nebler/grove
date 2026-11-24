@@ -92,7 +92,7 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
 }
 
 export async function receive(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, moves: RefMove[]): Promise<ReceiveResult> {
-  const pushed = new PushedObjects();
+  const pushed = new PushedObjects(ctx.limits.maxObjects);
 
   try {
     await storePack(d, ctx, within(pack, ctx.limits.maxPushBytes), pushed);
@@ -135,7 +135,7 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
   const moves = [...refs].map(([name, to]) => ({ name, expect: null, to }));
 
   checkMoves(moves, ctx.limits.maxRefBytes);
-  const pushed = new PushedObjects();
+  const pushed = new PushedObjects(ctx.limits.maxObjects);
 
   await storePack(d, ctx, bytesOf(pack), pushed);
   const results = await d.transaction((tx) => moveRefs(tx, moves, pushed));

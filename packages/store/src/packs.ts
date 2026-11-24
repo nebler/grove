@@ -6,6 +6,7 @@ import type { ObjectType } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Db, Tx } from "./db.js";
 import { Meter } from "./meter.js";
+import { Allowance, KeptMap } from "./kept.js";
 import type { Gate } from "./sql.js";
 import type { BaseRow, ChainRow } from "./statements.js";
 
@@ -28,38 +29,30 @@ export interface NewEntry {
 }
 
 class Lru {
-  readonly #held = new Map<string, Buffer>();
-  #bytes = 0;
+  readonly #room: Allowance;
+  readonly #held: KeptMap<string, Buffer>;
 
-  constructor(readonly maxBytes: number) {}
+  constructor(readonly maxBytes: number) {
+    this.#room = new Allowance(maxBytes, `a cache of over ${maxBytes} bytes`);
+    this.#held = new KeptMap(this.#room);
+  }
 
   get(key: string): Buffer | undefined {
     const z = this.#held.get(key);
 
-    if (z) {
-      this.#held.delete(key);
-      this.#held.set(key, z);
-    }
+    if (z) this.#held.touch(key);
 
     return z;
   }
 
   hasRoom(bytes: number): boolean {
-    return this.#bytes + bytes <= this.maxBytes;
+    return bytes <= this.#room.left();
   }
 
   put(key: string, z: Buffer) {
     if (this.#held.has(key) || z.length > this.maxBytes) return;
 
-    this.#held.set(key, z);
-    this.#bytes += z.length;
-
-    for (const [old, held] of this.#held) {
-      if (this.#bytes <= this.maxBytes) break;
-
-      this.#held.delete(old);
-      this.#bytes -= held.length;
-    }
+    for (let old = this.#held.oldest(); !this.#held.tryAdd(key, z, z.length) && old !== undefined; old = this.#held.oldest()) this.#held.evict(old);
   }
 }
 

@@ -1,11 +1,11 @@
 import { GC_DELETE_BATCH_BYTES, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, GC_PLAN_BYTES, READ_BATCH_IDS } from "./limits.js";
 import { publish } from "./connected.js";
 import { Db, type Sized, type Tx } from "./db.js";
-import { LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
 import { OID_RAW_BYTES, type ObjectType } from "./format/objects.js";
 import { compress } from "./format/zlib.js";
+import { Allowance, KeptList } from "./kept.js";
 import { unmetered } from "./meter.js";
 import { deletePack } from "./packs.js";
 import { repack } from "./repack.js";
@@ -83,26 +83,27 @@ interface Entry {
 }
 
 class GcPlan {
-  readonly dead: DeadPage[] = [];
-  readonly live: Buffer[] = [];
-  readonly deadEntries: Entry[] = [];
-  readonly doomed: Entry[] = [];
-  readonly copies: Entry[] = [];
-  readonly idlePacks: number[] = [];
+  readonly #budget: Allowance;
+  readonly dead: KeptList<DeadPage>;
+  readonly live: KeptList<Buffer>;
+  readonly deadEntries: KeptList<Entry>;
+  readonly doomed: KeptList<Entry>;
+  readonly copies: KeptList<Entry>;
+  readonly idlePacks: KeptList<number>;
   reachable = 0;
   deleted = 0;
-  #bytes = 0;
 
-  constructor(readonly maxBytes: number) {}
+  constructor(maxBytes: number) {
+    this.#budget = new Allowance(maxBytes, `gc's pending changes are over ${maxBytes / 2 ** 20} MiB`);
+    [this.dead, this.live, this.deadEntries, this.doomed, this.copies, this.idlePacks] = [this.kept(), this.kept(), this.kept(), this.kept(), this.kept(), this.kept()];
+  }
 
-  hold(rows: number) {
-    this.spend(rows * PLANNED_ENTRY_BYTES);
+  kept<T>(): KeptList<T> {
+    return new KeptList<T>(this.#budget);
   }
 
   spend(bytes: number) {
-    this.#bytes += bytes;
-
-    if (this.#bytes > this.maxBytes) throw new LimitError(`gc's pending changes are over ${this.maxBytes / 2 ** 20} MiB`);
+    if (!this.#budget.take(bytes)) throw this.#budget.refusal();
   }
 
   add(side: "dead" | "live", rows: Row[]) {
@@ -110,26 +111,25 @@ class GcPlan {
 
     const dead = side === "dead";
 
-    this.spend(rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES);
-
+    const cost = rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES;
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
     if (oids.length !== rows.length * OID_RAW_BYTES) throw new Error("the gc plan contains an invalid object id");
 
     if (dead) {
-      this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) });
+      this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) }, cost);
       this.deleted += rows.length;
-    } else this.live.push(oids);
+    } else this.live.push(oids, cost);
   }
 
-  entries(side: "dead" | "doomed" | "copies", entries: Entry[]) {
-    this.spend(entries.length * PLANNED_ENTRY_BYTES);
-
+  entries(side: "dead" | "doomed" | "copies", entries: Iterable<Entry>) {
     const into = side === "dead" ? this.deadEntries : side === "doomed" ? this.doomed : this.copies;
 
-    for (const e of entries) into.push(e);
+    for (const e of entries) {
+      into.push(e, PLANNED_ENTRY_BYTES);
 
-    if (side === "dead") this.deleted += entries.length;
+      if (side === "dead") this.deleted++;
+    }
   }
 }
 
@@ -142,7 +142,7 @@ function ids(packed: Buffer): string[] {
 }
 
 async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
-  const rows: Entry[] = [];
+  const rows = plan.kept<Entry>();
   const dead = new Set<number>();
   const copy = new Set<number>();
   const deadBase = new Set<number>();
@@ -152,10 +152,8 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
     const outside = page.filter((r) => r.base !== null);
     const baseVerdicts = marking.ids(outside.map((r) => r.base ?? ""));
 
-    plan.hold(page.length);
-
     for (const [i, { elsewhere, ...r }] of page.entries()) {
-      rows.push({ pack, ...r });
+      rows.push({ pack, ...r }, PLANNED_ENTRY_BYTES);
 
       if (verdicts[i] === "dead") dead.add(r.at);
       else if (elsewhere) copy.add(r.at);
@@ -164,7 +162,7 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
     for (const [i, r] of outside.entries()) if (baseVerdicts[i] === "dead") deadBase.add(r.at);
   }
 
-  const byAt = new Map(rows.map((r) => [r.at, r]));
+  const byAt = new Map(rows.all().map((r) => [r.at, r]));
   const lost = new Map<number, boolean>();
 
   const fateOf = (r: Entry) => {
@@ -198,9 +196,9 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
   for (const r of rows) if (kept(r)) fateOf(r);
 
   plan.reachable += rows.length - dead.size - copy.size;
-  plan.entries("dead", rows.filter((r) => dead.has(r.at)));
-  plan.entries("copies", rows.filter((r) => copy.has(r.at)));
-  plan.entries("doomed", rows.filter((r) => kept(r) && lost.get(r.at) === true));
+  plan.entries("dead", rows.all().filter((r) => dead.has(r.at)));
+  plan.entries("copies", rows.all().filter((r) => copy.has(r.at)));
+  plan.entries("doomed", rows.all().filter((r) => kept(r) && lost.get(r.at) === true));
 }
 
 async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
@@ -216,12 +214,12 @@ async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promis
     }
 
     for await (const page of packPages(d)) {
-      plan.hold(page.length);
-
       for (const { id, state, rows } of page) {
-        if (state === "live") await planPack(d, marking, plan, id);
-        else {
-          plan.idlePacks.push(id);
+        if (state === "live") {
+          plan.spend(PLANNED_ENTRY_BYTES);
+          await planPack(d, marking, plan, id);
+        } else {
+          plan.idlePacks.push(id, PLANNED_ENTRY_BYTES);
           plan.deleted += rows;
         }
       }
@@ -286,7 +284,7 @@ async function deleteEntries(d: Tx, entries: Entry[]) {
   }
 }
 
-async function rematerialize(d: Db, doomed: Entry[]) {
+async function rematerialize(d: Db, doomed: readonly Entry[]) {
   for (const batch of deleteBatches(doomed)) {
     const items: Sized[] = batch.map((e) => ({ oid: e.oid, type: e.type, size: e.size, stored: e.len, packed: { pack: e.pack, at: e.at, len: e.len, baseAt: e.baseAt, base: e.base } }));
     const rows: [string, ObjectType, number, Buffer][] = [];
@@ -308,7 +306,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
   const { reachable, deleted, dead, live } = plan;
 
   if ((await d.meta("clean")) !== null) await d.transaction(forgetClean);
-  await rematerialize(d, plan.doomed);
+  await rematerialize(d, plan.doomed.all());
 
   for (const batch of deleteBatches(plan.copies)) await d.transaction((tx) => deleteEntries(tx, batch));
 
@@ -316,7 +314,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
 
   for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 
-  for (const part of chunks(plan.deadEntries, READ_BATCH_IDS)) await d.transaction((tx) => quarantine(tx, part.map((e) => e.oid)));
+  for (const part of chunks(plan.deadEntries.all().map((e) => e.oid), READ_BATCH_IDS)) await d.transaction((tx) => quarantine(tx, part));
 
   for (const page of live) await d.transaction((tx) => publish(tx, ids(page), []));
 

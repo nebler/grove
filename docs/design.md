@@ -163,28 +163,38 @@ checks the result of collection.
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
 passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
-request's `Db` (`db.ts`) carries it. Every statement reaches SQLite through `Gate` (`sql.ts`), the
-one module that holds the host's `Sql`; a test fails the build if any other module names its
-`execute` (`gate.test.ts`, shown failing on a planted call). The gate has four entries, and each
-read's bound is in its signature: `fixed(rows)` for a lookup that can match at most `rows` rows (it
-asks for one more and fails if it comes), `page(rows)` for a page of at most `rows`, both of at most
-4,096 rows and refused if they select a stored body (`z`, other than its `length`); `charged(meter,
-{ rows, bytes | items, used })` for everything a stored body or a stored count sizes, which charges
-the bound before the statement, writes its `LIMIT`, refuses as a limit a row past it, and gives back
-(`Meter.giveBack`) what `used` says the rows do not hold; and `write`, which refuses a statement that returns rows. So a read whose
-size the stored data chooses cannot be written without naming the meter and the bound it is charged
-before it runs. Where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`),
-its bound is what the meter has left, and it returns a body only if the body fits; a pack's chunks
-are reserved whole, or a slice of one by its length. A push's read-backs of its own blocks are
-charged to an allowance of their own, the 2 MiB of query text in `PUSH_HELD_BYTES`, not to the push's
-meter. What stays discipline: that the columns of a `fixed` or `page` read are of a size a constant
-bounds (ids, counts, names the store validated when it wrote them), that a charged read's bound and
-its `used` are the bytes its rows and what is made from them hold (the gate checks only that `used`
-is within the bound), that gc, seal, migration and settings run on an unmetered meter whose bound is
-their page and batch sizes, and that what is kept past one statement is charged where it is kept: a
-cache by its own byte budget (`PackCache`), a push's index by admission's figure per object, gc's
-plan by its own budget, and everything else (a splice's gaps, a tree's entries, a list of refs) by
-the request's meter as it grows. The pkt-line reader, the pack reader
+request's `Db` (`db.ts`) carries it. Every statement the store runs is declared once, by name, in `statements.ts`:
+its text with the `LIMIT` that bounds it, whether it reads or writes, the rows it may return, the width
+of each column it returns, and, for a read of stored bytes, the charge it makes before it runs and what
+of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and runs a
+statement by its name; it takes no SQL text. `gateOf` makes the one `Gate` a `Repository` keeps, and
+lint refuses an import of the `Sql` type, of `node:sqlite` or of a test helper anywhere in the store's
+source but `sql.ts` and the public entry that re-exports `Sql` for hosts. So a read of stored bytes
+cannot be written without its declared charge, nor a write that returns rows: each is a type error
+(`gate-escapes.ts`, which the typecheck covers). At run time the gate checks what the host returns
+against the declaration: the columns and their widths, a fixed read's claimed rows (it asks for one
+more), a charged read's rows (one past its bound is refused as a limit, with the meter as it was) and
+the stored bytes it returned against what it charged; a write that returns a row is refused
+(`gate.test.ts`). `statements.test.ts` holds the catalogue to its rules: no comment or second statement
+in a text, every read ending in the `LIMIT` it declares, every write an `INSERT`, `UPDATE`, `DELETE`,
+`CREATE` or `DROP` that SQLite says returns no column, and every read's columns as SQLite reports them.
+What is kept past a call grows only through a `KeptMap` or `KeptList` (`kept.ts`), made with a budget
+(the request's meter, or an `Allowance` of its own) and charged on every insert: the pack caches evict
+within theirs, a push's index refuses past `maxObjects` entries and stops keeping bodies past
+`PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a commit's edited
+directories are charged to the request's meter; a test fails the build when a class field or a
+module-level value of the store is a plain `Map`, `Set` or array outside a short list, each with its
+reason (`kept.test.ts`). What remains discipline: that a declaration's widths, charge and `used` are
+the right ones (they sit in one file, and the gate checks the rows against them, but whether a charge
+covers what is made from the rows, an inflated body, is its author's claim); that a value wider than
+its column is refused only once the host has returned it, so the statement's `LIMIT` bounds that waste;
+that a function's local maps and lists are bounded by the batch or the charged rows they come from (the
+check sees class fields and module-level values only); that gc, seal, migration and settings run on an
+unmetered meter bounded by their page and batch sizes; that a page of refs is counted as items after it
+is read, the page's size being declared; and that the `Repository` constructor names the host's `Sql`
+only as `Parameters<typeof gateOf>[0]`. The hosts, `packages/rivet` and `packages/artifacts`, hold a
+`Sql` to give the store; artifacts' own database of namespaces and tokens is outside the store and its
+gate. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The pack reader charges
 each object's size when it reads the object's header, before it inflates a byte of it, and each
 entry it reads back from the stored pack (its size and its stored length) before it asks for the

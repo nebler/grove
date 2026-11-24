@@ -1,4 +1,5 @@
-import { PUSHED_BODY_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { Allowance, KeptMap } from "./kept.js";
 import { type Tx } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
@@ -9,23 +10,21 @@ import { walkBody, setMeta } from "./storage.js";
 export type { Want };
 
 export class PushedObjects {
-  readonly #objects = new Map<string, { type: ObjectType; data?: Buffer }>();
-  readonly #retainedByteLimit: number;
-  #retainedBytes = 0;
+  readonly #objects: KeptMap<string, { type: ObjectType; data?: Buffer }>;
+  readonly #bodies: Allowance;
   pack: number | undefined;
 
-  constructor(retainedByteLimit = PUSHED_BODY_BYTES) {
-    this.#retainedByteLimit = retainedByteLimit;
+  constructor(maxObjects: number, retainedByteLimit = PUSHED_BODY_BYTES) {
+    this.#objects = new KeptMap(new Allowance(maxObjects * PACK_INDEX_ENTRY_BYTES, `a push of over ${maxObjects} objects`));
+    this.#bodies = new Allowance(retainedByteLimit, `over ${retainedByteLimit} bytes of pushed bodies`);
   }
 
   add(oid: string, type: ObjectType, data: Buffer) {
     if (this.#objects.has(oid)) return;
 
-    const keep = type !== "blob" && this.#retainedBytes + data.length <= this.#retainedByteLimit;
+    const keep = type !== "blob" && this.#bodies.take(data.length);
 
-    if (keep) this.#retainedBytes += data.length;
-
-    this.#objects.set(oid, keep ? { type, data } : { type });
+    this.#objects.add(oid, keep ? { type, data } : { type }, PACK_INDEX_ENTRY_BYTES);
   }
 
   get(oid: string): { type: ObjectType; data?: Buffer } | undefined {

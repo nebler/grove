@@ -1,4 +1,5 @@
 import { Db } from "../src/db.js";
+import { KeptList, KeptMap, meterBudget } from "../src/kept.js";
 import { Meter } from "../src/meter.js";
 import { type Gate, gateOf } from "../src/sql.js";
 import { memorySql } from "./sqlite.js";
@@ -29,4 +30,8 @@ export const escapes = [
   () => gate.execute("SELECT z FROM objects"),
   // @ts-expect-error a Db is made from a Gate, never from the host's Sql
   () => new Db(memorySql(), meter),
+  // @ts-expect-error what is kept is kept against a budget
+  () => new KeptMap<string, Buffer>(),
+  // @ts-expect-error a list that grows with data is charged for each item it keeps
+  () => new KeptList<string>(meterBudget(meter, "bytes")).push("a"),
 ];

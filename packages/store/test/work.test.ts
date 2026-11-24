@@ -50,7 +50,7 @@ const packOf = (objects: [keyof typeof PACK_KIND, Buffer][]) => pack(objects.map
 async function checkedMoves(objects: [keyof typeof PACK_KIND, Buffer][], moves: RefMove[]) {
   const sql = memorySql();
   const repo = await newRepo(sql);
-  const pushed = new PushedObjects();
+  const pushed = new PushedObjects(Infinity);
   const meter = pushMeter();
   let work = 0;
 

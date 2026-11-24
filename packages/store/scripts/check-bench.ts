@@ -69,7 +69,7 @@ async function loaded(from: string) {
 
   await sql.execute("UPDATE packs SET state = 'quarantine' WHERE id = ?", pack.id);
 
-  const pushed = new PushedObjects();
+  const pushed = new PushedObjects(Infinity);
   const d = new Db(gateOf(sql), unmetered());
   const rows = await sql.execute<{ oid: string }>("SELECT lower(hex(oid)) AS oid FROM located WHERE pack = ? ORDER BY at", pack.id);
 

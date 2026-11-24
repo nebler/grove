@@ -226,7 +226,7 @@ describe("CPU bounds", () => {
       const verdicts = [];
 
       for (const most of [0, 300, Infinity]) {
-        const pushed = new PushedObjects(most);
+        const pushed = new PushedObjects(Infinity, most);
 
         for (const [oid, o] of objects) pushed.add(oid, o.type, o.data);
 

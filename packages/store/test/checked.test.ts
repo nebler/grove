@@ -55,7 +55,7 @@ const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
 async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
   const sql = memorySql();
   const d = new Db(gateOf(sql), meterOf());
-  const pushed = new PushedObjects(most);
+  const pushed = new PushedObjects(Infinity, most);
 
   await migrate(d);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
@@ -167,7 +167,7 @@ const branch = (name: string, to: string, expect: string | null = null): RefMove
 it("keeps each pushed body once without copying it", () => {
   const first = Buffer.from("first");
   const second = Buffer.from("second");
-  const pushed = new PushedObjects(first.length + second.length);
+  const pushed = new PushedObjects(Infinity, first.length + second.length);
 
   pushed.add(nothing(1), "commit", first);
   pushed.add(nothing(1), "commit", first);
@@ -325,7 +325,7 @@ describe("a push's check", () => {
 
     assert.deepEqual([first.reads.length, asks.length], [4, 0]);
 
-    const pushed = new PushedObjects();
+    const pushed = new PushedObjects(Infinity);
 
     pushed.add(blob, "blob", modules);
     await new Db(gateOf(sql), meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
