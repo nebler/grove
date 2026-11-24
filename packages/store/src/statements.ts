@@ -353,8 +353,8 @@ export const STATEMENTS = {
       UNION ALL
       SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, min(l.pack)
         FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
-        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value LIMIT ?`,
-    limit: "?", params: (ids) => [JSON.stringify(ids), JSON.stringify(ids)], most: (ids) => ids.length,
+        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value LIMIT ${FIXED_READ_ROWS + 1}`,
+    limit: FIXED_READ_ROWS + 1, params: (ids) => [JSON.stringify(ids), JSON.stringify(ids)], most: (ids) => ids.length,
     columns: { oid: ID, pack: NUMBER, at: NUMBER, len: NUMBER, size: NUMBER, stored: NUMBER, baseAt: NUMBER, base: ID, pick: NUMBER }, sized: {},
     charge: (ids) => ({ bytes: ids.length * CHAIN_ROW_BYTES }),
   }),

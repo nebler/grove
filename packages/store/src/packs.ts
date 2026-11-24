@@ -1,4 +1,4 @@
-import { PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
+import { FIXED_READ_ROWS, PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import { ofsBytes } from "./format/pack-write.js";
@@ -7,7 +7,7 @@ import { decompress } from "./format/zlib.js";
 import type { Db, Tx } from "./db.js";
 import { Meter } from "./meter.js";
 import { Allowance, KeptMap } from "./kept.js";
-import type { Gate } from "./sql.js";
+import { type Gate, chunks } from "./sql.js";
 import type { BaseRow, ChainRow } from "./statements.js";
 
 export interface Packed {
@@ -629,9 +629,11 @@ export class PackReader {
   async #basesById(ids: string[]): Promise<Map<string, BaseRow>> {
     if (!ids.length) return new Map();
 
-    const rows = await this.#sql.charged(this.#meter, "basesById", ids);
+    const out = new Map<string, BaseRow>();
 
-    return new Map(rows.map((r) => [r.oid, r]));
+    for (const part of chunks(ids, FIXED_READ_ROWS)) for (const r of await this.#sql.charged(this.#meter, "basesById", part)) out.set(r.oid, r);
+
+    return out;
   }
 
   async #looseBodies(rows: BaseRow[]): Promise<Map<string, Buffer>> {
