@@ -15,6 +15,7 @@ v8.setFlagsFromString("--expose-gc");
 const gc = vm.runInNewContext("gc");
 let peak = {};
 let session = null;
+let timeline = null;
 
 const usage = () => {
   const u = process.memoryUsage();
@@ -42,6 +43,14 @@ const commands = {
     session = new inspector.Session();
     session.connect();
     session.post("HeapProfiler.startSampling", { samplingInterval: 16384 });
+  },
+  record: () => {
+    clearInterval(timeline);
+    timeline = setInterval(() => write("t", usage()), 100).unref();
+  },
+  stop: () => {
+    clearInterval(timeline);
+    timeline = null;
   },
   sampled: () => {
     const s = session;
