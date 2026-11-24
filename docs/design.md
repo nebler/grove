@@ -163,11 +163,28 @@ checks the result of collection.
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
 passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
-request's `Db` (`db.ts`) carries it, and its methods are the only way below the door to read rows:
-none returns bytes the meter has no room for. A method charges before the query that returns the
-bytes, or, where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`), the
-query returns a body only if it fits what the meter has left and the method charges it then; a
-pack's chunks are charged whole, or a slice of one by its length, before the query that reads them. The pkt-line reader, the pack reader
+request's `Db` (`db.ts`) carries it. Every statement reaches SQLite through `Gate` (`sql.ts`), the
+one module that holds the host's `Sql`; a test fails the build if any other module names its
+`execute` (`gate.test.ts`, shown failing on a planted call). The gate has four entries, and each
+read's bound is in its signature: `fixed(rows)` for a lookup that can match at most `rows` rows (it
+asks for one more and fails if it comes), `page(rows)` for a page of at most `rows`, both of at most
+4,096 rows and refused if they select a stored body (`z`, other than its `length`); `charged(meter,
+{ rows, bytes | items, used })` for everything a stored body or a stored count sizes, which reserves
+the bound before the statement, appends its `LIMIT`, refuses as a limit a row past it, and keeps what
+`used` says the rows hold; and `write`, which refuses a statement that returns rows. So a read whose
+size the stored data chooses cannot be written without naming the meter and the bound it is charged
+before it runs. Where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`),
+its bound is what the meter has left, and it returns a body only if the body fits; a pack's chunks
+are reserved whole, or a slice of one by its length. A push's read-backs of its own blocks are
+charged to an allowance of their own, the 2 MiB of query text in `PUSH_HELD_BYTES`, not to the push's
+meter. What stays discipline: that the columns of a `fixed` or `page` read are of a size a constant
+bounds (ids, counts, names the store validated when it wrote them), that a charged read's bound and
+its `used` are the bytes its rows and what is made from them hold (the gate checks only that `used`
+is within the bound), that gc, seal, migration and settings run on an unmetered meter whose bound is
+their page and batch sizes, and that what is kept past one statement is charged where it is kept: a
+cache by its own byte budget (`PackCache`), a push's index by admission's figure per object, gc's
+plan by its own budget, and everything else (a splice's gaps, a tree's entries, a list of refs) by
+the request's meter as it grows. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The pack reader charges
 each object's size when it reads the object's header, before it inflates a byte of it, and each
 entry it reads back from the stored pack (its size and its stored length) before it asks for the
@@ -175,7 +192,7 @@ bytes, so a meter with no room refuses a read-back with no stored byte read. The
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Checks`, `format/checked.ts`). Each fetch walk visits a given commit once,
 and the fetch meter bounds the combined work of negotiation and selection. Public methods check their arguments (lengths, counts,
-safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
+safe integers) before any work. *Tests:* the gate's refusals (`gate.test.ts`), "every stored byte a query returns was charged first"
 (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
 (`limits.test.ts`); "charges a read-back before it reads the stored bytes" and "refused at a limit as
 its bytes arrive" (`streamed.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"
@@ -631,7 +648,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Stored pack chunk (`CHUNK_BYTES`) | 256 KiB (Storage, above) |
 | Chunks and resolved objects a repository keeps in memory (`CHUNK_CACHE_BYTES`, `OBJECT_CACHE_BYTES`) | 8 MiB each; an object over 256 KiB is not kept (`CACHED_OBJECT_BYTES`) |
 | Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
-| A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
+| A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges the push's meter nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB: it reserves each query's text from the 2 MiB set aside for it. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
 | Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (the commits and trees of a push of the expressjs/express repository are 9 MiB; past it the check reads them back from the stored pack: at 16 MiB workerd's check took 2.75 s on this Mac against 2.2 s at 64, docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | File API whole-object read (`READ_BYTES`) | 64 MiB, twice the largest file a commit writes (`MAX_FILE_BYTES`, 32 MiB, below the host's `maxFileBytes` if that is larger: a commit refuses a larger file, since it could not be read back), so that the trees on its path and its commit fit beside it while they come to under 32 MiB together |
