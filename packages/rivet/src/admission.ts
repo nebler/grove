@@ -1,12 +1,12 @@
 import { LIMITS } from "grove-artifacts";
-import { Admission, minBudget } from "grove-store";
+import { Admission, type Limits, minBudget } from "grove-store";
 
 export const DEFAULT_REQUEST_MEMORY_MIB = 3072;
 
 export class ConfigError extends Error {}
 
-export function requestMemoryBytes(env: string | undefined): number {
-  const minimum = minBudget(LIMITS);
+export function requestMemoryBytes(env: string | undefined, limits: Limits = LIMITS): number {
+  const minimum = minBudget(limits);
 
   if (env === undefined || env.trim() === "") return DEFAULT_REQUEST_MEMORY_MIB * 2 ** 20;
 
@@ -31,6 +31,6 @@ export function requestMemoryBytes(env: string | undefined): number {
   return bytes;
 }
 
-export function createAdmission(env: string | undefined = process.env.GROVE_REQUEST_MEMORY_MIB): Admission {
-  return new Admission(requestMemoryBytes(env));
+export function createAdmission(env: string | undefined = process.env.GROVE_REQUEST_MEMORY_MIB, limits: Limits = LIMITS): Admission {
+  return new Admission(requestMemoryBytes(env, limits));
 }

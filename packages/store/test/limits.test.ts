@@ -13,6 +13,7 @@ import { diff, log } from "../src/history.js";
 import { READ_BATCH_IDS } from "../src/limits.js";
 import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
+import type { Limits } from "../src/seams.js";
 import { blobEntry, entryHead, ingestBuffer, ofsBytes, pack, varint } from "./packs.js";
 import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
@@ -34,7 +35,7 @@ const post = (service: string, body: Buffer, headers: Record<string, string> = {
 
 const answer = async (repo: Repository, r: Request) => Buffer.from(await (await gitHttp(repo, r, ALL)).response.arrayBuffer()).toString("latin1");
 
-async function countedRepo(limits = LIMITS) {
+async function countedRepo(limits: Limits = LIMITS) {
   const n = { statements: 0 };
   const sql = spied(memorySql(), () => void n.statements++);
   const repo = new Repository(sql, { limits });
@@ -195,6 +196,21 @@ describe("limits charged where bytes are read", () => {
 
     assert.equal(said, `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/bases\n").toString()}0000`);
     assert.deepEqual(await repo.refs(), new Map([["refs/tags/bases", a]]));
+  });
+
+  it("maxPushInflatedBytes replaces a push's 1 GiB: a blob of 2 MiB is refused at 1 MiB over git HTTP and by receive, and lands at 4 MiB and without it", async () => {
+    const blob = pack([blobEntry(Buffer.alloc(2 << 20))]);
+    const oid = hashObject("blob", Buffer.alloc(2 << 20));
+    const command = pkt(`${"0".repeat(40)} ${oid} refs/tags/big\0report-status\n`);
+    const body = Buffer.concat([command, FLUSH, blob]);
+    const small = (await countedRepo({ ...LIMITS, maxPushInflatedBytes: 1 << 20 })).repo;
+    const plain = (await countedRepo()).repo;
+    const larger = (await countedRepo({ ...LIMITS, maxPushInflatedBytes: 4 << 20 })).repo;
+
+    assert.equal(await answer(small, post("git-receive-pack", body)), `${pkt("unpack the request inflates to over 1 MiB\n").toString()}${pkt("ng refs/tags/big the request inflates to over 1 MiB\n").toString()}0000`);
+    assert.equal((await small.receive(blob, [])).unpack, "the request inflates to over 1 MiB");
+    assert.equal(await answer(plain, post("git-receive-pack", body)), `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/big\n").toString()}0000`);
+    assert.equal(await answer(larger, post("git-receive-pack", body)), `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/big\n").toString()}0000`);
   });
 
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {

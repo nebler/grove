@@ -1,9 +1,9 @@
 import type { AddressInfo } from "node:net";
 import { createClient } from "rivetkit/client";
 import { listenFrontDoor } from "./front-door.js";
-import { ConfigError, type Registry, createRegistry } from "./registry.js";
+import { ConfigError, type Registry, createRegistry, limitsFrom, testLimitsLine } from "./registry.js";
 
-export { ConfigError };
+export { ConfigError, testLimitsLine };
 
 export interface Engine {
   endpoint: string;
@@ -18,7 +18,8 @@ export interface Grove {
 }
 
 export async function startGrove(endpoint: string | undefined, port: number, host: string): Promise<Grove> {
-  const registry = createRegistry(process.env.GROVE_REQUEST_MEMORY_MIB, endpoint);
+  const limits = limitsFrom(process.env);
+  const registry = createRegistry(process.env.GROVE_REQUEST_MEMORY_MIB, endpoint, limits);
   const config = registry.parseConfig();
 
   if (config.endpoint === undefined) throw new ConfigError("no Rivet engine to use: set RIVET_ENDPOINT, or run outside production for a local engine");

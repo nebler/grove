@@ -25,7 +25,7 @@ On an Apple M4 Pro shared with other work, with a project of 10,000 files (79 Mi
 ## The Artifacts API on Rivet
 
 Here grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
-An agent's repository can be forked in about 150 ms.
+Forking express took the server 146 ms on 2026-11-22; with 8 forks at once a fork's whole call took 239 ms at the median on 2026-11-23 ([earlier runs](docs/benchmarks.md#earlier-runs)).
 
 - [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
 - [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
@@ -34,25 +34,24 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-Measured on 2026-11-22 at `a6f997d`.
+One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-24T04:25:57Z,
+grove at `95d2feb`. Each part started on a fresh instance.
+Medians; workerd's push is 1 run. Written from the run's `summary.md` by `scripts/bench-page.sh`.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| Actor fork | 146 ms | No equivalent |
-| Clone, awake / asleep | 2.8 s / 9.0 s | 0.63 s |
-| Whole-repository push | 6.5 s | 0.96 s |
-| Fetch of one new commit | 138 ms | 60 ms |
-| Push of one small commit | 118 ms | 69 ms |
+| express: whole-repository push | 2.42 s | 0.98 s |
+| express: clone, awake / after 45 s idle | 0.68 s / 0.98 s | 0.63 s |
+| express: 10 clones at once | 3.80 s | 2.97 s |
+| workerd: push | 17.3 s | 8.7 s |
+| workerd: clone, awake / after 45 s idle | 6.6 s / 7.2 s | 6.4 s |
+| workerd: container anon peak during the push | 967 MiB | 50 MiB |
+| A session's small push, p50 | 240 ms | |
+| Forks a second, 8 at once | 27 | |
 
-VPS, 4 vCPU arm64, 8 GB; expressjs/express, 32,576 objects, 9.9 MiB pack; medians of 5 runs (3 for the clone asleep). [Method, the whole table and a much larger repository](docs/perf.md#the-rerun-2026-11-22-a6f997d).
-
-grove's default limits refuse a repository the size of cloudflare/workerd (94 MiB pack, 175,319 objects). With three limits raised on a test instance, its push took 87 s against git's 8.7 s and its clone 17 s against 6.5 s.
-
-The fork took about 146 ms for those 32,576 objects using Rivet's copy-on-write actor fork, which copies nothing at fork time; the cost moves to the first read through a chain of forks.
-Past 16 levels, a size-capped copy replaces the repository fork.
-
-The process holds about 350 MiB after a whole-repository push (430 MiB on 2026-11-18, when a heap profile was taken); that profile puts grove's own live data at about 10 MiB.
-About 150 MiB is native memory released when the actor sleeps; its allocation site was not identified. [Memory measurements](docs/perf.md#where-the-memory-is-2026-11-18) (also 2026-11-18).
+workerd's figures need three limits raised for a test run. Cloudflare published 27 s for workerd's push, 8 s for its clone and
+a 40 MB memory peak of unpublished scope. [docs/benchmarks.md](docs/benchmarks.md) gives the whole table, how each part started,
+what each figure measures, and the command.
 
 ### Try it
 
@@ -95,13 +94,13 @@ An app's source and deployed release can be remixed or rolled back without a reb
 
 ## What it does not do
 
-A push is capped at 64 MiB and 50,000 objects; a file at 32 MiB. The copy past the fork-depth limit has the push cap.
+By default a push is capped at 64 MiB and 50,000 objects (three variables read at start raise them for benchmarks); a file at 32 MiB. The copy past the fork-depth limit has the push cap.
 Release artifacts are capped at 10 MiB; remixes past the fork-depth limit are refused.
 Release hooks trust their caller. The demo server has no authentication.
 
 No `import()`, REST API, shallow clones, durable events, push protocol v2, Cloudflare folder-entry quotas or per-repository quotas.
 Disconnected listeners miss broadcasts. Fetches reuse pushed deltas; grove computes no new ones.
-There is no comparison with Cloudflare's service; its API shapes and declarations are the reference.
+Cloudflare's service was measured once, on 2026-11-22, from one server ([docs/benchmarks.md](docs/benchmarks.md#earlier-runs)); its API shapes and declarations are the reference for behavior.
 [Unconfirmed behavior](docs/design.md#not-confirmed-against-cloudflare) includes read errors, path handling and size refusals.
 
 Older database layouts have migration limits.

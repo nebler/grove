@@ -3,7 +3,7 @@ import {
   readFile, readLog, readTree, refMoves,
 } from "grove-artifacts";
 import {
-  type Access, Admission, BusyError, type CommitInput, LimitError, type RefMove, Repository, type Sql, gitHttp, worstCase,
+  type Access, Admission, BusyError, type CommitInput, LimitError, type Limits, type RefMove, Repository, type Sql, gitHttp, worstCase,
 } from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
@@ -43,11 +43,11 @@ export interface RepoRequestClient {
   };
 }
 
-function repoOf(c: RepoCtx, admission: Admission): Repository {
+function repoOf(c: RepoCtx, admission: Admission, limits: Limits): Repository {
   if (!c.vars.repo) {
     const log = actorLog(c.key);
 
-    c.vars.repo = new Repository(c.db, { log, limits: LIMITS, hooks: pauseHooks(c.vars, log), admission });
+    c.vars.repo = new Repository(c.db, { log, limits, hooks: pauseHooks(c.vars, log), admission });
   }
 
   return c.vars.repo;
@@ -158,13 +158,13 @@ async function handleGitHttpRequest(
   }
 }
 
-export function repoRequestHandler(admission: Admission) {
-  const fetchBytes = worstCase("fetch", LIMITS);
-  const pushBytes = worstCase("unbundle", LIMITS);
+export function repoRequestHandler(admission: Admission, limits: Limits = LIMITS) {
+  const fetchBytes = worstCase("fetch", limits);
+  const pushBytes = worstCase("unbundle", limits);
   const cloneBytes = fetchBytes + pushBytes;
   const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes));
   const cloneAdmissions: CloneAdmissions = { admission, cloneGate, pushBytes, cloneBytes };
-  const repoFor = (c: RepoCtx) => repoOf(c, admission);
+  const repoFor = (c: RepoCtx) => repoOf(c, admission, limits);
 
   return async (c: RepoCtx, req: Request, client: RepoRequestClient): Promise<Response> => {
     const url = new URL(req.url);
@@ -180,9 +180,9 @@ export function repoRequestHandler(admission: Admission) {
   };
 }
 
-export function repoActor(admission: Admission) {
-  const repoFor = (c: RepoCtx) => repoOf(c, admission);
-  const handleRequest = repoRequestHandler(admission);
+export function repoActor(admission: Admission, limits: Limits = LIMITS) {
+  const repoFor = (c: RepoCtx) => repoOf(c, admission, limits);
+  const handleRequest = repoRequestHandler(admission, limits);
 
   return actor({
     options: { actionTimeout: REPO_ACTION_TIMEOUT_MS },

@@ -404,7 +404,7 @@ export class Repository {
     const admit = entering ? await entering : admitted;
 
     try {
-      return await this.#request(pushMeter(), async (d) => {
+      return await this.#request(pushMeter(this.limits.maxPushInflatedBytes), async (d) => {
         await checkWritable(d);
 
         return receiveBundle(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle);
@@ -414,7 +414,7 @@ export class Repository {
     }
   }
 
-  async receive(pack: Uint8Array | AsyncIterable<Uint8Array>, moves: RefMove[], meter: Meter = pushMeter()): Promise<ReceiveResult> {
+  async receive(pack: Uint8Array | AsyncIterable<Uint8Array>, moves: RefMove[], meter: Meter = pushMeter(this.limits.maxPushInflatedBytes)): Promise<ReceiveResult> {
     checkMoves(moves, this.limits.maxRefBytes);
 
     return this.#request(meter, async (d) => {

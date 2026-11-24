@@ -1,5 +1,7 @@
 # grove against plain git
 
+The current figures, and how to rerun them, are in [docs/benchmarks.md](benchmarks.md); this page is their history.
+
 What grove costs next to plain git on the same machine, and where grove's time goes.
 `scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
 
@@ -1080,14 +1082,14 @@ On the server (from the Mac through dev.sh, as e2e.sh):
 
 ```sh
 GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
-GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh'
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'PERF_REPO=/root/grove-work/express scripts/perf.sh'
 # the phase breakdown: restart grove with the profiler preloaded, then
 GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/profiler.cjs" GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
-GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh profile'
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'PERF_REPO=/root/grove-work/express scripts/perf.sh profile'
 GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh clean'
 # where the memory is: restart grove with memory.cjs preloaded, then
 GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs" GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
-GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'MEM_PUSHES=1 scripts/perf.sh memory'
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'PERF_REPO=/root/grove-work/express MEM_PUSHES=1 scripts/perf.sh memory'
 ```
 
 `perf.sh` writes `runs.tsv` (every run), `table.md` (medians and factors), `notes.txt` and

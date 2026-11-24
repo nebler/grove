@@ -375,7 +375,7 @@ async function* restOf(tail: Uint8Array[], chunks: AsyncIterator<Uint8Array>): A
 }
 
 async function receivePackBody(repo: GitHttpRepository, request: Request, deadline: BodyDeadline): Promise<GitHttpResult> {
-  const meter = pushMeter();
+  const meter = pushMeter(repo.limits.maxPushInflatedBytes);
   const body = new PushBody(request, repo.limits.maxPushBytes, deadline);
   const chunks = body.chunks();
 
