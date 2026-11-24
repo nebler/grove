@@ -246,8 +246,10 @@ store copies nothing a caller hands in, but stores no id and bytes from two read
 commit hashes a file to count it, then hashes it again in the same synchronous step as it compresses
 it to store it, and refuses the commit if the two ids differ (its caller changed the bytes in between);
 a push's piece of body, which the core has just read, is copied whole into the pack's blocks before
-anything awaits (`PackWriter.append` flushes after the copy, or mid-piece only past 40 unstored
-blocks, which only a repack's own entries reach).
+anything awaits (`PackWriter.append` flushes after the copy, in statements of 32 rows, and mid-piece
+only once `UNSTORED_BLOCKS`, 48, whole blocks are unstored: between appends at most 31 whole blocks
+and one partial are, during a push's copy of a 1 MiB piece at most 35 and one partial, so only a
+repack's own entries reach 48).
 
 Every host's `Sql` implementation runs transactions one at a time. Standalone statements wait
 for an open transaction to finish, run atomically, and are seen in the order the caller awaits
