@@ -1,50 +1,74 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import { join, relative } from "node:path";
+import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Allowance, KeptList, KeptMap } from "../src/kept.js";
+import { type Compiled, compiled, each } from "./source-types.js";
 
-const SRC = join(import.meta.dirname, "../src");
-
-const GROWS = /^(?:(?:export )?(?:const|let) |  (?:readonly |static )*)(#?\w+)(?:\??: [^=]+)? = (?:new (?:Map|Set)\b|\[\])/;
+const GROWING = new Set(["Map", "Set", "WeakMap", "WeakSet", "ReadonlyMap", "ReadonlySet"]);
 
 const ALLOWED = {
-  "body.ts#parts": "a request body's pieces, which BodyBytes holds to the byte limit it is made with",
+  "body.ts#parts": "a request body's pieces, which BodyBytes's callers hold to their byte limit before they append",
   "admission.ts#queue": "one waiter for each caller waiting for admission, not data",
   "lock.ts#queue": "one waiter for each caller waiting for the repository's lock, not data",
   "packs.ts#blocks": "at most HELD_BLOCKS blocks of a push, a constant, inside PUSH_HELD_BYTES that admission reserves",
   "storage.ts#rows": "an ObjectBatch's rows, flushed at OBJECT_INSERT_ROWS rows or PUSH_BATCH_BYTES",
   "git-http.ts#NEEDS_MORE": "two error codes, a constant",
   "sql.ts#COMPILED": "one entry for each declared statement, a constant",
+  "statements.ts#SCHEMA_STATEMENTS": "the names of the schema's statements, a constant",
 } satisfies Record<string, string>;
 
-type Source = { path: string; text: string };
+function grows(c: Compiled, t: ts.Type): boolean {
+  if (t.isUnion()) return t.types.some((u) => grows(c, u));
 
-function sources(): Source[] {
-  return readdirSync(SRC, { withFileTypes: true, recursive: true })
-    .filter((e) => e.isFile() && e.name.endsWith(".ts") && e.name !== "kept.ts")
-    .map((e) => ({ path: relative(SRC, join(e.parentPath, e.name)), text: readFileSync(join(e.parentPath, e.name), "utf8") }));
+  return (c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(t.getSymbol()?.name ?? "");
 }
 
-function unkept(files: Source[]): string[] {
-  return files.flatMap((f) => f.text.split("\n").flatMap((line) => {
-    const name = GROWS.exec(line)?.[1];
-    const key = `${f.path}#${name?.replace("#", "")}`;
+function unkept(c: Compiled): string[] {
+  const out: string[] = [];
 
-    return name === undefined || key in ALLOWED ? [] : [key];
-  }));
+  for (const { path, file } of c.files) {
+    if (path === "kept.ts") continue;
+
+    each(file, (n) => {
+      const kept = ts.isPropertyDeclaration(n) || (ts.isVariableDeclaration(n) && ts.isVariableStatement(n.parent.parent) && n.parent.parent.parent === file);
+
+      if (!kept || !ts.isIdentifier(n.name) && !ts.isPrivateIdentifier(n.name)) return;
+
+      const key = `${path}#${n.name.text.replace("#", "")}`;
+
+      if (grows(c, c.checker.getTypeAtLocation(n.name))) out.push(key);
+    });
+  }
+
+  return out;
 }
 
 describe("what the store keeps past a call grows only through a charge", () => {
-  it("no class field or module-level value of the store's source is a Map, a Set or an array but a KeptMap's, a KeptList's or one allowed with its reason", () => {
-    assert.deepEqual(unkept(sources()), []);
+  it("no class field or module-level value of the store's source has the type of a Map, a Set or an array but inside KeptMap and KeptList, or one allowed with its reason", () => {
+    const growing = unkept(compiled());
+
+    assert.deepEqual({ unallowed: growing.filter((k) => !(k in ALLOWED)), allowed: Object.keys(ALLOWED).filter((k) => growing.includes(k)).sort() }, {
+      unallowed: [],
+      allowed: Object.keys(ALLOWED).sort(),
+    });
   });
 
-  it("a planted class field that is a plain Map is found", () => {
-    const planted = { path: "planted.ts", text: "class Cache {\n  readonly #held = new Map<string, Buffer>();\n}\n" };
+  it("planted class fields and module-level values are found by their type, however they are made: Array<string>(), an array assigned in the constructor, a Map a function makes, a nonempty array", () => {
+    const text = [
+      "const makeMap = () => new Map<string, Buffer>();",
+      "export const held = makeMap();",
+      "export const named = [\"a\", \"b\"];",
+      "export class Cache {",
+      "  readonly list = Array<string>();",
+      "  later: string[];",
+      "  constructor() {",
+      "    this.later = [];",
+      "  }",
+      "}",
+    ].join("\n");
 
-    assert.deepEqual(unkept([...sources(), planted]), ["planted.ts#held"]);
+    assert.deepEqual(unkept(compiled([{ path: "planted.ts", text }])).filter((k) => k.startsWith("planted.ts")).sort(), ["planted.ts#held", "planted.ts#later", "planted.ts#list", "planted.ts#named"]);
   });
 });
 
