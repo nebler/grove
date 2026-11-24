@@ -3,11 +3,13 @@ import { randomBytes } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { Session } from "node:inspector/promises";
 import { join } from "node:path";
+import { deflateRawSync, deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
-import type { CommitInput } from "../src/commit.js";
-import { LimitError, ReadOnlyError } from "../src/errors.js";
+import { type CommitInput, checkCommit, staged } from "../src/commit.js";
+import { Admission, commitReservation } from "../src/admission.js";
+import { BusyError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon, hashObject } from "../src/format/addon.js";
-import { TREE_MODE, encodeTree, parseCommit } from "../src/format/objects.js";
+import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
 import { ObjectBatch } from "../src/storage.js";
 import { editTree } from "../src/trees.js";
@@ -15,10 +17,26 @@ import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
+import { entryHead, pack } from "./packs.js";
 import { clonesWhole, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
+
+function adler32(data: Buffer): Buffer {
+  let [a, b] = [1, 0];
+
+  for (const byte of data) {
+    a = (a + byte) % 65521;
+    b = (b + a) % 65521;
+  }
+
+  const out = Buffer.alloc(4);
+
+  out.writeUInt32BE(b * 65536 + a);
+
+  return out;
+}
 
 async function allocating<T>(work: () => Promise<T>): Promise<{ result: T; bytes: number }> {
   const session = new Session();
@@ -470,6 +488,54 @@ describe("writes", () => {
     } finally {
       git.remove();
     }
+  });
+
+  it("a commit on a tip as large as the store takes reads its tree's line alone: 3 files on a 32 MiB tip reserve 67,116,977 bytes and land, no statement returning 64 KiB, and a byte less is busy before a statement runs", async () => {
+    const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+    const statements: number[] = [];
+    const sql = spied(memorySql(), (_q, rows) => void statements.push(rows.reduce((n, r) => n + Object.values(r).reduce((m: number, v) => m + String(v).length, 0), 0)));
+    const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
+    const reserved = commitReservation(checkCommit(staged(small), LIMITS), LIMITS);
+
+    await newRepo(sql);
+    await new Repository(sql, { limits: LIMITS }).commit({ changes: { big: "tip" }, message: randomBytes(24 << 20).toString("base64").slice(0, (32 << 20) - 300) });
+
+    const outcomes = [];
+
+    for (const budget of [reserved, reserved - 1]) {
+      statements.length = 0;
+      outcomes.push(await new Repository(sql, { limits: LIMITS, admission: new Admission(budget, { requestWaitMs: 25 }) }).commit(small).then(() => "landed", (e: Error) => (e instanceof BusyError ? "busy" : e.message)));
+      outcomes.push(statements.length === 0 ? "nothing ran" : Math.max(...statements) < 64 << 10);
+    }
+
+    assert.deepEqual([reserved, outcomes], [67_116_977, ["landed", true, "busy", "nothing ran"]]);
+  });
+
+  it("a pushed tip whose zlib stream pads its first line past the prefix read is read whole within 1 MiB: a small one takes a commit, one of 2 MiB is refused with nothing written", async () => {
+    const tree = encodeTree([]);
+    const person = "t <t@t> 1 +0000";
+
+    const padded = (message: string) => {
+      const body = encodeCommit({ tree: hashObject("tree", tree), parents: [], author: person, committer: person, message });
+      const empty = Buffer.from([0, 0, 0, 0xff, 0xff]);
+      const z = Buffer.concat([Buffer.from([0x78, 0x01]), ...Array.from({ length: 400 }, () => empty), deflateRawSync(body), adler32(body)]);
+
+      return { oid: hashObject("commit", body), entries: [[entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, body.length), z]] };
+    };
+
+    const outcomes = [];
+
+    for (const message of ["small\n", `${"m".repeat(2 << 20)}\n`]) {
+      const writes: string[] = [];
+      const repo = await newRepo(spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q))));
+      const tip = padded(message);
+
+      assert.ok((await repo.receive(pack(tip.entries), [{ name: "refs/heads/main", expect: null, to: tip.oid }])).results.every((r) => r.ok));
+      writes.length = 0;
+      outcomes.push(await repo.commit({ changes: { a: "1" }, message: "on it" }).then(() => "landed", (e: Error) => `${e instanceof LimitError} ${writes.length} writes`));
+    }
+
+    assert.deepEqual(outcomes, ["landed", "true 0 writes"]);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {

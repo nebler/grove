@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, MAX_COMMIT_PATHS, READ_HELD_PER_BYTE, STAGED_FILE_BYTES, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
 import type { CommitSize } from "./commit.js";
 import type { Limits } from "./seams.js";
 
@@ -55,7 +55,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
     case "gc":
       return GC_WALK_BYTES + GC_PLAN_BYTES;
     case "commit":
-      return commitReservation({ declared: limits.maxPushBytes, staging: 0, largest: fileLimit(limits.maxFileBytes), newState: EDIT_BYTES }, limits);
+      return commitReservation({ declared: limits.maxPushBytes, staging: MAX_COMMIT_PATHS * STAGED_FILE_BYTES, largest: fileLimit(limits.maxFileBytes), newState: EDIT_BYTES }, limits);
     case "updateRefs":
       return CHECK_BYTES + limits.maxRefBytes;
     case "clone":
@@ -71,8 +71,12 @@ export function commitReservation(size: CommitSize, limits: Limits): number {
   checkAdmissionLimits(limits);
 
   const largest = Math.min(size.largest, fileLimit(limits.maxFileBytes));
+  const edit = editBudget(size);
+  const tip = READ_HELD_PER_BYTE * TIP_READ_BYTES;
+  const written = edit + Math.max(READ_HELD_PER_BYTE * TREE_READ_BYTES, 2 * PUSH_BATCH_BYTES + compressing(largest));
+  const checked = edit + READ_HELD_PER_BYTE * Math.max(RUN_BYTES, largest, Math.ceil(edit / 4));
 
-  return size.declared + size.staging + Math.max(limits.maxFileBytes, editBudget(size) + PUSH_BATCH_BYTES + compressing(largest));
+  return size.declared + size.staging + Math.max(tip, written, checked);
 }
 
 export function minBudget(limits: Limits): number {

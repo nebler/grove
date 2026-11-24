@@ -1,6 +1,6 @@
-import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
+import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, MAX_COMMIT_PATHS, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
 import { types } from "node:util";
-import { editMeter } from "./meter.js";
+import { editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { addon, checksOf } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
 import type { Tx } from "./db.js";
@@ -54,7 +54,13 @@ export function staged(c: CommitInput): Staged {
   const { branch, expect, message, author, changes } = c;
   const files: StagedFile[] = [];
 
-  for (const path in changes) if (Object.hasOwn(changes, path)) files.push({ path, content: stagedContent(path, changes[path]) });
+  for (const path in changes) {
+    if (!Object.hasOwn(changes, path)) continue;
+
+    if (files.length === MAX_COMMIT_PATHS) throw new LimitError(`a commit changes at most ${MAX_COMMIT_PATHS} paths`);
+
+    files.push({ path, content: stagedContent(path, changes[path]) });
+  }
 
   return { branch, expect, message, author: stagedPerson(author), files };
 }
@@ -176,14 +182,20 @@ const pathsBytes = (files: StagedFile[]) => files.reduce((n, f) => n + EDITED_EN
 const commitBytes = (c: Commit) =>
   46 + 48 * c.parents.length + 8 + Buffer.byteLength(c.author) + 11 + Buffer.byteLength(c.committer) + 1 + Buffer.byteLength(c.message);
 
+async function tipTree(tx: Tx, tip: string): Promise<string> {
+  return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter()), tip)).commit.tree;
+}
+
 async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, budget: number): Promise<string> {
+  const root = current === null ? null : await tipTree(tx, current);
   const edit = editMeter(budget);
-  const reads = tx.metered(edit);
+  const reads = tx.metered(treeReadMeter());
+
   edit.charge("bytes", pathsBytes(c.files));
   checkWritesDoNotOverlapChanges(c.files);
 
   const changes = c.files.map(({ path, content }): [PathKey, Content | null] => [keyOf(path), content]);
-  const edited = await editTree(reads, current ? (await commitAt(tx, current)).commit.tree : null, changes, edit);
+  const edited = await editTree(reads, root, changes, edit);
   const { tree, made } = objectsMade(edited, max, edit);
 
   if (made.size + 1 > maxObjects) throw new LimitError(`the commit makes ${made.size + 1} objects, over the limit of ${maxObjects} objects of a push`);

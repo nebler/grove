@@ -1,4 +1,4 @@
-import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
+import { TIP_READ_BYTES, TREE_READ_BYTES, FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -73,6 +73,10 @@ export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITE
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 
 export const editMeter = (bytes: number) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` });
+
+export const tipReadMeter = () => new Meter({ bytes: TIP_READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the branch's tip is a commit over ${mib(l)} whose tree's line is not where it is read first: it can't be committed on` });
+
+export const treeReadMeter = () => new Meter({ bytes: TREE_READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the trees on the commit's paths come to over ${mib(l)}` });
 
 export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 

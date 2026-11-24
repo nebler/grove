@@ -1,8 +1,8 @@
-import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
+import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES, TIP_LINE_BYTES, TIP_PREFIX_BYTES } from "./limits.js";
 import { tagTarget } from "./format/addon.js";
 import type { ObjectType, WalkBodyType } from "./format/objects.js";
 import { type PackEntry, type StoredObject, TYPE_NUM } from "./format/pack.js";
-import { compress, decompress } from "./format/zlib.js";
+import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
@@ -115,6 +115,14 @@ export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number): Generator
 }
 
 const PARENT_INDEX_ID_COST_BYTES = 100;
+
+const TREE_LINE = /^tree ([0-9a-f]{40})\n/;
+
+function treeLine(z: Buffer): string | null {
+  const prefix = inflatedPrefix(z, TIP_LINE_BYTES);
+
+  return prefix === null ? null : (TREE_LINE.exec(prefix.subarray(0, 46).toString("latin1"))?.[1] ?? null);
+}
 
 const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
 
@@ -619,6 +627,22 @@ export class Db {
       SELECT oid, max(n) AS n FROM line`, oid, most);
 
     return end ?? { oid, n: 0 };
+  }
+
+  async commitTreeFromPrefix(oid: string): Promise<string | null> {
+    const [loose] = await this.#sql.execute<{ type: ObjectType; prefix: string }>("SELECT type, hex(substr(z, 1, ?)) AS prefix FROM objects WHERE oid = ?", TIP_PREFIX_BYTES, oid);
+
+    if (loose) return loose.type === "commit" ? treeLine(Buffer.from(loose.prefix, "hex")) : null;
+
+    const [found] = await this.#candidates([oid], "stored");
+    const packed = found?.type === "commit" ? packedOf(found) : undefined;
+
+    if (!packed) return null;
+
+    const [entry] = await this.#packs.entries([{ ...packed, len: Math.min(packed.len, TIP_PREFIX_BYTES) }]);
+    const head = entry && entryHead(entry);
+
+    return entry && head?.code === TYPE_NUM.commit ? treeLine(entry.subarray(head.payload)) : null;
   }
 
   async hasTrigger(name: string): Promise<boolean> {

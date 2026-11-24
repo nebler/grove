@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_HELD_BYTES, PUSH_OBJECTS_IN_FLIGHT, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
+import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_HELD_BYTES, PUSH_OBJECTS_IN_FLIGHT, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -95,7 +95,7 @@ describe("Admission", () => {
     assert.equal(worstCase("unbundle", PROD_LIMITS), worstCase("push", PROD_LIMITS) + PROD_LIMITS.maxPushBytes);
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
-    assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + PUSH_BATCH_BYTES + (32 << 20) + 2 * ((32 << 20) + 8192 + 2048 + 1 + 13) + CHECK_BYTES);
+    assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + 174_762 * 128 + (64 << 20) + 6 * (32 << 20));
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("unbundle", PROD_LIMITS));
     assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS) + worstCase("fetch", PROD_LIMITS));
@@ -131,24 +131,24 @@ describe("Admission", () => {
       unbundle: 360_170_112,
       fetch: 285_212_672,
       gc: 536_870_912,
-      commit: 243_290_140,
+      commit: 357_913_856,
       updateRefs: 68_157_440,
       clone: 645_382_784,
       minimum: 930_595_456,
     });
   });
 
-  it("a commit reserves what it will do: 3 files 33,554,823 bytes, a commit as large as the limits allow 238,164,408, and a budget a byte short of that admits the first and refuses the second as busy", async () => {
+  it("a commit reserves what it will do: 3 files 67,116,977 bytes, a commit of 64 MiB with a 32 MiB file 330,418,588, and a budget a byte short of that admits the first and refuses the second as busy", async () => {
     const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
     const files = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`f${String(i).padStart(5, "0")}`, "x"]));
     const large = { changes: { ...files, a: Buffer.alloc(32 << 20), b: Buffer.alloc((32 << 20) - 140_003) }, message: "m" };
     const reserved = (c: CommitInput) => commitReservation(checkCommit(staged(c), PROD_LIMITS), PROD_LIMITS);
 
-    assert.deepEqual([reserved(small), reserved(large), worstCase("commit", PROD_LIMITS)], [33_554_823, 238_164_408, 243_290_140]);
+    assert.deepEqual([reserved(small), reserved(large), worstCase("commit", PROD_LIMITS)], [67_116_977, 330_418_588, 357_913_856]);
 
     const outcomes = [];
 
-    for (const budget of [238_164_408, 238_164_407]) {
+    for (const budget of [330_418_588, 330_418_587]) {
       const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission: new Admission(budget, { requestWaitMs: 25 }) });
 
       await repo.init({ defaultBranch: "main" });

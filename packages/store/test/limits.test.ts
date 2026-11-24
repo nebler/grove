@@ -15,7 +15,7 @@ import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import type { Limits } from "../src/seams.js";
 import { blobEntry, entryHead, ingestBuffer, ofsBytes, pack, varint } from "./packs.js";
-import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
+import { author, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
 it("rejects an inline lookup above its batch limit before issuing SQL", () => {
@@ -257,6 +257,17 @@ describe("limits charged where bytes are read", () => {
 
     await repo.commit({ changes, message: "50,000 objects" });
     assert.equal((await repo.metrics()).objects, 50_000);
+  });
+
+  it("a commit's snapshot takes at most 174,762 paths, as many as its edit could charge an entry each: one more is refused before it is admitted or a statement runs, and 100,000 land", async () => {
+    const { repo, n } = await countedRepo();
+    const paths = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`p${i}`, null]));
+
+    n.statements = 0;
+    await assert.rejects(repo.commit({ changes: paths(174_763), message: "too many" }), (e: Error) => e instanceof LimitError && e.message === "a commit changes at most 174762 paths");
+    assert.equal(n.statements, 0);
+    await repo.commit({ changes: { ...paths(99_999), kept: "x" }, message: "100,000" });
+    assert.equal(text(await repo.read("main", "kept")), "x");
   });
 
   it("include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does", async () => {

@@ -37,10 +37,16 @@ export const PUSH_OBJECTS_IN_FLIGHT = 3;
 export const OBJECT_INSERT_ROWS = 200;
 export const EDIT_BYTES = 64 << 20;
 export const STAGED_FILE_BYTES = 128;
+export const TIP_PREFIX_BYTES = 1024;
+export const TIP_LINE_BYTES = 1 << 20;
+export const TIP_READ_BYTES = 1 << 20;
+export const TREE_READ_BYTES = 4 << 20;
+export const READ_HELD_PER_BYTE = 6;
 export const EXISTING_TREE_BYTES = 8 << 20;
 export const EDITED_DIR_BYTES = 384;
 export const EDITED_ENTRY_BYTES = 384;
 export const EDITED_ID_BYTES = 128;
+export const MAX_COMMIT_PATHS = Math.floor(EDIT_BYTES / EDITED_ENTRY_BYTES);
 export const ENCODED_ENTRY_BYTES = 160;
 
 export const READ_BATCH_IDS = 400;

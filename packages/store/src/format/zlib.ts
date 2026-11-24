@@ -1,5 +1,5 @@
 import { ZLIB_CHUNK_BYTES } from "../limits.js";
-import { type ZlibOptions, deflateSync, inflateSync } from "node:zlib";
+import { type ZlibOptions, constants, deflateSync, inflateSync } from "node:zlib";
 
 const FILE_API_DEFLATE_LEVEL = 1;
 
@@ -25,4 +25,14 @@ export function decompress(z: Uint8Array, size: number): Buffer {
   if (data.length !== size) throw new Error(`zlib stream makes ${data.length} bytes, expected ${size}`);
 
   return data;
+}
+
+export function inflatedPrefix(z: Uint8Array, most: number): Buffer | null {
+  try {
+    return inflateSync(z, { finishFlush: constants.Z_SYNC_FLUSH, maxOutputLength: most });
+  } catch (e) {
+    if (e instanceof RangeError) return null;
+
+    throw e;
+  }
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { type CommitInput, checkWritesDoNotOverlapChanges, staged } from "../src/commit.js";
+import { type StagedFile, checkWritesDoNotOverlapChanges } from "../src/commit.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
@@ -10,7 +10,7 @@ import { Git } from "./oracle.js";
 import { memorySql, spied } from "./sqlite.js";
 import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
 
-const filesOf = (changes: CommitInput["changes"]) => staged({ changes, message: "m" }).files;
+const filesOf = (changes: Record<string, string | null>): StagedFile[] => Object.entries(changes).map(([path, text]) => ({ path, content: text === null ? null : { text } }));
 
 describe("Repository: files", () => {
   it("accepts branch names and refuses other full refs for init and commit", async () => {

@@ -723,27 +723,48 @@ one run of entries read (8 MiB) fit, since the walk is closed by then; a file-AP
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.
 
-**A commit's reservation.** `checkCommit` reads the input before admission and returns its declared
-bytes `d` (paths, contents, message and author, as charged against `maxPushBytes`), its largest object
-`o` (its largest file, or the commit it will make: 115 bytes of lines, the message, and the author and
-committer at 26 bytes beside their names and emails), and a bound `n` on the state its paths can make:
-per path of `k` components and `b` bytes, `(k − 1)` directories at 384 + 3 × 128, `(k + 1)` entries at
-384, `7b` and two ids, plus the root. The edit's budget is `E = min(64 MiB, 2 × (n + 8 MiB))`: 8 MiB
-(`EXISTING_TREE_BYTES`) for the entries of the trees on its paths that are already stored, and twice
-the whole because each tree's encoding, charged while it is made, is at most what its entries were
-charged (per entry 160 + 2 × name and its compressed share against 384 + 4 × name), so it at most
-doubles what is held. The commit reserves `d + max(maxFileBytes, E + PUSH_BATCH_BYTES + c(o))`, where
-`c(o) = o + 2 × deflateBound(o)` (with `o` at most the largest file a commit writes). The phases do not
-overlap: first it reads its branch's tip commit (at most `maxFileBytes`, on the request's meter, freed
-once its tree's id is taken); then it edits and writes, holding the edit's state (within `E`), a batch
-under 8 MiB and the one blob or commit being compressed (within `c(o)`; trees are within `E`); then the
-ref move's check runs with `E` as its walk's budget, after the edit's state and the batch are out of
-reach. A commit of 3 one-byte files under Artifacts' limits reserves 33,554,439 bytes (32 MiB and its
-7 bytes: the tip's read dominates), a 10,000-file first tree like `bench:workspace`'s (79.5 MiB declared, its whole edit budget: it needs `maxPushBytes` raised to 128 MiB) 171,420,027, and
-the largest commit those limits allow 243,290,140 (`worstCase("commit")`: 64 MiB of input, the whole
-edit budget and a 32 MiB file). Where `main` reserved 128 MiB for every commit, the 3 GiB default
-budget now holds 96 small commits at once. A commit whose stored trees along its paths come to more
-than its share of `E` is refused: for a small commit about 19,800 existing entries of 10-byte names.
+**A commit's reservation.** `staged` reads the caller's object once, at most 174,762 paths
+(`MAX_COMMIT_PATHS`, as many as the edit's 64 MiB could charge an entry each), 128 bytes each
+(`STAGED_FILE_BYTES`, `s` in all); `checkCommit` then returns from that snapshot its declared bytes
+`d` (paths, contents, message and author, as charged against `maxPushBytes`), its largest object `o`
+(its largest file, or the commit it will make: 115 bytes of lines, the message, and the author and
+committer at 26 bytes beside their names and emails, at most the largest file a commit writes), and a
+bound `n` on the state its paths can make: per path of `k` components and `b` bytes, `(k − 1)`
+directories at 384 + 3 × 128, `(k + 1)` entries at 384, `7b` and two ids, plus the root. The edit's
+budget is `E = min(64 MiB, 2 × (n + 8 MiB))`: 8 MiB (`EXISTING_TREE_BYTES`) for the entries of the
+trees on its paths that are already stored, and twice the whole because each tree's encoding,
+charged while it is made, is at most what its entries were charged (per entry 160 + 2 × name and its
+compressed share against 384 + 4 × name).
+
+A read holds more than the meter charges for it: a loose object comes back as hex (twice its stored
+bytes), is decoded into a buffer (once), inflates into zlib's pieces and then their join (twice its
+size), and is parsed (once); a packed one comes back as its chunks' hex and their buffers and its
+joined entry, then inflates and is parsed. So a read holds at most six times (`READ_HELD_PER_BYTE`)
+what it is charged. The commit's three phases follow one another, each after the last let go of what
+it held, so it reserves `d + s + max(tip, written, checked)`:
+
+- `tip = 6 × 1 MiB`. The branch's tip is read for its tree's line alone: the first 1 KiB
+  (`TIP_PREFIX_BYTES`) of its stored stream, inflated to at most 1 MiB, or its entry's first 1 KiB in
+  its pack (a chunk or two whole, as the reader reads them). Only a tip stored as a delta, or whose
+  stream pads its first line past that, is read whole, on a meter of 1 MiB (`TIP_READ_BYTES`), and
+  refused past it.
+- `written = E + max(6 × 4 MiB, 2 × 8 MiB + c(o))`. The trees on its paths are read on a meter of
+  4 MiB (`TREE_READ_BYTES`) into the edit's state; then it writes, holding a batch under 8 MiB and the
+  copy SQLite binds of it, and the one blob or commit being compressed, `c(o) = o + 2 ×
+  deflateBound(o)` (its bytes, zlib's pieces and their join; trees are compressed within `E`). The
+  quarantine statement's JSON of at most 200 ids is a few KiB.
+- `checked = E + 6 × max(8 MiB, o, E / 4)`. The ref move's check walks within `E`, and reads the
+  commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or one larger object: a special file up
+  to `o`, or a tree, which encodes to at most a quarter of what its entries were charged).
+
+A commit of 3 one-byte files under Artifacts' limits reserves 67,116,977 bytes (the check's reads
+dominate); a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
+`maxPushBytes` raised to 128 MiB), 252,389,217; a commit of 64 MiB with a 32 MiB file among 20,002,
+330,418,588; and the largest commit those limits allow 357,913,856 (`worstCase("commit")`: 64 MiB of
+input, the most paths, the whole edit budget and a 32 MiB file). Where `main` reserved 128 MiB for
+every commit (and counted neither the reads' hex nor the edit), the 3 GiB default budget holds 47
+small commits at once. A commit whose stored trees along its paths come to more than its share of
+`E` is refused: for a small commit about 19,800 existing entries of 10-byte names.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
 nearly one offset per object when a pack consists of deep delta chains. So is the window a fetch's
