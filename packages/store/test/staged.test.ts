@@ -66,14 +66,14 @@ describe("a commit's input, taken at the boundary", () => {
     }
   });
 
-  it("more than 174,762 paths are refused once the keys are listed, before a single value is read", async () => {
+  it("each own key's value is read once, and an inherited key is no path", async () => {
     const repo = await newRepo();
-    const changes: Record<string, string | null> = Object.fromEntries(Array.from({ length: 174_762 }, (_, i) => [`p${i}`, null]));
+    const changes: CommitInput["changes"] = Object.create({ inherited: "no" });
     let read = 0;
 
     Object.defineProperty(changes, "watched", { enumerable: true, get: () => (read++, "x") });
 
-    await assert.rejects(repo.commit({ changes, message: "too many" }), (e: Error) => e instanceof LimitError && e.message === "a commit changes at most 174762 paths");
-    assert.equal(read, 0);
+    await repo.commit({ changes, message: "keys" });
+    assert.deepEqual([read, text(await repo.read("main", "watched")), await repo.read("main", "inherited")], [1, "x", null]);
   });
 });

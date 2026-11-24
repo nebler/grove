@@ -96,7 +96,6 @@ describe("Admission", () => {
     assert.equal(worstCase("unbundle", PROD_LIMITS), worstCase("push", PROD_LIMITS) + PROD_LIMITS.maxPushBytes);
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
-    assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + 174_762 * 128 + (64 << 20) + 6 * (32 << 20));
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("unbundle", PROD_LIMITS));
     assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS) + worstCase("fetch", PROD_LIMITS));
@@ -123,7 +122,6 @@ describe("Admission", () => {
       unbundle: worstCase("unbundle", PROD_LIMITS),
       fetch: worstCase("fetch", PROD_LIMITS),
       gc: worstCase("gc", PROD_LIMITS),
-      commit: worstCase("commit", PROD_LIMITS),
       updateRefs: worstCase("updateRefs", PROD_LIMITS),
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
@@ -132,7 +130,6 @@ describe("Admission", () => {
       unbundle: 360_170_112,
       fetch: 285_212_672,
       gc: 536_870_912,
-      commit: 357_913_856,
       updateRefs: 68_157_440,
       clone: 645_382_784,
       minimum: 930_595_456,
@@ -145,7 +142,7 @@ describe("Admission", () => {
     const large = { changes: { ...files, a: Buffer.alloc(32 << 20), b: Buffer.alloc((32 << 20) - 140_003) }, message: "m" };
     const reserved = (c: CommitInput) => commitReservation(checkCommit(staged(c), PROD_LIMITS), PROD_LIMITS);
 
-    assert.deepEqual([reserved(small), reserved(large), worstCase("commit", PROD_LIMITS)], [67_116_977, 330_418_588, 357_913_856]);
+    assert.deepEqual([reserved(small), reserved(large)], [67_116_977, 330_418_588]);
 
     const outcomes = [];
 

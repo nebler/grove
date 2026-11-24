@@ -40,7 +40,11 @@ const isNew = (e: RawEntry | NewFile): e is NewFile => "content" in e;
 async function openDir(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
   edit.charge("bytes", EDITED_DIR_BYTES);
 
-  return { entries: oid === null ? new Map() : await readTree(d, oid, edit) };
+  if (oid === null) return { entries: new Map() };
+
+  d.meter.reserve("bytes", (await d.sizeOf(oid)) ?? 0).settle(0);
+
+  return { entries: await readTree(d, oid, edit) };
 }
 
 function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir, edit: Meter) {
@@ -185,7 +189,21 @@ export function objectsMade(root: Dir, max: number, edit: Meter): Made {
     for (const e of dir.entries.values()) if (!isDir(e) && isNew(e)) add(e.oid);
   }
 
+  edit.reserve("bytes", writingBytes(root, made.size)).settle(0);
+
   return { tree: ids.get(root) ?? "", made };
+}
+
+function writingBytes(root: Dir, made: number): number {
+  let most = 0;
+  let dirs = 0;
+
+  for (const dir of below(root)) {
+    dirs++;
+    most = Math.max(most, encodingBytes(dir) + 2 * deflateBound(encodedAtMost(dir)));
+  }
+
+  return EDITED_ID_BYTES * (dirs + made) + most;
 }
 
 export async function writeTree(batch: ObjectBatch, root: Dir, max: number, edit: Meter): Promise<void> {

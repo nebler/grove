@@ -1,7 +1,6 @@
-import { MAX_COMMIT_PATHS } from "./limits.js";
 import { types } from "node:util";
 import type { Person } from "./commit.js";
-import { InputError, LimitError } from "./errors.js";
+import { InputError } from "./errors.js";
 
 export type Content = { text: string } | { bytes: Uint8Array; length: number };
 
@@ -81,11 +80,7 @@ function stagedExpect(expect: unknown): string | null | undefined {
 function stagedFiles(changes: unknown): StagedFile[] {
   if (typeof changes !== "object" || changes === null) throw new InputError("a commit's changes are an object of paths");
 
-  const paths = Object.keys(changes);
-
-  if (paths.length > MAX_COMMIT_PATHS) throw new LimitError(`a commit changes at most ${MAX_COMMIT_PATHS} paths`);
-
-  return paths.map((path) => ({ path, content: stagedContent(path, field(changes, path)) }));
+  return Object.keys(changes).map((path) => ({ path, content: stagedContent(path, field(changes, path)) }));
 }
 
 export function staged(c: unknown): Staged {

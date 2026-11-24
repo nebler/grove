@@ -1,10 +1,10 @@
-import { BASE_BYTES, CHECK_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, MAX_COMMIT_PATHS, READ_HELD_PER_BYTE, STAGED_FILE_BYTES, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
 import type { CommitSize } from "./commit.js";
 import type { Limits } from "./seams.js";
 
 export type Release = () => void;
 
-export type AdmissionKind = "push" | "unbundle" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
+export type AdmissionKind = "push" | "unbundle" | "fetch" | "gc" | "updateRefs" | "clone";
 
 export interface AdmissionOptions {
   requestWaitMs?: number;
@@ -54,8 +54,6 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
       return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":
       return GC_WALK_BYTES + GC_PLAN_BYTES;
-    case "commit":
-      return commitReservation({ declared: limits.maxPushBytes, staging: MAX_COMMIT_PATHS * STAGED_FILE_BYTES, largest: fileLimit(limits.maxFileBytes), newState: EDIT_BYTES }, limits);
     case "updateRefs":
       return CHECK_BYTES + limits.maxRefBytes;
     case "clone":
@@ -63,21 +61,37 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
   }
 }
 
-export const editBudget = (size: CommitSize) => Math.min(EDIT_BYTES, 2 * (size.newState + EXISTING_TREE_BYTES));
+export interface Tier {
+  first: boolean;
+  edit: number;
+  treeBytes: number;
+  tipBytes: number;
+}
 
 const compressing = (bytes: number) => bytes + 2 * deflateBound(bytes);
 
-export function commitReservation(size: CommitSize, limits: Limits): number {
+export function commitTiers(size: CommitSize, limits: Limits): [Tier, Tier] {
+  const trees = Math.min(PUSH_BYTES, size.trees * limits.maxFileBytes);
+
+  return [
+    { first: true, edit: Math.min(EDIT_BYTES, 2 * (size.newState + EXISTING_TREE_BYTES)), treeBytes: TREE_READ_BYTES, tipBytes: TIP_READ_BYTES },
+    { first: false, edit: 2 * (size.newState + DEFAULT_METER_ITEMS * EDITED_ENTRY_BYTES + 4 * trees), treeBytes: trees, tipBytes: limits.maxFileBytes },
+  ];
+}
+
+export function tierReservation(size: CommitSize, limits: Limits, tier: Tier): number {
   checkAdmissionLimits(limits);
 
-  const largest = Math.min(size.largest, fileLimit(limits.maxFileBytes));
-  const edit = editBudget(size);
-  const tip = READ_HELD_PER_BYTE * TIP_READ_BYTES;
-  const written = edit + Math.max(READ_HELD_PER_BYTE * TREE_READ_BYTES, 2 * PUSH_BATCH_BYTES + compressing(largest));
-  const checked = edit + READ_HELD_PER_BYTE * Math.max(RUN_BYTES, largest, Math.ceil(edit / 4));
+  const maxFile = fileLimit(limits.maxFileBytes);
+  const largest = Math.min(size.largest, maxFile);
+  const tip = READ_HELD_PER_BYTE * Math.min(tier.tipBytes, limits.maxFileBytes);
+  const written = tier.edit + Math.max(READ_HELD_PER_BYTE * Math.min(tier.treeBytes, limits.maxFileBytes), 2 * PUSH_BATCH_BYTES + compressing(largest));
+  const checked = tier.edit + READ_HELD_PER_BYTE * Math.max(RUN_BYTES, largest, Math.min(Math.ceil(tier.edit / 4), maxFile));
 
   return size.declared + size.staging + Math.max(tip, written, checked);
 }
+
+export const commitReservation = (size: CommitSize, limits: Limits) => tierReservation(size, limits, commitTiers(size, limits)[0]);
 
 export function minBudget(limits: Limits): number {
   return worstCase("clone", limits) + worstCase("fetch", limits);

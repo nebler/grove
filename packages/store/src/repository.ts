@@ -1,7 +1,7 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
-import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, commitReservation, editBudget, worstCase } from "./admission.js";
-import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
-import { staged } from "./staged.js";
+import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, commitTiers, tierReservation, worstCase } from "./admission.js";
+import { type CommitInput, type CommitSize, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { type Staged, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
 import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
@@ -105,15 +105,15 @@ export class Repository {
     this.admission = opts.admission;
   }
 
-  #enter(kind: AdmissionKind, wait: "request" | "clone" = "request", bytes?: number): Promise<Release> | undefined {
+  #enter(kind: AdmissionKind | "commit", wait: "request" | "clone" = "request", bytes?: number, busy?: string): Promise<Release> | undefined {
     const admission = this.admission;
 
     if (!admission) return undefined;
 
     const waitMs = wait === "clone" ? admission.cloneWaitMs : admission.requestWaitMs;
 
-    return admission.enter(bytes ?? worstCase(kind, this.limits), waitMs).then((release) => {
-      if (release === null) throw new BusyError();
+    return admission.enter(bytes ?? (kind === "commit" ? 0 : worstCase(kind, this.limits)), waitMs).then((release) => {
+      if (release === null) throw new BusyError(busy);
 
       return release;
     });
@@ -250,7 +250,20 @@ export class Repository {
     if (c.branch !== undefined) checkRef(c.branch);
 
     const size = checkCommit(c, this.limits);
-    const entering = this.#enter("commit", "request", this.admission && commitReservation(size, this.limits));
+    const [first, second] = commitTiers(size, this.limits);
+
+    try {
+      return await this.#committed(c, size, first);
+    } catch (e) {
+      if (!(e instanceof OverTierOne)) throw e;
+    }
+
+    return this.#committed(c, size, second);
+  }
+
+  async #committed(c: Staged, size: CommitSize, tier: Tier): Promise<{ commit: string; moved: RefChange }> {
+    const reserved = this.admission && tierReservation(size, this.limits, tier);
+    const entering = this.#enter("commit", "request", reserved, tier.first ? undefined : `the trees on this commit's paths need ${reserved} bytes of the memory budget: try again`);
     const admit = entering && await entering;
 
     try {
@@ -263,7 +276,7 @@ export class Repository {
 
         const branch = branchRef(c.branch ?? defaultBranch);
 
-        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, editBudget(size)));
+        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, tier));
 
         if ("refused" in written) throw new InputError(written.refused);
 

@@ -1,4 +1,4 @@
-import { TIP_READ_BYTES, TREE_READ_BYTES, FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
+import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -22,14 +22,17 @@ export class Meter {
   readonly #left: Allowance;
   readonly #say: Record<Counter, (limit: number) => string>;
 
-  constructor(allowance: Allowance, say: Partial<Record<Counter, (limit: number) => string>> = {}) {
+  readonly #refusal: new (message: string) => LimitError;
+
+  constructor(allowance: Allowance, say: Partial<Record<Counter, (limit: number) => string>> = {}, refusal: new (message: string) => LimitError = LimitError) {
     this.#limit = { ...allowance };
     this.#left = { ...allowance };
     this.#say = { ...SAY, ...say };
+    this.#refusal = refusal;
   }
 
   charge(c: Counter, n: number): void {
-    if (!this.take(c, n)) throw new LimitError(this.#say[c](this.#limit[c]));
+    if (!this.take(c, n)) throw new this.#refusal(this.#say[c](this.#limit[c]));
   }
 
   take(c: Counter, n: number): boolean {
@@ -72,11 +75,13 @@ export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITE
 
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 
-export const editMeter = (bytes: number) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` });
+type Refusal = new (message: string) => LimitError;
 
-export const tipReadMeter = () => new Meter({ bytes: TIP_READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the branch's tip is a commit over ${mib(l)} whose tree's line is not where it is read first: it can't be committed on` });
+export const editMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` }, refusal);
 
-export const treeReadMeter = () => new Meter({ bytes: TREE_READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the trees on the commit's paths come to over ${mib(l)}` });
+export const tipReadMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the branch's tip is a commit over ${mib(l)} whose tree's line is not where it is read first: it can't be committed on` }, refusal);
+
+export const treeReadMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the trees on the commit's paths come to over ${mib(l)}` }, refusal);
 
 export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 

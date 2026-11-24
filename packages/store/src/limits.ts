@@ -46,7 +46,6 @@ export const EXISTING_TREE_BYTES = 8 << 20;
 export const EDITED_DIR_BYTES = 384;
 export const EDITED_ENTRY_BYTES = 384;
 export const EDITED_ID_BYTES = 128;
-export const MAX_COMMIT_PATHS = Math.floor(EDIT_BYTES / EDITED_ENTRY_BYTES);
 export const ENCODED_ENTRY_BYTES = 160;
 
 export const READ_BATCH_IDS = 400;

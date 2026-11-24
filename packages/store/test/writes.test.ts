@@ -440,19 +440,22 @@ describe("writes", () => {
     assert.deepEqual(statements, []);
   });
 
-  it("a commit whose edited directories come to over 64 MiB is refused before a row is written: 50 paths 2,000 directories deep are, 10 land", async () => {
+  it("a commit of 50 paths 2,000 directories deep, which main accepts, lands in tier two; under a 3 GiB budget it is busy before a row is written", async () => {
     const writes: string[] = [];
     const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
-    const repo = await newRepo(sql);
-    const deep = (paths: number) => Object.fromEntries(Array.from({ length: paths }, (_, i) => [`p${i}/${"a/".repeat(1999)}f`, "x"]));
+    const deep = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${i}/${"a/".repeat(1999)}f`, "x"]));
+    const limits = { maxPushBytes: 64 << 20, maxObjects: 200_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+    const budgeted = new Repository(sql, { limits, admission: new Admission(3 * 2 ** 30, { requestWaitMs: 25 }) });
 
+    await budgeted.init({ defaultBranch: "main" });
     writes.length = 0;
-    await assert.rejects(repo.commit({ changes: deep(50), message: "deep" }), (e: Error) => e instanceof LimitError && /edited trees/.test(e.message));
+    await assert.rejects(budgeted.commit({ changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees on this commit's paths need/.test(e.message));
     assert.deepEqual(writes, []);
 
-    const { commit } = await repo.commit({ changes: deep(10), message: "deep" });
+    const repo = new Repository(sql, { limits });
+    const { commit } = await repo.commit({ changes: deep, message: "deep" });
 
-    assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p9/${"a/".repeat(1999)}f`))], [commit, "x"]);
+    assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p49/${"a/".repeat(1999)}f`))], [commit, "x"]);
   });
 
   it("an object of 8 MiB or more is inserted as soon as it is put, so nothing is held beside it while the next is compressed", async () => {
@@ -517,7 +520,7 @@ describe("writes", () => {
     assert.deepEqual([reserved, outcomes], [67_116_977, ["landed", true, "busy", "nothing ran"]]);
   });
 
-  it("a pushed tip whose zlib stream pads its first line past the prefix read is read whole within 1 MiB: a small one takes a commit, one of 2 MiB is refused with nothing written", async () => {
+  it("a pushed tip whose zlib stream pads its first line past the prefix read is read whole: a small one in tier one, one of 2 MiB, past tier one's 1 MiB, in tier two", async () => {
     const tree = encodeTree([]);
     const person = "t <t@t> 1 +0000";
 
@@ -538,10 +541,12 @@ describe("writes", () => {
 
       assert.ok((await repo.receive(pack(tip.entries), [{ name: "refs/heads/main", expect: null, to: tip.oid }])).results.every((r) => r.ok));
       writes.length = 0;
-      outcomes.push(await repo.commit({ changes: { a: "1" }, message: "on it" }).then(() => "landed", (e: Error) => `${e instanceof LimitError} ${writes.length} writes`));
+      const { commit } = await repo.commit({ changes: { a: "1" }, message: "on it" });
+
+      outcomes.push((await repo.readCommit(commit))?.parents);
     }
 
-    assert.deepEqual(outcomes, ["landed", "true 0 writes"]);
+    assert.deepEqual(outcomes.map((p) => p?.length), [1, 1]);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {

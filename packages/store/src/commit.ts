@@ -2,6 +2,7 @@ import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, MAX_PATH_BYTES, 
 import { editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { addon, checksOf } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
+import type { Tier } from "./admission.js";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
@@ -63,9 +64,12 @@ export function checkWritesDoNotOverlapChanges(files: StagedFile[]): void {
   }
 }
 
+export class OverTierOne extends LimitError {}
+
 export interface CommitSize {
   declared: number;
   staging: number;
+  trees: number;
   largest: number;
   newState: number;
 }
@@ -73,10 +77,16 @@ export interface CommitSize {
 const PATH_ID_BYTES = 2 * EDITED_ID_BYTES;
 const DIRECTORY_BYTES = EDITED_DIR_BYTES + 3 * EDITED_ID_BYTES;
 
-function newStateOf(path: string): number {
+function directoriesOf(path: string): number {
   let directories = 0;
 
   for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) directories++;
+
+  return directories;
+}
+
+function newStateOf(path: string): number {
+  const directories = directoriesOf(path);
 
   return directories * DIRECTORY_BYTES + (directories + 2) * EDITED_ENTRY_BYTES + 7 * Buffer.byteLength(path) + PATH_ID_BYTES;
 }
@@ -98,6 +108,7 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
   let declared = 0;
   let largest = 0;
   let newState = DIRECTORY_BYTES;
+  let trees = 1;
   const maxFile = fileLimit(limits.maxFileBytes);
 
   const hold = (bytes: number) => {
@@ -123,6 +134,7 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
 
     holdText(path);
     newState += newStateOf(path);
+    trees += directoriesOf(path);
 
     const size = sizeOf(content, maxFile);
 
@@ -132,7 +144,7 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
     largest = Math.max(largest, size);
   }
 
-  return { declared, staging: c.files.length * STAGED_FILE_BYTES, largest: Math.max(largest, commitAtMost(c)), newState };
+  return { declared, staging: c.files.length * STAGED_FILE_BYTES, trees, largest: Math.max(largest, commitAtMost(c)), newState };
 }
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };
@@ -142,14 +154,16 @@ const pathsBytes = (files: StagedFile[]) => files.reduce((n, f) => n + EDITED_EN
 const commitBytes = (c: Commit) =>
   46 + 48 * c.parents.length + 8 + Buffer.byteLength(c.author) + 11 + Buffer.byteLength(c.committer) + 1 + Buffer.byteLength(c.message);
 
-async function tipTree(tx: Tx, tip: string): Promise<string> {
-  return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter()), tip)).commit.tree;
+const refusalOf = (tier: Tier) => (tier.first ? OverTierOne : LimitError);
+
+async function tipTree(tx: Tx, tip: string, tier: Tier): Promise<string> {
+  return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter(tier.tipBytes, refusalOf(tier))), tip)).commit.tree;
 }
 
-async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, budget: number): Promise<string> {
-  const root = current === null ? null : await tipTree(tx, current);
-  const edit = editMeter(budget);
-  const reads = tx.metered(treeReadMeter());
+async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, tier: Tier): Promise<string> {
+  const root = current === null ? null : await tipTree(tx, current, tier);
+  const edit = editMeter(tier.edit, refusalOf(tier));
+  const reads = tx.metered(treeReadMeter(tier.treeBytes, refusalOf(tier)));
 
   edit.charge("bytes", pathsBytes(c.files));
   checkWritesDoNotOverlapChanges(c.files);
@@ -186,13 +200,13 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
   return oid;
 }
 
-export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, budget: number): Promise<Written> {
+export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, tier: Tier): Promise<Written> {
   const current = await tx.ref(branch);
 
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
-  const oid = await stored(tx, current, c, max, maxObjects, budget);
-  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], undefined, rustChecks(checksOf(addon), undefined, budget));
+  const oid = await stored(tx, current, c, max, maxObjects, tier);
+  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], undefined, rustChecks(checksOf(addon), undefined, tier.edit));
 
   if (result?.ok) return { commit: oid, moved: result.change };
 

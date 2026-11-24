@@ -259,14 +259,10 @@ describe("limits charged where bytes are read", () => {
     assert.equal((await repo.metrics()).objects, 50_000);
   });
 
-  it("a commit's snapshot takes at most 174,762 paths, as many as its edit could charge an entry each: one more is refused before it is admitted or a statement runs, and 100,000 land", async () => {
-    const { repo, n } = await countedRepo();
-    const paths = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`p${i}`, null]));
+  it("a commit of 200,000 deletions, which main accepts, lands", async () => {
+    const repo = await newRepo();
 
-    n.statements = 0;
-    await assert.rejects(repo.commit({ changes: paths(174_763), message: "too many" }), (e: Error) => e instanceof LimitError && e.message === "a commit changes at most 174762 paths");
-    assert.equal(n.statements, 0);
-    await repo.commit({ changes: { ...paths(99_999), kept: "x" }, message: "100,000" });
+    await repo.commit({ changes: { ...Object.fromEntries(Array.from({ length: 199_999 }, (_, i) => [`p${i}`, null])), kept: "x" }, message: "200,000" });
     assert.equal(text(await repo.read("main", "kept")), "x");
   });
 

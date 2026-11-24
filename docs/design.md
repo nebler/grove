@@ -577,7 +577,8 @@ the list of its paths 384 and three times each path, the trees it reads along it
 inflate, and each tree it encodes while it makes it (160 bytes and twice the name an entry for the
 encoder's output, order and keys, and twice zlib's `deflateBound` for its compressed pieces and their
 join). The largest commit a push's 50,000 objects allow, 49,898 files in 100 directories, peaked at
-51.4 MiB of its 64; 50 paths each 2,000 directories deep are refused before a row is written. A repository name: a
+51.4 MiB of its 64 in tier one; 50 paths each 2,000 directories deep land in tier two, as on `main`,
+and under a 3 GiB budget are busy before a row is written ("A commit's reservation", below). A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63, and never ending in `.git` (which
 would produce `.git.git` remotes). Token lifetimes: 60 s to a year; expired and revoked tokens stay
 for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Commit inputs accept
@@ -728,50 +729,67 @@ later requests from overtaking `gc`.
 
 **A commit's reservation.** Before admission a commit does only this: `staged` lists its changes'
 own keys once (the engine builds that list whole, for an object as for a `Proxy`'s `ownKeys`, as
-long as the caller's object already is: no JavaScript call lists keys lazily) and refuses past
-174,762 before it reads a value, then reads each value once into the snapshot, and `checkCommit`
-walks the snapshot. It reads at most 174,762 paths
-(`MAX_COMMIT_PATHS`, as many as the edit's 64 MiB could charge an entry each), 128 bytes each
-(`STAGED_FILE_BYTES`, `s` in all); `checkCommit` then returns from that snapshot its declared bytes
-`d` (paths, contents, message and author, as charged against `maxPushBytes`), its largest object `o`
-(its largest file, or the commit it will make: 115 bytes of lines, the message, and the author and
-committer at 26 bytes beside their names and emails, at most the largest file a commit writes), and a
-bound `n` on the state its paths can make: per path of `k` components and `b` bytes, `(k − 1)`
-directories at 384 + 3 × 128, `(k + 1)` entries at 384, `7b` and two ids, plus the root. The edit's
-budget is `E = min(64 MiB, 2 × (n + 8 MiB))`: 8 MiB (`EXISTING_TREE_BYTES`) for the entries of the
-trees on its paths that are already stored, and twice the whole because each tree's encoding,
-charged while it is made, is at most what its entries were charged (per entry 160 + 2 × name and its
-compressed share against 384 + 4 × name).
+long as the caller's object already is: no JavaScript call lists keys lazily) and reads each value
+once into the snapshot, 128 bytes a path (`STAGED_FILE_BYTES`, `s` in all), and `checkCommit` walks
+the snapshot. From it `checkCommit` returns its declared bytes `d` (paths, contents, message and
+author, as charged against `maxPushBytes`), its largest object `o` (its largest file, or the commit it
+will make: 115 bytes of lines, the message, and the author and committer at 26 bytes beside their
+names and emails, at most the largest file a commit writes), the directories its paths name `t` (the
+root and each path's, at most the trees it can read), and a bound `n` on the state its paths can make:
+per path of `k` components and `b` bytes, `(k − 1)` directories at 384 + 3 × 128, `(k + 1)` entries
+at 384, `7b` and two ids, plus the root.
 
 A read holds more than the meter charges for it: a loose object comes back as hex (twice its stored
 bytes), is decoded into a buffer (once), inflates into zlib's pieces and then their join (twice its
 size), and is parsed (once); a packed one comes back as its chunks' hex and their buffers and its
 joined entry, then inflates and is parsed. So a read holds at most six times (`READ_HELD_PER_BYTE`)
-what it is charged. The commit's three phases follow one another, each after the last let go of what
-it held, so it reserves `d + s + max(tip, written, checked)`:
+what it is charged.
 
-- `tip = 6 × 1 MiB`. The branch's tip is read for its tree's line alone: the first 1 KiB
-  (`TIP_PREFIX_BYTES`) of its stored stream, inflated to at most 1 MiB, or its entry's first 1 KiB in
-  its pack (a chunk or two whole, as the reader reads them). Only a tip stored as a delta, or whose
-  stream pads its first line past that, is read whole, on a meter of 1 MiB (`TIP_READ_BYTES`), and
-  refused past it.
-- `written = E + max(6 × 4 MiB, 2 × 8 MiB + c(o))`. The trees on its paths are read on a meter of
-  4 MiB (`TREE_READ_BYTES`) into the edit's state; then it writes, holding a batch under 8 MiB and the
-  copy SQLite binds of it, and the one blob or commit being compressed, `c(o) = o + 2 ×
-  deflateBound(o)` (its bytes, zlib's pieces and their join; trees are compressed within `E`). The
-  quarantine statement's JSON of at most 200 ids is a few KiB.
-- `checked = E + 6 × max(8 MiB, o, E / 4)`. The ref move's check walks within `E`, and reads the
-  commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or one larger object: a special file up
-  to `o`, or a tree, which encodes to at most a quarter of what its entries were charged).
+A commit runs in one of two tiers, each a reservation and the meters it was sized from. A tier's
+three phases follow one another, each after the last let go of what it held, so it reserves
+`d + s + max(tip, written, checked)` with, for its edit's budget `E`, its trees' meter `T` and its
+tip's meter `P`:
 
-A commit of 3 one-byte files under Artifacts' limits reserves 67,116,977 bytes (the check's reads
-dominate); a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
+- `tip = 6 × min(P, maxFileBytes)`. The branch's tip is read for its tree's line alone: the first
+  1 KiB (`TIP_PREFIX_BYTES`) of its stored stream, inflated to at most 1 MiB, or its entry's first
+  1 KiB in its pack. Only a tip stored as a delta, or whose stream pads its first line past that, is
+  read whole, on the meter `P`.
+- `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
+  one at a time on the meter `T`, each charged its stored size from its lookup before its body is
+  read, into the edit's state; then it writes, holding a batch under 8 MiB and the copy SQLite binds
+  of it, and the one blob or commit being compressed, `c(o) = o + 2 × deflateBound(o)` (its bytes,
+  zlib's pieces and their join; trees are compressed within `E`, and the room writing needs is
+  checked before a row is written). The quarantine statement's JSON of at most 200 ids is a few KiB.
+- `checked = E + 6 × max(8 MiB, o, min(E / 4, the largest file a commit writes))`. The ref move's
+  check walks within `E`, and reads the commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or
+  one larger object: a special file up to `o`, or a tree, which encodes to at most a quarter of what
+  its entries were charged and to no more than a commit writes).
+
+Tier one is the small one: `E = min(64 MiB, 2 × (n + 8 MiB))` (8 MiB, `EXISTING_TREE_BYTES`, for
+the entries of the trees on its paths that are already stored, and twice the whole because each
+tree's encoding, charged while it is made, is at most what its entries were charged: per entry 160 +
+2 × name and its compressed share against 384 + 4 × name), `T = 4 MiB` (`TREE_READ_BYTES`) and
+`P = 1 MiB` (`TIP_READ_BYTES`). Tier two is what the store's own limits let a commit read and hold,
+main's: the request's 262,144 items for the trees' entries, at most a file's size (`maxFileBytes`)
+for each tree and for the tip, and the request's 1 GiB in all: `T = min(1 GiB, t × maxFileBytes)`,
+`E = 2 × (n + 262,144 × 384 + 4 × T)`, `P = maxFileBytes`. A commit enters tier one; if one of
+tier one's meters refuses (a tree on its paths, its tip or its edit does not fit), it has written
+nothing, since writing begins only once its room is known, and it leaves admission and enters it
+again once, with tier two's reservation, and runs from the start, as a push's retry starts over. No
+reservation is held while another is waited for, so nothing waits in a cycle. If tier two does not
+fit the budget the commit is busy, with a message that names what its trees need. Tier two refuses
+only by main's limits and the two this work added (the object limit and the 32 MiB file).
+
+Under Artifacts' limits a commit of 3 one-byte files reserves 67,116,977 bytes in tier one (the
+check's reads dominate); a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
 `maxPushBytes` raised to 128 MiB), 252,389,217; a commit of 64 MiB with a 32 MiB file among 20,002,
-330,418,588; and the largest commit those limits allow 357,913,856 (`worstCase("commit")`: 64 MiB of
-input, the most paths, the whole edit budget and a 32 MiB file). Where `main` reserved 128 MiB for
+330,418,588. A root tree holds a one-file commit in tier one up to 24,673 names of 10 bytes; past it,
+the commit's tier two reserves 671,092,376 bytes (`T` = 32 MiB, one tree). On a root tree of 200,000
+such names (7.6 MB), the commit's process held at most 211 to 223 MB above what it held before (three
+runs, heap and external memory sampled at every statement and every charge, garbage included): a
+third of that bound, which also covers the larger trees main accepts. Where `main` reserved 128 MiB for
 every commit (and counted neither the reads' hex nor the edit), the 3 GiB default budget holds 47
-small commits at once. A commit whose stored trees along its paths come to more than its share of
-`E` is refused: for a small commit about 19,800 existing entries of 10-byte names.
+small commits at once, and 4 in tier two.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
 nearly one offset per object when a pack consists of deep delta chains. So is the window a fetch's
