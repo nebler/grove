@@ -266,11 +266,11 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   The engine inherits the container's environment; neither the grove library nor a self-hosted
   engine (`SELFHOST=1`) is changed by it. The block cache is shared by every database of the
   engine's process and keeps entries across an actor's sleep, so it fills with what was written and
-  read: after three workerd-sized pushes the engine held 805–811 MiB of anonymous memory with the
-  defaults and 192 MiB with the cap alone, and push and clone times showed no clearly resolved cost
-  for that workload (docs/perf.md). The unflushed memtable budget (1 GiB) is left as it is: capped
-  alone at 64 MiB it changed neither the engine's peak nor what it kept, and SlateDB pauses writes
-  while unflushed bytes exceed it. `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's default
+  read: after three workerd-sized pushes, two default instances held 805–811 MiB of engine anonymous
+  memory and one instance with the block cap alone held 192 MiB; its three push and three clone times
+  showed no clearly resolved cost for that workload (docs/perf.md). The unflushed memtable budget
+  remains at 1 GiB: one instance with it capped alone at 64 MiB showed no reduction in engine peak or
+  retained anon for this workload, and SlateDB pauses writes while unflushed bytes exceed it. `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's default
   (`bench-server.sh` passes it on to the server).
 - `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across
   its JavaScript and native layers.
