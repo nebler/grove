@@ -8,7 +8,8 @@ case "${1:-}" in
     echo "$USAGE"
     echo "restarts grove on the server as GROVE_CONTAINER from this checkout synced into GROVE_DIR, with the test limits workerd needs, then runs scripts/bench.sh there"
     echo "the run creates, replaces and owns that container and that directory: name ones nothing else uses; the main instance's (grove, /root/grove) are refused"
-    echo "before each part bench.sh stops the container, empties its data (GROVE_DIR/data) and starts it again, so each part's figures are its own"
+    echo "before each part bench.sh stops the container, empties its data from a throwaway container that shares its volumes, and starts it again,"
+    echo "so each part's figures are its own"
     echo "the restart also runs throwaway --rm build and install containers, may pull rust:1.99.1-slim-bookworm and node:22-bookworm-slim, and keeps"
     echo "the cargo registry, target, node_modules and data inside GROVE_DIR; before any of it, one read-only ssh checks there is room"
     echo "for the build and install (their containers get GROVE_MEMORY too) and for the run, and refuses if not; HOST_MEMINFO names the memory file it reads"
@@ -38,7 +39,7 @@ remote_bench() {
   sed '/^\. "\$HERE\/bench-lib\.sh"$/d' "$HERE/bench.sh" | cat "$HERE/bench-lib.sh" - |
     ssh "$GROVE_HOST" "env GROVE_CONTAINER=$(printf '%q' "$GROVE_CONTAINER") GROVE_PORT=$GROVE_PORT$extra$vars bash -s --$args"
 }
-fresh=" BENCH_FRESH_DATA=$(printf '%q' "$GROVE_DIR/data")"
+fresh=" BENCH_OWN_INSTANCE=1"
 seen=" GROVE_DIR=$(printf '%q' "$GROVE_DIR") GROVE_MEMORY=$(printf '%q' "$GROVE_MEMORY")$fresh"
 [ -z "${HOST_MEMINFO:-}" ] || seen="$seen HOST_MEMINFO=$(printf '%q' "$HOST_MEMINFO")"
 if [ "$plan" = 1 ]; then remote_bench " BENCH_PRECHECK=plan$seen"; exit; fi
