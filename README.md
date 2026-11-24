@@ -34,19 +34,24 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-Earlier runs on one VPS (4 vCPU arm64, 8 GB), client and servers on the same machine: grove on 2026-11-23 at `e4e2913`; plain git on 2026-11-23 (express) and 2026-11-22 (workerd). Medians; workerd's push is one run.
+One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-23T23:52:28Z,
+grove at `bfa49b5`. The parts shared one grove instance in this run, so workerd's memory includes what the earlier parts left.
+Medians; workerd's push is 1 run. Written from the run's `summary.md` by `scripts/bench-page.sh`.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| express: whole-repository push | 2.5 s | 1.0 s |
-| express: clone, awake / asleep | 0.71 s / 0.94 s | 0.64 s |
-| express: 10 clones at once | 3.9 s | 3.0 s |
-| workerd: push | 18.0 s | 8.7 s |
-| workerd: clone, awake / asleep | 6.5 s / 7.1 s | 6.5 s |
-| A session's small push, p50 | 266 ms | |
+| express: whole-repository push | 2.42 s | 0.95 s |
+| express: clone, awake / after 45 s idle | 0.70 s / 0.94 s | 0.64 s |
+| express: 10 clones at once | 3.88 s | 2.96 s |
+| workerd: push | 17.6 s | 8.7 s |
+| workerd: clone, awake / after 45 s idle | 6.6 s / 7.4 s | 6.5 s |
+| workerd: container anon peak during the push | 1495 MiB | 56 MiB |
+| A session's small push, p50 | 245 ms | |
 | Forks a second, 8 at once | 25 | |
 
-workerd's figures need three limits raised for a test run. These are not one run; [docs/benchmarks.md](docs/benchmarks.md) gives each figure's source, Cloudflare's published figures, and the command for the single run that will replace them.
+workerd's figures need three limits raised for a test run. Cloudflare published 27 s for workerd's push, 8 s for its clone and
+a 40 MB memory peak of unpublished scope. [docs/benchmarks.md](docs/benchmarks.md) gives the whole table, how each part started,
+what each figure measures, and the command.
 
 ### Try it
 

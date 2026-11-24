@@ -5,35 +5,46 @@ figures. `scripts/bench.sh` runs the four workloads below; [docs/perf.md](perf.m
 
 ## The figures
 
-Every grove and plain-git figure in this table comes from one run of `scripts/bench.sh`, copied from
-its `summary.md` and the parts' `table.md`. That run has not been made yet: the cells marked … wait
-for it.
+Every grove and plain-git figure below comes from one run of `scripts/bench.sh`, written from its
+`summary.md` by `scripts/bench-page.sh <results directory>`; none is copied by hand.
 
-- Date, grove's commit, machine: … (`summary.md`: `date`, `grove`, `grove's machine`)
-- Sources pushed: … (`summary.md`: `source`, each with its tip, commits, objects reachable and pack size)
-- Command: the server run below.
+- Run: 2026-11-23T23:52:28Z, grove at `bfa49b5`. grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB. Client: Linux aarch64, git version 2.53.0.
+- Sources pushed: express: /root/grove-work/express, master at 43fca52d, 6186 commits, 32576 objects reachable, packs 10.80 MiB; workerd: /root/grove-work/workerd.git, main at ca34b08b7, 13891 commits, 132563 objects reachable, packs 94.28 MiB.
+- Command: `GROVE_CONTAINER=grove-perf GROVE_PORT=8793 EXPRESS_REPO=/root/grove-work/express WORKERD_REPO=/root/grove-work/workerd.git scripts/bench.sh git sessions forks cloudflare`.
+- The room check's estimate for it: not recorded in this summary.
+- How the parts started: not recorded in this summary, which bench.sh before `33b9379` did not write. They ran one after
+  another in one grove instance, in the order git, sessions, forks, cloudflare, so each part's memory figures include
+  what the parts before it left: workerd's are not its push's own.
 
 | | grove | plain git | Cloudflare Artifacts, published [cf] |
 |---|---|---|---|
-| workerd: push, whole repository | … | … | 27 s |
-| workerd: clone, awake | … | … | 8 s |
-| workerd: clone after 45 s idle | … | no such state | |
-| workerd: container anon peak during the push | … | … | 40 MB peak, of what is not published |
-| workerd: grove process RSS 5 s after the push | … | | |
-| workerd: engine process RSS 5 s after the push | … | | |
-| express: push, whole repository | … | … | |
-| express: clone, awake / after 45 s idle | … | … | |
-| express: 10 clones at once | … | … | |
-| express: 10 clones at once, container anon peak | … | … | |
-| express: push of one small commit / fetch of it | … | … | |
-| express: ls-remote | … | … | |
-| express: fork, the server's own time | … | no equivalent | |
-| a session's small push, p50 / p99 | … | | |
-| forks a second, 8 at once / a fork's call, p50 | … | | |
+| workerd: push, whole repository | 17.6 s | 8.7 s | 27 s |
+| workerd: clone, awake | 6.6 s | 6.5 s | 8 s |
+| workerd: clone after 45 s idle | 7.4 s | no such state | |
+| workerd: container anon at the part's start | not recorded | | |
+| workerd: container anon peak during the push | 1495 MiB | 56 MiB | 40 MB peak, of what is not published |
+| workerd: grove process RSS at the part's start / 5 s after the push | not recorded / 566 MiB | | |
+| workerd: engine process RSS at the part's start / 5 s after the push | not recorded / 936 MiB | | |
+| express: push, whole repository | 2421 ms | 955 ms | |
+| express: clone, awake / after 45 s idle | 697 ms / 940.5 ms | 636 ms | |
+| express: 10 clones at once | 3885 ms | 2957.5 ms | |
+| express: 10 clones at once, container anon peak | 573 MiB | 21 MiB | |
+| express: push of one small commit / fetch of it | 124 ms / 125 ms | 63 ms / 56 ms | |
+| express: ls-remote | 67 ms | 35 ms | |
+| express: fork, the server's own time | 87 ms | no equivalent | |
+| a session's small push, p50 / p99 | 245 / 390 ms | | |
+| forks a second, 8 at once / a fork's call, p50 | 25 / 267 ms | | |
 
-- Medians; the run counts are in each `table.md`. With bench.sh's defaults: express's whole push 3 runs, its clones and small operations 5, the idle clone and the 10 clones at once 2; workerd's push 1, its clones 3, its idle clone 1.
-- **Memory, by what was measured.** *Container anon peak*: the largest of samples, taken every 100 ms, of the anonymous memory in the container's cgroup (grove's process and its engine, or lighttpd and git); file-backed memory and page cache are not in it, and a spike shorter than 100 ms can be missed. *Process RSS 5 s after the push*: the resident set of grove's Node process, or of the engine's process, read once.
-- **[cf]**: from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, as reported to this project; neither the talk's method nor the commit of workerd it pushed is published, and the figures were not measured here.
+- Medians, of the runs each `table.md` counts: express's whole push 3, its awake clone 5, its idle clone 2, its 10 clones at once 2; workerd's push 1, its awake clone 3, its idle clone 1.
+- **Memory, by what was measured.** *Container anon*: the anonymous memory in the container's cgroup (grove's process and its
+  engine, or lighttpd and git); its peak is the largest of samples taken every 100 ms, so a spike shorter than that can be missed,
+  and file-backed memory and page cache are not in it. *Process RSS*: the resident set of grove's Node process, or of the
+  engine's process, read once at the part's start and once 5 s after the push.
+- **Against Cloudflare's 40 MB.** grove's memory is far above Cloudflare's published figure: its container anon peak during workerd's push was
+  1495 MiB, and 5 s after the push grove's process held 566 MiB and the engine's 936 MiB; Cloudflare published a 40 MB
+  peak whose scope it has not said. The two are given as they are, not as a ratio.
+- **[cf]**: from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, as reported to this project; neither the talk's method
+  nor the commit of workerd it pushed is published, and the figures were not measured here.
 
 The server run, from a checkout, on the machine of docs/perf.md's step 4:
 
