@@ -81,8 +81,11 @@ export class ObjectBatch {
     this.#tx = tx;
   }
 
-  async put(type: ObjectType, data: Uint8Array, oid = hashObject(type, data)): Promise<string> {
+  async put(type: ObjectType, data: Uint8Array, expected?: string): Promise<string> {
+    const oid = hashObject(type, data);
     const z = compress(data);
+
+    if (expected !== undefined && oid !== expected) throw new InputError(`a ${type}'s bytes changed while it was committed: the commit is refused`);
 
     if (this.#rows.length === OBJECT_INSERT_ROWS || (this.#rows.length && this.#bytes + z.length > PUSH_BATCH_BYTES)) await this.flush();
 

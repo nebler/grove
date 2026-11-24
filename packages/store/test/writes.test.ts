@@ -12,7 +12,7 @@ import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { dbOf, newRepo, push, source, stored, text } from "./repos.js";
+import { clonesWhole, dbOf, newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
@@ -339,6 +339,28 @@ describe("writes", () => {
     assert.deepEqual(counted, [6, 3]);
     assert.ok(large.c.equals((await repo.read("main", "c")) ?? Buffer.alloc(0)));
     assert.equal(text(await repo.read("main", "d7/f997")), "997");
+  });
+
+  it("a buffer its caller changes while the commit runs is never stored under another body's id: the commit is refused, nothing lands, and git clones the repository", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const before = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
+    const d = (await repo.list("main", "")).find((e) => e.name === "d")?.oid ?? "";
+    const buffer = Buffer.from("before");
+    const changing = (s: Sql): Sql => ({
+      execute: (q, ...p) => {
+        if (q.includes("FROM objects") && p.includes(d)) buffer.fill("x");
+
+        return s.execute(q, ...p);
+      },
+      transaction: (fn) => s.transaction((tx) => fn(changing(tx))),
+    });
+
+    const metrics = await repo.metrics();
+
+    await assert.rejects(new Repository(changing(sql)).commit({ changes: { f: buffer, "d/x": "new" }, message: "changed" }), /changed while it was committed/);
+    assert.deepEqual([await repo.resolve("main"), await repo.metrics(), text(await repo.read("main", "d/x"))], [before.commit, metrics, "old"]);
+    await clonesWhole(repo, before.commit);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {
