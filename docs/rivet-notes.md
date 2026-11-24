@@ -67,6 +67,21 @@ $ node --expose-gc repros/07-memory-after-request.mjs
 grove lets actors sleep; [dev.sh](../scripts/dev.sh) caps the VFS page cache at 1,024 pages and leaves the pager's caches at their defaults ([measurement](perf.md#where-the-memory-is-2026-11-18)).
 What holds the request's ArrayBuffers until sleep, and the engine's memory afterwards?
 
+## The engine's caches keep what was written
+
+An actor writing 128 MiB leaves the embedded engine 239 MiB of anonymous memory above its start 40 s after the actor slept, 132 MiB of it the cold store's data block cache; capped at 32 MiB, 102 MiB. The host's pager cache held 136 MiB until the actor slept.
+```text
+$ node repros/10-engine-caches.mjs
+peak (stored 134217728 bytes) engine RSS  367 MiB, anonymous  326 MiB, block cache   62 MiB, unflushed   65 MiB; host anonymous  375 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  292 MiB, anonymous  253 MiB, block cache  132 MiB, unflushed    0 MiB; host anonymous  181 MiB, pager cache    0 MiB
+$ RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864 node repros/10-engine-caches.mjs
+peak (stored 134217728 bytes) engine RSS  297 MiB, anonymous  256 MiB, block cache   32 MiB, unflushed   37 MiB; host anonymous  367 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  160 MiB, anonymous  119 MiB, block cache   32 MiB, unflushed    0 MiB; host anonymous  181 MiB, pager cache    0 MiB
+```
+Source at tag v3.1.1: the cold store's caches default to 512 MiB of data blocks, 512 MiB of metadata and 1 GiB of unflushed memtables, "up to 2 GiB together" (`engine/packages/config/src/config/depot.rs:656`, `:709`, `:713`, `:718`), under the config key `storage` (`engine/packages/config/src/config/mod.rs:68`); the embedded engine is started without clearing the environment (`rivetkit-rust/packages/engine-process/src/lib.rs:236-239`), so `RIVET__STORAGE__COLD_STORE__*` reaches it. The host's pager cache is process-wide, 256 MiB by default, and a database's share is released after 30 s idle (`engine/packages/sqlite-embedded/src/optimization_flags.rs:19`, `:21`; `worker.rs:1226`).
+In grove, after three workerd-sized pushes the engine held 811 MiB with the defaults and 186 MiB with both caps, push and clone times within their spread; [dev.sh](../scripts/dev.sh) sets the caps ([measurement](perf.md#where-a-pushs-memory-goes-on-rivet-2026-11-24-34e05ee)). The rest of the engine's growth (121 MiB here, 87 capped) was not attributed.
+Is an embedded engine for one host meant to keep RivetKit's server-sized cache defaults, and could the block cache give back what idle actors no longer read?
+
 ## Forks need transition retries and stop at depth 16
 
 Of 4,080 forks, 46 refused with `depot.overloaded`, `volume_transition`, `retry_after_ms: 100`; all left no actor and retried successfully. First 1 MB reads took 17, 26, 57 and 98 ms at depths 0, 1, 8 and 16; fork 17 fails.

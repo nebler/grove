@@ -10,7 +10,7 @@ npm ci                        # rivetkit 3.1.1, the version and integrity grove'
 node 01-action-bytes.mjs      # each entry below gives its command
 ```
 
-03a, 07 and 09 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (09 on
+03a, 07, 09 and 10 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (09 on
 2026-11-23, with `--memory 3g --cpus 2`), in
 `docker.io/library/node:22-bookworm-slim` (Node 22.23.5) under Podman with `--memory 2g --cpus 2`, on
 an arm64 server with 4 vCPU and 8 GB:
@@ -471,3 +471,38 @@ can still return several slices.
 
 Question: is about 0.2 ms per awaited `c.db.execute` of a statement that makes no VFS page request
 the expected cost from an actor?
+
+## 10. The engine's caches after a write
+
+`node 10-engine-caches.mjs`: an actor (`sleepTimeout: 3000`) whose `onRequest` writes 128 MiB of
+random bytes into its SQLite (32 transactions of 16 rows of 256 KiB). Before, at the peak (sampled
+every 100 ms), after the write, and 40 s after the actor slept: the engine process's RSS and
+anonymous memory and two of its gauges (its `/metrics`, on the guard port + 10: the cold store's data
+block cache, its unflushed memtables), this process's anonymous memory and RivetKit's pager cache
+gauge (`registry.routes.prometheusMetrics()`). Run on 2026-11-24 with `--memory 3g --cpus 2`, once with
+RivetKit's defaults and once with the engine's caches capped by environment:
+
+```
+before (actor awake)       engine RSS   53 MiB, anonymous   14 MiB, block cache    0 MiB, unflushed    0 MiB; host anonymous   57 MiB, pager cache    0 MiB
+peak (stored 134217728 bytes) engine RSS  367 MiB, anonymous  326 MiB, block cache   62 MiB, unflushed   65 MiB; host anonymous  375 MiB, pager cache  136 MiB
+after the write            engine RSS  374 MiB, anonymous  335 MiB, block cache  111 MiB, unflushed   21 MiB; host anonymous  374 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  292 MiB, anonymous  253 MiB, block cache  132 MiB, unflushed    0 MiB; host anonymous  181 MiB, pager cache    0 MiB
+```
+
+`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864`:
+
+```
+before (actor awake)       engine RSS   57 MiB, anonymous   17 MiB, block cache    0 MiB, unflushed    0 MiB; host anonymous   49 MiB, pager cache    0 MiB
+peak (stored 134217728 bytes) engine RSS  297 MiB, anonymous  256 MiB, block cache   32 MiB, unflushed   37 MiB; host anonymous  367 MiB, pager cache  136 MiB
+after the write            engine RSS  283 MiB, anonymous  243 MiB, block cache   32 MiB, unflushed   33 MiB; host anonymous  359 MiB, pager cache  136 MiB
+slept, 40 s later          engine RSS  160 MiB, anonymous  119 MiB, block cache   32 MiB, unflushed    0 MiB; host anonymous  181 MiB, pager cache    0 MiB
+```
+
+The block cache goes on filling after the write and keeps its bytes after the actor sleeps; the
+memtables are flushed to nothing. 40 s after the sleep the engine's anonymous memory is 239 MiB above
+its start with the defaults and 102 MiB with the caps; 121 and 87 MiB of that are not the block
+cache, and what they are is not found here. The host's pager cache holds 136 MiB, more than the data
+written, until the actor sleeps, and then reads 0.
+
+Question: is an embedded engine for one host meant to keep the server-sized cache defaults, and could
+the block cache give back what idle actors no longer read?
