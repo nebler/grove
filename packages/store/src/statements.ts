@@ -1,4 +1,4 @@
-import { GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
+import { CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
 import type { Row, SqlValue } from "./sql.js";
 
@@ -47,9 +47,18 @@ export interface Write<A extends unknown[]> {
 
 export type Declared = FixedRead<Row, unknown[]> | PageRead<Row, unknown[]> | ChargedRead<Row, unknown[]> | Write<unknown[]>;
 
+const charged = <R, A extends unknown[]>(d: Omit<ChargedRead<R, A>, "kind">): ChargedRead<R, A> => ({ kind: "charged", ...d });
 const fixed = <R, A extends unknown[]>(d: Omit<FixedRead<R, A>, "kind">): FixedRead<R, A> => ({ kind: "fixed", ...d });
 const page = <R, A extends unknown[]>(d: Omit<PageRead<R, A>, "kind">): PageRead<R, A> => ({ kind: "page", ...d });
 const write = <A extends unknown[]>(d: Omit<Write<A>, "kind">): Write<A> => ({ kind: "write", ...d });
+
+const HEX_PER_BYTE = 2;
+
+const storedBytes = (rows: { hex: string }[]) => rows.reduce((n, r) => n + r.hex.length / HEX_PER_BYTE, 0);
+
+export type ChainRow = { oid: string; pack: number; at: number; len: number; size: number; baseAt: number | null; base: string | null };
+
+export type BaseRow = { oid: string; pack: number | null; at: number | null; len: number | null; size: number; stored: number; baseAt: number | null; base: string | null; pick: number | null };
 
 const none = (): SqlValue[] => [];
 const one = () => 1;
@@ -214,6 +223,79 @@ export const STATEMENTS = {
     params: (pack: number, checked: string) => [pack, checked],
   }),
   packDead: write({ text: "UPDATE packs SET state = 'dead' WHERE id = ?", params: (id: number) => [id] }),
+  newPack: fixed<{ id: number }, []>({ text: "INSERT INTO packs (state, bytes) VALUES ('quarantine', 0) RETURNING id", limit: 1, params: none, most: one, columns: { id: NUMBER } }),
+  setPackBytes: write({ text: "UPDATE packs SET bytes = ? WHERE id = ?", params: (bytes: number, id: number) => [bytes, id] }),
+  readBackChunks: charged<{ seq: number; hex: string }, [pack: number, first: number, last: number]>({
+    text: `SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ${READ_BACK_ROWS + 1}`,
+    limit: READ_BACK_ROWS + 1, params: (pack, first, last) => [pack, first, last], most: (_, first, last) => last - first + 1,
+    columns: { seq: NUMBER }, sized: { hex: 1 },
+    charge: (_, first, last) => ({ bytes: (last - first + 1) * CHUNK_BYTES * HEX_PER_BYTE }),
+    used: () => 0,
+  }),
+  writeChunks: write({
+    text: "INSERT INTO pack_chunks (pack, seq, z) VALUES {values}",
+    values: { tuple: "(?, ?, ?)", most: CHUNK_WRITE_ROWS, count: (rows: [number, number, Uint8Array][]) => rows.length },
+    params: (rows) => rows.flat(),
+  }),
+  putLocated: write({
+    text: `INSERT INTO located (pack, at, oid, type, size, len, base_at, base)
+      SELECT ?, j.value ->> 0, unhex(j.value ->> 1), j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5, unhex(j.value ->> 6) FROM json_each(?) j`,
+    params: (pack: number, rows: string) => [pack, rows],
+  }),
+  deleteLocatedOfPack: write({ text: "DELETE FROM located WHERE pack = ?", params: (pack: number) => [pack] }),
+  chunkSeqsOfPack: page<{ seq: number }, [pack: number]>({
+    text: `SELECT seq FROM pack_chunks WHERE pack = ? ORDER BY seq LIMIT ${CHUNK_DELETE_ROWS}`,
+    limit: CHUNK_DELETE_ROWS, params: (pack) => [pack], most: () => CHUNK_DELETE_ROWS, columns: { seq: NUMBER },
+  }),
+  deleteChunksBetween: write({ text: "DELETE FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ?", params: (pack: number, first: number, last: number) => [pack, first, last] }),
+  deletePackRow: write({ text: "DELETE FROM packs WHERE id = ?", params: (pack: number) => [pack] }),
+  chunksBySeq: charged<{ seq: number; hex: string }, [pack: number, seqs: number[]]>({
+    text: `SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq IN (SELECT value FROM json_each(?)) LIMIT ${CHUNK_GROUP + 1}`,
+    limit: CHUNK_GROUP + 1, params: (pack, seqs) => [pack, JSON.stringify(seqs)], most: (_, seqs) => seqs.length,
+    columns: { seq: NUMBER }, sized: { hex: HEX_PER_BYTE },
+    charge: (_, seqs) => ({ bytes: seqs.length * CHUNK_BYTES }),
+    used: storedBytes,
+  }),
+  chunksBetween: charged<{ seq: number; hex: string }, [pack: number, first: number, last: number]>({
+    text: `SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ${CHUNK_GROUP + 1}`,
+    limit: CHUNK_GROUP + 1, params: (pack, first, last) => [pack, first, last], most: (_, first, last) => last - first + 1,
+    columns: { seq: NUMBER }, sized: { hex: HEX_PER_BYTE },
+    charge: (_, first, last) => ({ bytes: (last - first + 1) * CHUNK_BYTES }),
+    used: storedBytes,
+  }),
+  chunkSlices: charged<{ i: number; hex: string }, [pieces: [pack: number, seq: number, from: number, length: number][]]>({
+    text: "SELECT j.key AS i, hex(substr(c.z, j.value ->> 2, j.value ->> 3)) AS hex FROM json_each(?) j JOIN pack_chunks c ON c.pack = j.value ->> 0 AND c.seq = j.value ->> 1 LIMIT ?",
+    limit: "?", params: (pieces) => [JSON.stringify(pieces)], most: (pieces) => pieces.length,
+    columns: { i: NUMBER }, sized: { hex: HEX_PER_BYTE },
+    charge: (pieces) => ({ bytes: pieces.reduce((n, p) => n + p[3], 0) }),
+  }),
+  chainRows: charged<ChainRow, [from: [pack: number, at: number][], most: number]>({
+    text: `WITH RECURSIVE chain(pack, at) AS (SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j
+        UNION SELECT l.pack, l.base_at FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at WHERE l.base_at IS NOT NULL LIMIT ?)
+      SELECT lower(hex(l.oid)) AS oid, l.pack, l.at, l.len, l.size, l.base_at AS baseAt, nullif(lower(hex(l.base)), '') AS base
+      FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at LIMIT ?`,
+    limit: "?", params: (from, most) => [JSON.stringify(from), most], most: (_, most) => most,
+    columns: { oid: ID, pack: NUMBER, at: NUMBER, len: NUMBER, size: NUMBER, baseAt: NUMBER, base: ID }, sized: {},
+    charge: (from, most) => ({ bytes: (most - from.length) * CHAIN_ROW_BYTES }),
+    used: (rows, from) => Math.max(0, rows.length - from.length) * CHAIN_ROW_BYTES,
+  }),
+  basesById: charged<BaseRow, [ids: string[]]>({
+    text: `SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base,
+        NULL AS pick FROM json_each(?) j JOIN objects o ON o.oid = j.value
+      UNION ALL
+      SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, min(l.pack)
+        FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
+        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value LIMIT ?`,
+    limit: "?", params: (ids) => [JSON.stringify(ids), JSON.stringify(ids)], most: (ids) => ids.length,
+    columns: { oid: ID, pack: NUMBER, at: NUMBER, len: NUMBER, size: NUMBER, stored: NUMBER, baseAt: NUMBER, base: ID, pick: NUMBER }, sized: {},
+    charge: (ids) => ({ bytes: ids.length * CHAIN_ROW_BYTES }),
+  }),
+  looseBodies: charged<{ oid: string; hex: string }, [oids: string[], bytes: number]>({
+    text: "SELECT oid, hex(z) AS hex FROM objects WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ?",
+    limit: "?", params: (oids) => [JSON.stringify(oids)], most: (oids) => oids.length,
+    columns: { oid: ID }, sized: { hex: HEX_PER_BYTE },
+    charge: (_, bytes) => ({ bytes }),
+  }),
 };
 
 export { TABLES };
