@@ -85,6 +85,7 @@ describe("a push read as it arrives", () => {
       const sent = git.pack([tip], "--delta-base-offset");
       const head = Buffer.from(sent.subarray(0, 1000));
       const rest = Buffer.from(sent.subarray(1000));
+
       const changing = (s: Sql): Sql => ({
         execute: (q, ...p) => {
           if (q.startsWith("INSERT INTO pack_chunks")) rest.fill(0, (8 << 20) - 1000, 8 << 20);
@@ -93,10 +94,12 @@ describe("a push read as it arrives", () => {
         },
         transaction: (fn) => s.transaction((tx) => fn(changing(tx))),
       });
+
       const pushed = await new Repository(changing(sql)).receive((async function* () {
         yield head;
         yield rest;
       })(), [{ name: "refs/heads/main", expect: null, to: tip }]);
+
       const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
 
       assert.deepEqual([pushed.unpack, (await storedPack(sql, id)).equals(sent)], ["ok", true]);

@@ -152,6 +152,7 @@ describe("Admission", () => {
       const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission: new Admission(budget, { requestWaitMs: 25 }) });
 
       await repo.init({ defaultBranch: "main" });
+
       for (const c of [small, large]) outcomes.push(await repo.commit(c).then(() => "landed", (e: Error) => (e instanceof BusyError ? "busy" : e.message)));
     }
 

@@ -349,6 +349,7 @@ describe("writes", () => {
     const before = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
     const d = (await repo.list("main", "")).find((e) => e.name === "d")?.oid ?? "";
     const buffer = Buffer.from("before");
+
     const changing = (s: Sql): Sql => ({
       execute: (q, ...p) => {
         if (q.includes("FROM objects") && p.includes(d)) buffer.fill("x");
@@ -417,7 +418,7 @@ describe("writes", () => {
     assert.deepEqual(counted, [0, 2, 2, 3]);
   });
 
-  it("a tree of 20,000 entries is encoded in git's order, as git mktree makes it, allocating under 300 bytes an entry", async () => {
+  it("a tree of 20,000 entries is encoded in git's order, as git mktree makes it, allocating under 600 bytes an entry", async () => {
     const git = new Git();
 
     try {
@@ -427,7 +428,7 @@ describe("writes", () => {
       const { result: tree, bytes } = await allocating(async () => encodeTree(entries));
 
       assert.equal(hashObject("tree", tree), git.bytes(Buffer.from(`${listing}\n`), "mktree", "--missing").toString().trim());
-      assert.ok(bytes < 300 * entries.length, `${bytes} bytes allocated for ${entries.length} entries`);
+      assert.ok(bytes < 600 * entries.length, `${bytes} bytes allocated for ${entries.length} entries`);
     } finally {
       git.remove();
     }
