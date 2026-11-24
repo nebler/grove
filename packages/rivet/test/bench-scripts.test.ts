@@ -861,6 +861,14 @@ sleep 1 while 1;
       assert.equal(readFileSync(join(dir, "page-twice", "README.md"), "utf8"), readme);
     });
 
+    it("a decimal peak, the median of an even count, is compared as a number: the comparison with Cloudflare is written and a peak just above the room check's is named", () => {
+      const { status, stderr, doc } = fill("decimal", SUMMARY.replace("| 1 | 900 MiB | 56 MiB | 16.1x |", "| 2 | 1004.5 MiB | 56 MiB | 17.9x |"));
+
+      assert.equal(status, 0, stderr);
+      assert.match(doc, /grove's memory is far above Cloudflare's published figure: its container anon peak during workerd's push was\n {2}1004\.5 MiB,/);
+      assert.match(stderr, /^note: cloudflare's push, whole repository: container anon peak \(100 ms samples of the cgroup's anon memory\) was 1004\.5 MiB, above the room check's PEAK_WORKERD=1004 \(scripts\/bench-lib\.sh\)$/m);
+    });
+
     it("refuses a run that failed, and writes nothing", () => {
       const { status, stderr, doc, readme } = fill("failed", SUMMARY.replace("Every part ran and every figure is present.", "The run failed; its figures are partial:\n\n- forks failed (exit 1)"));
 

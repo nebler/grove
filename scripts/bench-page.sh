@@ -106,11 +106,13 @@ own_memory() {
   elif [[ $v == "a fresh instance"* ]]; then echo "workerd's part started on a fresh instance."
   else echo "workerd's part started on $v."; fi
 }
-mib_of() { case $1 in *" MiB") echo "${1% MiB}" ;; *) return 1 ;; esac; }
+mib_of() { local v=${1% MiB}; [ "$v MiB" = "$1" ] && [[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] && echo "$v"; }
+above() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
 against_cloudflare() {
-  local m how
+  local m how bytes
   if m=$(mib_of "$cf_peak"); then
-    if [ $(( m * 1048576 )) -ge 400000000 ]; then how="far above"; elif [ $(( m * 1048576 )) -gt 40000000 ]; then how="above"; else how="not above"; fi
+    bytes=$(awk -v m="$m" 'BEGIN { printf "%.0f", m * 1048576 }')
+    if ! above 400000000 "$bytes"; then how="far above"; elif above "$bytes" 40000000; then how="above"; else how="not above"; fi
     echo "- **Against Cloudflare's 40 MB.** grove's memory is $how Cloudflare's published figure: its container anon peak during workerd's push was"
     echo "  $cf_peak, and 5 s after the push grove's process held $cf_grove_after and the engine's $cf_engine_after; Cloudflare published a 40 MB"
     echo "  peak whose scope it has not said. The two are given as they are, not as a ratio."
@@ -199,7 +201,7 @@ peak_note() {
   local part=$1 name=$2 v m constant
   v=$(get "$part" "$3" "$4") && m=$(mib_of "$v") || return 0
   constant=$(grep -o "$name=[0-9]*" "$HERE/bench-lib.sh" | head -1 | cut -d= -f2)
-  [ -n "$constant" ] && [ "${m%.*}" -gt "$constant" ] && echo "note: $part's $3 was $m MiB, above the room check's $name=$constant (scripts/bench-lib.sh)" >&2
+  [ -n "$constant" ] && above "$m" "$constant" && echo "note: $part's $3 was $m MiB, above the room check's $name=$constant (scripts/bench-lib.sh)" >&2
   return 0
 }
 peak_note git PEAK_EXPRESS "$PUSH_PEAK_GIT" 2
