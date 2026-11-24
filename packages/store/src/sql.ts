@@ -80,7 +80,7 @@ export class Gate {
   }
 
   #limited<R extends Row>(rows: number, query: string, params: SqlValue[]): Promise<R[]> {
-    return query.startsWith("INSERT") ? this.#sql.execute<R>(query, ...params) : this.#sql.execute<R>(`${query} LIMIT ?`, ...params, rows);
+    return query.startsWith("INSERT") ? this.#sql.execute<R>(query, ...params) : this.#sql.execute<R>(`${query} LIMIT ${rows}`, ...params);
   }
 }
 

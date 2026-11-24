@@ -68,7 +68,7 @@ describe("the gate's refusals", () => {
     const { seen, gate } = statements();
 
     await assert.rejects(gate.fixed(1, "SELECT 1 UNION ALL SELECT 2"), /bounded by 1 rows returned more/);
-    assert.deepEqual(seen, ["SELECT 1 UNION ALL SELECT 2 LIMIT ?"]);
+    assert.deepEqual(seen, ["SELECT 1 UNION ALL SELECT 2 LIMIT 2"]);
   });
 
   it("a charged read reserves its bound before the statement and keeps what it used", async () => {
