@@ -253,7 +253,10 @@ A `log` skips its offset along the index: one recursive query follows up to 4,09
 (`SKIP_PAGE_COMMITS`, and no more than the meter's items left: all of them charged before the query
 runs, and what it did not pass given back) while each has
 one parent row, since the index does not record which parent is first; at a merge, or a commit with no
-row, it reads the commit for its first parent. 50 commits at offset 500 of 1,000 file-API commits took
+row, it reads the commit for its first parent. It trusts the index as it trusts the database: the rows
+are written from checked commits in the transaction that publishes them and deleted with them by gc,
+so a wrong row (one a host's own SQL wrote) would send it down that edge, unchecked against the
+commit's body. 50 commits at offset 500 of 1,000 file-API commits took
 53 statements against 552 when every skipped commit was read.
 
 The parents index gives a root commit a row with an empty parent, so an indexed root is
@@ -814,10 +817,10 @@ or values whose byte count overflows safe integers).
   the packs were joined. Before they are, each level is in a pack of its own, and the same read made
   2,092 statements (75 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
   there).
-- **The file API reads files up to 32 MiB.** A commit writes none larger, but a host whose
-  `maxFileBytes` is larger lets a push store larger ones: they clone and fetch, and `read` refuses them
-  at its 64 MiB. A file at 32 MiB reads only while the commit and the trees on its path come to under
-  32 MiB beside it.
+- **A pushed file the file API cannot read.** A commit writes no file over 32 MiB, but a host whose
+  `maxFileBytes` is larger lets a push store larger ones: they clone and fetch, and `read` returns them
+  while the file, its commit and the trees on its path come to at most 64 MiB together, and refuses them
+  past it. So a file of 32 MiB reads only while that commit and those trees come to under 32 MiB.
 - **An object a push resends is stored again** in that push's pack (git resends what the server's
   refs do not show it has). Reads take one row for it, and clones walk until gc deletes the copy's
   row; its bytes stay until its pack goes.
