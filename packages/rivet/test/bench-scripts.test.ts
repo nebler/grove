@@ -198,7 +198,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     assert.deepEqual(lifecycle(calls), ["container exists grove-qs", ...part("sessions", "c0ffee000001"), ...part("forks", "c0ffee000002")]);
     assert.deepEqual(calls.filter((c) => /^(exec|logs) /.test(c) && / grove-qs( |$)/.test(c)), []);
-    assert.ok(calls.some((c) => /^exec -w \/w\/packages\/rivet c0ffee000002 npx tsx scripts\/many\.ts create forks-/.test(c)), calls.join("\n"));
+    assert.ok(calls.some((c) => c.startsWith("exec -w /w/packages/rivet c0ffee000002 npx tsx scripts/many.ts create forks-")), calls.join("\n"));
     assert.match(summary, /^Started on a fresh instance: container c0ffee000001 on volume grove-bench-[0-9]+-sessions, both created by this run for this part, answering [0-9]+ s after it was created\./m);
     assert.match(summary, /^Started on a fresh instance: container c0ffee000002 on volume grove-bench-[0-9]+-forks, both created by this run for this part, answering [0-9]+ s after it was created\./m);
   });
