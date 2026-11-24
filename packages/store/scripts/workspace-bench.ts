@@ -142,7 +142,8 @@ async function overObjects() {
 
   const before = peakMiB();
   let refused = "";
-  const took = await ms(() => repo.commit({ expect: null, message: "many files", changes: many }).catch((e: unknown) => {
+
+  const took = await ms(() => repo.commit({ expect: null, message: "many files", changes: many }).catch((e: Error) => {
     if (!(e instanceof LimitError)) throw e;
 
     refused = e.message;

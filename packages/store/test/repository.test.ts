@@ -389,10 +389,12 @@ describe("Repository: packs", () => {
 
 function fastImported(commits: number, mergeEvery: number): Git {
   const git = new Git();
+  const out: string[] = [];
   const blob = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+
   const commit = (ref: string, mark: number, from: number, ...merges: number[]) =>
     `commit ${ref}\nmark :${mark}\ncommitter t <t@t> ${mark} +0000\n${blob(`c${mark}`)}${from ? `from :${from}\n` : ""}${merges.map((m) => `merge :${m}\n`).join("")}M 644 inline f\n${blob(String(mark))}`;
-  const out: string[] = [];
+
 
   for (let i = 1; i <= commits; i++) {
     const merges: number[] = [];

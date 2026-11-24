@@ -226,7 +226,7 @@ describe("limits charged where bytes are read", () => {
   it("a commit writes at most a push's objects, a blob a file, a tree a directory and itself: 8 at a limit of 8 land, 9 are refused before a statement runs", async () => {
     const { repo, n } = await countedRepo({ ...LIMITS, maxObjects: 8 });
     const eight = { a: "1", b: "2", "d/c": "3", "d/e/f": "4" };
-    const overObjects = (e: unknown) => e instanceof LimitError && e.message === "the commit writes up to 9 objects, over the limit of 8 objects of a push";
+    const overObjects = (e: Error) => e instanceof LimitError && e.message === "the commit writes up to 9 objects, over the limit of 8 objects of a push";
 
     const { commit } = await repo.commit({ changes: eight, message: "eight" });
 
@@ -427,7 +427,7 @@ describe("arguments checked at the door, before any work", () => {
     assert.ok(largest.equals((await repo.read("main", "f")) ?? Buffer.alloc(0)));
 
     const before = await repo.metrics();
-    const over = (e: unknown) => e instanceof LimitError && e.message === "g is over the limit of 32 MiB per file";
+    const over = (e: Error) => e instanceof LimitError && e.message === "g is over the limit of 32 MiB per file";
 
     await assert.rejects(repo.commit({ changes: { g: Buffer.concat([largest, Buffer.from("x")]) }, message: "over" }), over);
     assert.deepEqual(await repo.metrics(), before);
