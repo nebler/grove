@@ -1,4 +1,4 @@
-import { PUSH_HELD_BYTES, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
+import { HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import { ofsBytes } from "./format/pack-write.js";
@@ -67,7 +67,6 @@ export class PackCache {
   readonly objects = new Lru(OBJECT_CACHE_BYTES);
 }
 
-const HELD_BLOCKS = PUSH_HELD_BYTES / CHUNK_BYTES - 2 * READ_BACK_ROWS;
 
 export class PackWriter {
   readonly #d: Db;
@@ -110,8 +109,12 @@ export class PackWriter {
       this.#length += taken;
       from += taken;
 
-      if (offset + taken === CHUNK_BYTES && seq + 1 - this.#rows >= CHUNK_WRITE_ROWS) await this.#flush(seq + 1);
+      if (offset + taken === CHUNK_BYTES && seq + 1 - this.#rows >= UNSTORED_BLOCKS) await this.#flush(seq + 1);
     }
+
+    const whole = Math.floor(this.#length / CHUNK_BYTES) - this.#rows;
+
+    if (whole >= CHUNK_WRITE_ROWS) await this.#flush(this.#rows + whole - (whole % CHUNK_WRITE_ROWS));
   }
 
   async read(at: number, len: number): Promise<Buffer> {
@@ -407,10 +410,12 @@ export class PackReader {
     }
 
     for (const [pack, seqs] of whole) {
-      this.#meter.charge("bytes", seqs.length * CHUNK_BYTES);
+      const reserved = this.#meter.reserve("bytes", seqs.length * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq IN (SELECT value FROM json_each(?))", pack, JSON.stringify(seqs));
+
+      reserved.settle(storedBytes(rows));
 
       for (const r of rows) {
         const z = Buffer.from(r.hex, "hex");
@@ -449,10 +454,12 @@ export class PackReader {
     for (let from = first; from <= last; from += CHUNK_GROUP) {
       const to = Math.min(last, from + CHUNK_GROUP - 1);
 
-      this.#meter.charge("bytes", (to - from + 1) * CHUNK_BYTES);
+      const reserved = this.#meter.reserve("bytes", (to - from + 1) * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", e.pack, from, to);
+
+      reserved.settle(storedBytes(rows));
 
       if (rows.length !== to - from + 1) lost(e);
 
@@ -472,10 +479,12 @@ export class PackReader {
     for (let first = Math.floor(from / CHUNK_BYTES); first <= last; first += STREAM_READ_CHUNKS) {
       const end = Math.min(last, first + STREAM_READ_CHUNKS - 1);
 
-      this.#meter.charge("bytes", (end - first + 1) * CHUNK_BYTES);
+      const reserved = this.#meter.reserve("bytes", (end - first + 1) * CHUNK_BYTES);
 
       const rows = await this.#sql.execute<{ seq: number; hex: string }>(
         "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, end);
+
+      reserved.settle(storedBytes(rows));
 
       if (rows.length !== end - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${end}`);
 
@@ -704,6 +713,8 @@ export class PackReader {
 }
 
 const packedOf = (r: BaseRow): Packed => ({ pack: r.pack ?? 0, at: r.at ?? 0, len: r.len ?? 0, baseAt: r.baseAt, base: r.base });
+
+const storedBytes = (rows: { hex: string }[]) => rows.reduce((n, r) => n + r.hex.length / 2, 0);
 
 const seqsOf = (e: Packed): [number, number] => [Math.floor(e.at / CHUNK_BYTES), Math.floor((e.at + e.len - 1) / CHUNK_BYTES)];
 

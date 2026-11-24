@@ -1,20 +1,43 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { Session } from "node:inspector/promises";
 import { join } from "node:path";
+import { deflateRawSync, deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
-import { LimitError, ReadOnlyError } from "../src/errors.js";
-import { addon } from "../src/format/addon.js";
-import { parseCommit } from "../src/format/objects.js";
+import type { CommitInput } from "../src/commit.js";
+import { listed } from "../src/staged.js";
+import { Admission, listedReservation } from "../src/admission.js";
+import { BusyError, LimitError, ReadOnlyError } from "../src/errors.js";
+import { addon, hashObject } from "../src/format/addon.js";
+import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
+import { ObjectBatch } from "../src/storage.js";
+import { editTree } from "../src/trees.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { dbOf, newRepo, push, source, stored, text } from "./repos.js";
+import { entryHead, pack } from "./packs.js";
+import { clonesWhole, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
+
+function adler32(data: Buffer): Buffer {
+  let [a, b] = [1, 0];
+
+  for (const byte of data) {
+    a = (a + byte) % 65521;
+    b = (b + a) % 65521;
+  }
+
+  const out = Buffer.alloc(4);
+
+  out.writeUInt32BE(b * 65536 + a);
+
+  return out;
+}
 
 async function allocating<T>(work: () => Promise<T>): Promise<{ result: T; bytes: number }> {
   const session = new Session();
@@ -320,6 +343,210 @@ describe("writes", () => {
     } finally {
       git.remove();
     }
+  });
+
+  it("a commit writes its objects in batches of at most 200 and 8 MiB: 1,012 objects in 6 inserts, three files of 5 MiB that do not compress and their tree and commit in 3", async () => {
+    let inserts = 0;
+    const repo = await newRepo(spied(memorySql(), (q) => void (q.startsWith("INSERT OR IGNORE INTO objects") && inserts++)));
+    const many = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`d${i % 10}/f${i}`, String(i)]));
+    const large = { a: randomBytes(5 << 20), b: randomBytes(5 << 20), c: randomBytes(5 << 20) };
+    const counted: number[] = [];
+
+    for (const changes of [many, large]) {
+      inserts = 0;
+      await repo.commit({ changes, message: "batched" });
+      counted.push(inserts);
+    }
+
+    assert.deepEqual(counted, [6, 3]);
+    assert.ok(large.c.equals((await repo.read("main", "c")) ?? Buffer.alloc(0)));
+    assert.equal(text(await repo.read("main", "d7/f997")), "997");
+  });
+
+  it("a commit reads its caller's input once, when it is called: a value replaced, a key added or removed, a string replaced by bytes, a getter's second answer and a later author change none of what lands", async () => {
+    const repo = await newRepo();
+    let asked = 0;
+    const author = { name: "first", email: "first@grove" };
+    const changes: CommitInput["changes"] = { f: "x", h: "kept" };
+
+    Object.defineProperty(changes, "g", { enumerable: true, get: () => (asked++ ? "second" : "first") });
+
+    const c = { changes, message: "as called", author };
+    const pending = repo.commit(c);
+
+    changes.f = Buffer.alloc(33 << 20);
+    changes.late = "added";
+    delete changes.h;
+    author.name = "changed";
+    c.message = "changed";
+
+    const { commit } = await pending;
+    const files = await Promise.all(["f", "g", "h", "late"].map(async (p) => text(await repo.read("main", p))));
+    const info = await repo.readCommit(commit);
+
+    assert.deepEqual([files, asked, info?.message, info?.author.split(" <")[0]], [["x", "first", "kept", null], 1, "as called\n", "first"]);
+  });
+
+  it("bytes over a resizable buffer are taken at their length when the commit is called: grown after, the 8 bytes taken land; shrunk after, the commit is refused where they are hashed", async () => {
+    const outcomes = [];
+
+    for (const size of [33 << 20, 4]) {
+      const repo = await newRepo();
+      const buffer = new ArrayBuffer(8, { maxByteLength: 34 << 20 });
+
+      new Uint8Array(buffer).fill(0x61);
+
+      const pending = repo.commit({ changes: { f: new Uint8Array(buffer), "d/x": "y" }, message: "resized" });
+
+      buffer.resize(size);
+      outcomes.push(await pending.then(async () => text(await repo.read("main", "f")), (e: Error) => /changed while it was committed/.test(e.message)));
+    }
+
+    assert.deepEqual(outcomes, ["aaaaaaaa", true]);
+  });
+
+  it("a buffer its caller changes while the commit runs is never stored under another body's id: the commit is refused, nothing lands, and git clones the repository", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const before = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
+    const d = (await repo.list("main", "")).find((e) => e.name === "d")?.oid ?? "";
+    const buffer = Buffer.from("before");
+
+    const changing = (s: Sql): Sql => ({
+      execute: (q, ...p) => {
+        if (q.includes("FROM objects") && p.includes(d)) buffer.fill("x");
+
+        return s.execute(q, ...p);
+      },
+      transaction: (fn) => s.transaction((tx) => fn(changing(tx))),
+    });
+
+    const metrics = await repo.metrics();
+
+    await assert.rejects(new Repository(changing(sql)).commit({ changes: { f: buffer, "d/x": "new" }, message: "changed" }), /changed while it was committed/);
+    assert.deepEqual([await repo.resolve("main"), await repo.metrics(), text(await repo.read("main", "d/x"))], [before.commit, metrics, "old"]);
+    await clonesWhole(repo, before.commit);
+  });
+
+  it("a commit's edited trees are charged before they are held: with no room the root's tree is not read, and nothing is", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
+    const root = (await repo.readCommit(commit))?.tree ?? "";
+    const statements: string[] = [];
+    const d = dbOf(spied(sql, (q) => void statements.push(q)));
+
+    await assert.rejects(editTree(d, root, [["d/y", { text: "new" }]], meterOf({ bytes: 0 })), LimitError);
+    assert.deepEqual(statements, []);
+  });
+
+  it("a commit of 50 paths 2,000 directories deep, which main accepts, lands in tier two; under a 3 GiB budget it is busy before a row is written", async () => {
+    const writes: string[] = [];
+    const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
+    const deep = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${i}/${"a/".repeat(1999)}f`, "x"]));
+    const limits = { maxPushBytes: 64 << 20, maxObjects: 200_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+    const budgeted = new Repository(sql, { limits, admission: new Admission(3 * 2 ** 30, { requestWaitMs: 25 }) });
+
+    await budgeted.init({ defaultBranch: "main" });
+    writes.length = 0;
+    await assert.rejects(budgeted.commit({ changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees and contents need \d+ bytes of the memory budget/.test(e.message));
+    assert.deepEqual(writes, []);
+
+    const repo = new Repository(sql, { limits });
+    const { commit } = await repo.commit({ changes: deep, message: "deep" });
+
+    assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p49/${"a/".repeat(1999)}f`))], [commit, "x"]);
+  });
+
+  it("an object of 8 MiB or more is inserted as soon as it is put, so nothing is held beside it while the next is compressed", async () => {
+    let inserts = 0;
+    const sql = spied(memorySql(), (q) => void (q.startsWith("INSERT OR IGNORE INTO objects") && inserts++));
+
+    await newRepo(sql);
+
+    const counted = await dbOf(sql).transaction(async (tx) => {
+      const batch = new ObjectBatch(tx);
+      const seen: number[] = [];
+
+      await batch.put("blob", Buffer.from("small"));
+      seen.push(inserts);
+      await batch.put("blob", randomBytes(8 << 20));
+      seen.push(inserts);
+      await batch.put("blob", Buffer.from("after"));
+      seen.push(inserts);
+      await batch.flush();
+      seen.push(inserts);
+
+      return seen;
+    });
+
+    assert.deepEqual(counted, [0, 2, 2, 3]);
+  });
+
+  it("a tree of 20,000 entries is encoded in git's order, as git mktree makes it, allocating under 600 bytes an entry", async () => {
+    const git = new Git();
+
+    try {
+      const names = ["a", "a.b", "a-b", "a0", "ab", "b"].flatMap((n) => Array.from({ length: 3334 }, (_, i) => `${n}${i % 2 ? "" : "/x"}${i}`.replaceAll("/", "")));
+      const entries = names.slice(0, 20_000).map((name, i) => ({ mode: i % 3 ? "100644" : TREE_MODE, name: Buffer.from(name), oid: (i + 1).toString(16).padStart(40, "0") }));
+      const listing = entries.map((e) => `${e.mode === TREE_MODE ? "040000 tree" : "100644 blob"} ${e.oid}\t${e.name.toString()}`).join("\n");
+      const { result: tree, bytes } = await allocating(async () => encodeTree(entries));
+
+      assert.equal(hashObject("tree", tree), git.bytes(Buffer.from(`${listing}\n`), "mktree", "--missing").toString().trim());
+      assert.ok(bytes < 600 * entries.length, `${bytes} bytes allocated for ${entries.length} entries`);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a commit on a tip as large as the store takes reads its tree's line alone: 3 files on a 32 MiB tip reserve 75,505,581 bytes and land, no statement returning 64 KiB, and a byte less is busy before a statement runs", async () => {
+    const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+    const statements: number[] = [];
+    const sql = spied(memorySql(), (_q, rows) => void statements.push(rows.reduce((n, r) => n + Object.values(r).reduce((m: number, v) => m + String(v).length, 0), 0)));
+    const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
+    const reserved = listedReservation(listed(small), LIMITS);
+
+    await newRepo(sql);
+    await new Repository(sql, { limits: LIMITS }).commit({ changes: { big: "tip" }, message: randomBytes(24 << 20).toString("base64").slice(0, (32 << 20) - 300) });
+
+    const outcomes = [];
+
+    for (const budget of [reserved, reserved - 1]) {
+      statements.length = 0;
+      outcomes.push(await new Repository(sql, { limits: LIMITS, admission: new Admission(budget, { requestWaitMs: 25 }) }).commit(small).then(() => "landed", (e: Error) => (e instanceof BusyError ? "busy" : e.message)));
+      outcomes.push(statements.length === 0 ? "nothing ran" : Math.max(...statements) < 64 << 10);
+    }
+
+    assert.deepEqual([reserved, outcomes], [75_505_581, ["landed", true, "busy", "nothing ran"]]);
+  });
+
+  it("a pushed tip whose zlib stream pads its first line past the prefix read is read whole: a small one in tier one, one of 2 MiB, past tier one's 1 MiB, in tier two", async () => {
+    const tree = encodeTree([]);
+    const person = "t <t@t> 1 +0000";
+
+    const padded = (message: string) => {
+      const body = encodeCommit({ tree: hashObject("tree", tree), parents: [], author: person, committer: person, message });
+      const empty = Buffer.from([0, 0, 0, 0xff, 0xff]);
+      const z = Buffer.concat([Buffer.from([0x78, 0x01]), ...Array.from({ length: 400 }, () => empty), deflateRawSync(body), adler32(body)]);
+
+      return { oid: hashObject("commit", body), entries: [[entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, body.length), z]] };
+    };
+
+    const outcomes = [];
+
+    for (const message of ["small\n", `${"m".repeat(2 << 20)}\n`]) {
+      const writes: string[] = [];
+      const repo = await newRepo(spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q))));
+      const tip = padded(message);
+
+      assert.ok((await repo.receive(pack(tip.entries), [{ name: "refs/heads/main", expect: null, to: tip.oid }])).results.every((r) => r.ok));
+      writes.length = 0;
+      const { commit } = await repo.commit({ changes: { a: "1" }, message: "on it" });
+
+      outcomes.push((await repo.readCommit(commit))?.parents);
+    }
+
+    assert.deepEqual(outcomes.map((p) => p?.length), [1, 1]);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {

@@ -48,12 +48,30 @@ export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
   }
 }
 
-const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, Buffer.from("/")]) : e.name);
+const SLASH = Buffer.from("/");
+
+const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, SLASH]) : e.name);
 
 export function encodeTree(entries: RawEntry[]): Buffer {
-  const sorted = entries.toSorted((a, b) => Buffer.compare(sortKey(a), sortKey(b)));
+  const keys = entries.map(sortKey);
+  const order = entries.map((_, i) => i).sort((i, j) => Buffer.compare(keys[i] ?? SLASH, keys[j] ?? SLASH));
+  const out = Buffer.alloc(entries.reduce((n, e) => n + e.mode.length + e.name.length + 2 + OID_RAW_BYTES, 0));
+  let at = 0;
 
-  return Buffer.concat(sorted.flatMap((e) => [Buffer.from(`${e.mode} `), e.name, Buffer.from([0]), Buffer.from(e.oid, "hex")]));
+  for (const i of order) {
+    const e = entries[i];
+
+    if (!e) continue;
+
+    at += out.write(e.mode, at, "latin1");
+    out[at++] = 0x20;
+    out.set(e.name, at);
+    at += e.name.length;
+    out[at++] = 0;
+    at += out.write(e.oid, at, "hex");
+  }
+
+  return out;
 }
 
 export interface Commit {

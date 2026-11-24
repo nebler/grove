@@ -1,8 +1,8 @@
-import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
+import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES, TIP_LINE_BYTES, TIP_PREFIX_BYTES } from "./limits.js";
 import { tagTarget } from "./format/addon.js";
 import type { ObjectType, WalkBodyType } from "./format/objects.js";
 import { type PackEntry, type StoredObject, TYPE_NUM } from "./format/pack.js";
-import { compress, decompress } from "./format/zlib.js";
+import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
@@ -116,6 +116,14 @@ export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number): Generator
 
 const PARENT_INDEX_ID_COST_BYTES = 100;
 
+const TREE_LINE = /^tree ([0-9a-f]{40})\n/;
+
+function treeLine(z: Buffer): string | null {
+  const prefix = inflatedPrefix(z, TIP_LINE_BYTES);
+
+  return prefix === null ? null : (TREE_LINE.exec(prefix.subarray(0, 46).toString("latin1"))?.[1] ?? null);
+}
+
 const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
 
 function tagPrefixReadCost({ size, stored }: { size: number; stored: number }): number {
@@ -140,6 +148,10 @@ export class Db {
     this.meter = meter;
     this.cache = cache;
     this.#packs = new PackReader(sql, meter, cache);
+  }
+
+  metered(meter: Meter): Db {
+    return new Db(this.#sql, meter, this.cache);
   }
 
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
@@ -608,6 +620,31 @@ export class Db {
     return rows.map((r) => r.oid);
   }
 
+  async singleParentLine(oid: string, most: number): Promise<{ oid: string; n: number }> {
+    const [end] = await this.#sql.execute<{ oid: string; n: number }>(`WITH RECURSIVE line(oid, n) AS (SELECT ?, 0
+        UNION ALL SELECT p.parent, l.n + 1 FROM line l JOIN parents p ON p.oid = l.oid
+        WHERE l.n < ? AND NOT EXISTS (SELECT 1 FROM parents o WHERE o.oid = l.oid AND o.parent <> p.parent))
+      SELECT oid, max(n) AS n FROM line`, oid, most);
+
+    return end ?? { oid, n: 0 };
+  }
+
+  async commitTreeFromPrefix(oid: string): Promise<string | null> {
+    const [loose] = await this.#sql.execute<{ type: ObjectType; prefix: string }>("SELECT type, hex(substr(z, 1, ?)) AS prefix FROM objects WHERE oid = ?", TIP_PREFIX_BYTES, oid);
+
+    if (loose) return loose.type === "commit" ? treeLine(Buffer.from(loose.prefix, "hex")) : null;
+
+    const [found] = await this.#candidates([oid], "stored");
+    const packed = found?.type === "commit" ? packedOf(found) : undefined;
+
+    if (!packed) return null;
+
+    const [entry] = await this.#packs.entries([{ ...packed, len: Math.min(packed.len, TIP_PREFIX_BYTES) }]);
+    const head = entry && entryHead(entry);
+
+    return entry && head?.code === TYPE_NUM.commit ? treeLine(entry.subarray(head.payload)) : null;
+  }
+
   async hasTrigger(name: string): Promise<boolean> {
     return (await this.#sql.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)).length > 0;
   }
@@ -653,6 +690,8 @@ export async function insertParentRows(execute: (query: string, ...params: SqlVa
   if (rows.length) await execute(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
 }
 
+const IN_LIVE_PACK = (oid: string) => `SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(${oid})`;
+
 export interface NewObject {
   o: StoredObject;
 }
@@ -672,31 +711,11 @@ export class Tx extends Db {
 
   async putObjects(rows: NewObject[]): Promise<void> {
     for (const part of chunks(rows, OBJECT_INSERT_ROWS)) {
-      const oids = part.map((r) => r.o.oid);
+      await this.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)
+        WHERE value NOT IN (SELECT oid FROM objects) AND NOT EXISTS (${IN_LIVE_PACK("value")})`, JSON.stringify(part.map((r) => r.o.oid)));
 
-      const packed = await this.#inLivePacks(oids);
-      const fresh = part.filter(({ o }) => !packed.has(o.oid));
-
-      await this.#quarantineNewObjects(oids);
-
-      if (fresh.length) {
-        await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${fresh.map(() => "(?, ?, ?, ?)").join(",")}`,
-          ...fresh.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
-      }
-
+      await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) SELECT column1, column2, column3, column4 FROM (VALUES ${part.map(() => "(?, ?, ?, ?)").join(",")})
+        WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`, ...part.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
     }
-  }
-
-  async #inLivePacks(oids: string[]): Promise<Set<string>> {
-    const rows = await this.all<{ oid: string }>(`SELECT DISTINCT lower(hex(l.oid)) AS oid FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'
-      WHERE l.oid IN (SELECT unhex(value) FROM json_each(?))`, JSON.stringify(oids));
-
-    return new Set(rows.map((r) => r.oid));
-  }
-
-  async #quarantineNewObjects(oids: string[]): Promise<void> {
-    await this.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT column1 FROM (VALUES ${oids.map(() => "(?)").join(",")})
-      WHERE column1 NOT IN (SELECT oid FROM objects)
-      AND NOT EXISTS (SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(column1))`, ...oids);
   }
 }

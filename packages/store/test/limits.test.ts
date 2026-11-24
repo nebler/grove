@@ -15,7 +15,7 @@ import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import type { Limits } from "../src/seams.js";
 import { blobEntry, entryHead, ingestBuffer, ofsBytes, pack, varint } from "./packs.js";
-import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
+import { author, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
 it("rejects an inline lookup above its batch limit before issuing SQL", () => {
@@ -223,6 +223,49 @@ describe("limits charged where bytes are read", () => {
     await repo.commit({ changes: { a: "x" }, message: "m", author });
   });
 
+  it("a commit is held to a push's objects, counting the distinct ones it makes: at the limit it lands, one more is refused with nothing written", async () => {
+    const writes: string[] = [];
+    const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
+    const limited = (maxObjects: number) => new Repository(sql, { limits: { ...LIMITS, maxObjects } });
+    const over = (made: number, limit: number) => (e: Error) => e instanceof LimitError && e.message === `the commit makes ${made} objects, over the limit of ${limit} objects of a push`;
+    const eight = { a: "1", b: "2", "d/c": "3", "d/e/f": "4" };
+
+    await newRepo(sql);
+
+    const outcomes = [];
+
+    for (const [limit, changes] of [[8, eight], [2, { "p/q/r/s/t/u/v/w": null }], [3, { x: "same", y: "same" }], [2, { a: null, b: null, x: null, y: null, d: null }]] as const) {
+      outcomes.push((await limited(limit).commit({ changes, message: "at the limit" })).moved.to === (await limited(limit).resolve("main")));
+    }
+
+    assert.deepEqual(outcomes, [true, true, true, true]);
+    assert.deepEqual(await limited(2).list("main", ""), []);
+
+    writes.length = 0;
+    await assert.rejects(limited(8).commit({ changes: { ...eight, g: "5" }, message: "nine" }), over(9, 8));
+    await assert.rejects(limited(3).commit({ changes: { x: "1", y: "2" }, message: "four" }), over(4, 3));
+    await assert.rejects(limited(1).commit({ changes: { "p/q": null }, message: "two" }), over(2, 1));
+    assert.deepEqual(writes, []);
+  });
+
+  it("the largest commit a push's objects allow lands within its edited trees' budget: 49,898 files in 100 directories, 50,000 objects", async () => {
+    const repo = new Repository(memorySql(), { limits: LIMITS });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const changes = Object.fromEntries(Array.from({ length: 49_898 }, (_, i) => [`d${i % 100}/f${i}`, String(i)]));
+
+    await repo.commit({ changes, message: "50,000 objects" });
+    assert.equal((await repo.metrics()).objects, 50_000);
+  });
+
+  it("a commit of 200,000 deletions, which main accepts, lands", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { ...Object.fromEntries(Array.from({ length: 199_999 }, (_, i) => [`p${i}`, null])), kept: "x" }, message: "200,000" });
+    assert.equal(text(await repo.read("main", "kept")), "x");
+  });
+
   it("include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does", async () => {
     for (const refs of [["refs/tags/outer"], ["refs/tags/a=outer", "refs/tags/b=v1"]]) {
       const git = source();
@@ -261,6 +304,29 @@ describe("limits charged where bytes are read", () => {
 
     assert.ok("deleted" in gc && gc.deleted === 5000, JSON.stringify(gc));
     assert.ok(most <= 2000, `${most} rows in one query`);
+  });
+
+  it("a log's skip charges the commits it may pass before its query runs, and gives back what it did not pass: none selected with no room", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 5; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    const runs = await Promise.all([[0, 3], [3, 3], [100, 3], [100, 10]].map(async ([items = 0, skip = 0]) => {
+      const meter = meterOf({ items });
+      const leftAsItRan: number[] = [];
+      const watched = spied(sql, (q) => void (q.includes("FROM parents") && leftAsItRan.push(meter.left("items"))));
+      const logged = await log(dbOf(watched, meter), "main", 1, skip).then((c) => c.length, (e: Error) => e.message);
+
+      return { items, skip, leftAsItRan, logged, left: meter.left("items") };
+    }));
+
+    assert.deepEqual(runs, [
+      { items: 0, skip: 3, leftAsItRan: [], logged: "over 0 pkt-lines, refs, tree entries or commits", left: 0 },
+      { items: 3, skip: 3, leftAsItRan: [0], logged: "over 3 pkt-lines, refs, tree entries or commits", left: 0 },
+      { items: 100, skip: 3, leftAsItRan: [97], logged: 1, left: 96 },
+      { items: 100, skip: 10, leftAsItRan: [90], logged: 0, left: 95 },
+    ]);
   });
 
   it("a log's walk, skipped commits too, is charged as items", async () => {
@@ -400,6 +466,21 @@ describe("arguments checked at the door, before any work", () => {
     await assert.rejects(repo.readBlob(blob), LimitError);
     await assert.rejects(repo.read("main", "big"), LimitError);
     assert.equal(Buffer.from((await repo.read("main", "small")) ?? []).toString(), "s");
+  });
+
+  it("the file API writes no file it cannot read back: one of 32 MiB that does not compress reads as written, one byte more is refused at commit whatever the host's limits", async () => {
+    const repo = new Repository(memorySql());
+    const largest = randomBytes(32 << 20);
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit({ changes: { f: largest }, message: "largest" });
+    assert.ok(largest.equals((await repo.read("main", "f")) ?? Buffer.alloc(0)));
+
+    const before = await repo.metrics();
+    const over = (e: Error) => e instanceof LimitError && e.message === "g is over the limit of 32 MiB per file";
+
+    await assert.rejects(repo.commit({ changes: { g: Buffer.concat([largest, Buffer.from("x")]) }, message: "over" }), over);
+    assert.deepEqual(await repo.metrics(), before);
   });
 
   it("the commits a log returns are held to 64 MiB together; the ones its offset skips are not", async () => {

@@ -1,6 +1,7 @@
-import { GC_WAIT_MS, MAX_HAVE_IDS, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
-import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, worstCase } from "./admission.js";
-import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
+import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
+import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
+import { type CommitInput, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
 import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
@@ -80,6 +81,13 @@ function branchRef(branch: string): string {
   if (!ref.startsWith("refs/heads/") || !validRefName(ref)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
 
   return ref;
+}
+
+type Committed = { commit: string; moved: RefChange };
+
+interface Again {
+  tier: "one" | "two";
+  reserve: number;
 }
 
 export class Repository {
@@ -243,33 +251,74 @@ export class Repository {
     return this.#request(callMeter(), (d) => filePaths(d, ref, dir));
   }
 
-  async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
-    if (c.branch !== undefined) checkRef(c.branch);
+  async commit(input: CommitInput): Promise<Committed> {
+    const listing = listed(input);
+    const first = await this.#attempt(listing, this.admission ? listedReservation(listing, this.limits) : 0, undefined);
 
-    checkCommit(c, this.limits);
+    if ("commit" in first) return first;
 
-    const entering = this.#enter("commit");
-    const admit = entering && await entering;
+    const second = await this.#attempt(listing, first.reserve, first.tier);
+
+    if (!("commit" in second)) throw new Error("a commit's second attempt asked for a third");
+
+    return second;
+  }
+
+  async #attempt(listing: Listing, reserve: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
+    const admission = this.admission;
+    const admitted = admission?.tryEnter(reserve) ?? (admission ? await admission.enter(reserve, admission.requestWaitMs) : undefined);
+
+    if (admitted === null) throw new BusyError(again ? `the commit's trees and contents need ${reserve} bytes of the memory budget: try again` : undefined);
 
     try {
-      return await this.#request(callMeter(), async (d) => {
-        const { defaultBranch } = await checkWritable(d);
-
-        if (c.branch === undefined && !fullRef(defaultBranch).startsWith("refs/heads/")) {
-          throw new InputError("HEAD does not name a branch; specify a branch to commit to");
-        }
-
-        const branch = branchRef(c.branch ?? defaultBranch);
-
-        const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));
-
-        if ("refused" in written) throw new InputError(written.refused);
-
-        return written;
-      });
+      return await this.#underReservation(listing, reserve, again);
     } finally {
-      admit?.();
+      admitted?.();
     }
+  }
+
+  async #underReservation(listing: Listing, reserved: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
+    const c = staged(listing);
+
+    if (c.branch !== undefined) checkRef(c.branch);
+
+    const size = checkCommit(c, this.limits);
+    const [one, two] = commitTiers(size, this.limits);
+    const tier = again === "two" ? two : one;
+    const fits = !this.admission || tierReservation(size, this.limits, tier) <= reserved;
+    const changed = new BusyError("the commit's contents or the trees on its paths changed while it waited for admission: try again");
+
+    if (again !== undefined && !fits) throw changed;
+
+    try {
+      return await this.#committed(c, { ...tier, writes: fits });
+    } catch (e) {
+      if (again !== undefined && (e instanceof FitsTierOne || e instanceof OverTierOne)) throw changed;
+
+      if (e instanceof FitsTierOne) return { tier: "one", reserve: attemptReservation(size, this.limits, one) };
+
+      if (e instanceof OverTierOne) return { tier: "two", reserve: attemptReservation(size, this.limits, two) };
+
+      throw e;
+    }
+  }
+
+  async #committed(c: Staged, tier: Tier): Promise<Committed> {
+    return this.#request(callMeter(), async (d) => {
+      const { defaultBranch } = await checkWritable(d);
+
+      if (c.branch === undefined && !fullRef(defaultBranch).startsWith("refs/heads/")) {
+        throw new InputError("HEAD does not name a branch; specify a branch to commit to");
+      }
+
+      const branch = branchRef(c.branch ?? defaultBranch);
+
+      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, tier));
+
+      if ("refused" in written) throw new InputError(written.refused);
+
+      return written;
+    });
   }
 
   async log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {

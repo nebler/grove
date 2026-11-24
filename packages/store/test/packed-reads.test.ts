@@ -9,10 +9,11 @@ import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
 import { moveRefs } from "../src/refs.js";
 import { PackReader } from "../src/packs.js";
+import { Repository } from "../src/repository.js";
 import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
 import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
-import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
+import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, smallPushes, stored, text } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
 
 function chainOfAppends(deltas: number) {
@@ -59,6 +60,82 @@ describe("reads of packed objects", () => {
     assert.equal(rows, 0);
     await assert.rejects(dbOf(counting, meterOf({ bytes: 64 << 10 })).object(oid), LimitError);
     assert.ok(rows <= (64 << 10) / CHAIN_ROW_BYTES, `${rows} rows`);
+  });
+
+  it("a chunk is charged what it stores: a cold read through 300 small pushes, a delta in each, reads as git does before any gc", async () => {
+    const git = new Git();
+    const sql = memorySql();
+
+    try {
+      await smallPushes(git, await newRepo(sql), 300);
+
+      const cold = new Repository(sql);
+
+      const files = ["f0", "f3", "f6"];
+
+      assert.deepEqual(await Promise.all(files.map(async (f) => text(await cold.read("main", f)))), files.map((f) => `${git.run("show", `main:${f}`)}\n`));
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a whole chunk is reserved before it is read and charged what it stores: 256 KiB less a byte refuses with no statement run, 256 KiB reads a small pack and keeps its length's worth", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const statements: string[] = [];
+    const watched = spied(sql, (q) => void statements.push(q));
+
+    try {
+      git.write("f", "small\n");
+      await push(git, await newRepo(sql), [git.commit("c")]);
+
+      const [packed] = await sql.execute<{ pack: number; at: number; len: number }>("SELECT pack, at, len FROM located WHERE type = 'blob'");
+      const entry = { pack: packed?.pack ?? 0, at: packed?.at ?? 0, len: packed?.len ?? 0, baseAt: null, base: null };
+      const packBytes = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset").length;
+
+      await assert.rejects(dbOf(watched, meterOf({ bytes: (256 << 10) - 1 })).storedEntries([entry]), LimitError);
+      assert.deepEqual(statements, []);
+
+      const meter = meterOf({ bytes: 256 << 10 });
+      const [read] = await dbOf(watched, meter).storedEntries([entry]);
+
+      assert.deepEqual([read?.length, statements.length, meter.left("bytes")], [entry.len, 1, (256 << 10) - packBytes]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a clean clone's stream reserves each chunk before it reads it and is charged what it stores: 256 KiB less a byte reads nothing, 256 KiB streams a small pack", async () => {
+    const git = new Git();
+    const sql = memorySql();
+
+    try {
+      git.write("f", "small\n");
+      await push(git, await newRepo(sql), [git.commit("c")]);
+
+      const sent = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset");
+      const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+
+      const streamed = async (bytes: number) => {
+        const meter = meterOf({ bytes });
+        const parts: Buffer[] = [];
+
+        try {
+          for await (const b of dbOf(sql, meter).storedBytes(id, 0, sent.length)) parts.push(b);
+        } catch (e) {
+          if (!(e instanceof LimitError)) throw e;
+        }
+
+        return { equal: Buffer.concat(parts).equals(sent), parts: parts.length, left: meter.left("bytes") };
+      };
+
+      assert.deepEqual([await streamed((256 << 10) - 1), await streamed(256 << 10)], [
+        { equal: false, parts: 0, left: (256 << 10) - 1 },
+        { equal: true, parts: 1, left: (256 << 10) - sent.length },
+      ]);
+    } finally {
+      git.remove();
+    }
   });
 
   it("a caller can edit a file it was given without changing what the next read gives", async () => {

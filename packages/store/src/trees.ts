@@ -1,30 +1,69 @@
-import type { Db, Tx } from "./db.js";
-import { LimitError } from "./errors.js";
-import { type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
+import type { Db } from "./db.js";
+import { InputError, LimitError } from "./errors.js";
+import { hashObject } from "./format/addon.js";
+import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, deflateBound } from "./limits.js";
+import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
+import type { Meter } from "./meter.js";
 import { type PathKey, treeEntries } from "./files.js";
-import { putObject } from "./storage.js";
+import type { ObjectBatch } from "./storage.js";
+import { type Content, byteLengthOf } from "./staged.js";
 
-async function readTree(d: Db, oid: string): Promise<Map<PathKey, RawEntry>> {
+const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 4 * name.length;
+
+async function readTree(d: Db, oid: string, edit?: Meter): Promise<Map<PathKey, RawEntry>> {
   const out = new Map<PathKey, RawEntry>();
 
-  for await (const e of treeEntries(d, oid)) out.set(e.name.toString("latin1"), e);
+  for await (const e of treeEntries(d, oid)) {
+    const key = e.name.toString("latin1");
+
+    edit?.charge("bytes", entryBytes(key));
+    out.set(key, e);
+  }
 
   return out;
 }
 
-interface Dir {
-  entries: Map<PathKey, RawEntry | Dir>;
+interface NewFile {
+  mode: string;
+  name: Buffer;
+  oid: string;
+  content: Content;
 }
 
-const isDir = (e: RawEntry | Dir | undefined): e is Dir => e !== undefined && "entries" in e;
-
-async function openDir(d: Db, oid: string): Promise<Dir> {
-  return { entries: await readTree(d, oid) };
+export interface Dir {
+  entries: Map<PathKey, RawEntry | NewFile | Dir>;
 }
 
-export type Content = string | Uint8Array;
+const isDir = (e: RawEntry | NewFile | Dir | undefined): e is Dir => e !== undefined && "entries" in e;
+const isNew = (e: RawEntry | NewFile): e is NewFile => "content" in e;
 
-async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, blob: (c: Content) => Promise<string>) {
+async function openDir(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
+  edit.charge("bytes", EDITED_DIR_BYTES);
+
+  if (oid === null) return { entries: new Map() };
+
+  d.meter.reserve("bytes", (await d.sizeOf(oid)) ?? 0).settle(0);
+
+  return { entries: await readTree(d, oid, edit) };
+}
+
+function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir, edit: Meter) {
+  if (!dir.entries.has(name)) edit.charge("bytes", entryBytes(name));
+
+  dir.entries.set(name, e);
+}
+
+function bytesOf(c: Content): Uint8Array {
+  if ("text" in c) return Buffer.from(c.text);
+
+  const length = byteLengthOf(c.bytes);
+
+  if (length !== c.length) throw new InputError(`a file's ${c.length} bytes changed while it was committed, to ${length}: the commit is refused`);
+
+  return c.bytes;
+}
+
+async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, edit: Meter) {
   const parts = path.split("/");
   const name = parts.pop() ?? path;
   let dir = root;
@@ -32,15 +71,15 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
   for (const part of parts) {
     let e = dir.entries.get(part);
 
-    if (!isDir(e) && e?.mode === TREE_MODE) e = await openDir(d, e.oid);
+    if (!isDir(e) && e?.mode === TREE_MODE) e = await openDir(d, e.oid, edit);
 
     if (!isDir(e)) {
       if (content === null) return;
 
-      e = { entries: new Map() };
+      e = await openDir(d, null, edit);
     }
 
-    dir.entries.set(part, e);
+    place(dir, part, e, edit);
     dir = e;
   }
 
@@ -48,34 +87,146 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
   const mode = !isDir(was) && was?.mode === "100755" ? "100755" : "100644";
 
   if (content === null) dir.entries.delete(name);
-  else dir.entries.set(name, { mode, name: Buffer.from(name, "latin1"), oid: await blob(content) });
+  else place(dir, name, { mode, name: Buffer.from(name, "latin1"), oid: hashObject("blob", bytesOf(content)), content }, edit);
 }
 
-async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
+export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], edit: Meter): Promise<Dir> {
+  const dir = await openDir(d, root, edit);
+
+  for (const [path, content] of changes) await applyChange(d, dir, path, content, edit);
+
+  return dir;
+}
+
+function treeEntriesOf(dir: Dir, ids: Map<Dir, string | null>): RawEntry[] {
   const entries: RawEntry[] = [];
 
   for (const [name, e] of dir.entries) {
-    const oid = isDir(e) ? await writeDir(d, e, max) : null;
-
     if (!isDir(e)) entries.push(e);
-    else if (oid !== null) entries.push({ mode: TREE_MODE, name: Buffer.from(name, "latin1"), oid });
+    else {
+      const oid = ids.get(e) ?? null;
+
+      if (oid !== null) entries.push({ mode: TREE_MODE, name: Buffer.from(name, "latin1"), oid });
+    }
   }
 
-  if (!entries.length) return null;
+  return entries;
+}
+
+const MODE_AT_MOST = 6;
+
+function encodedAtMost(dir: Dir): number {
+  let bytes = 0;
+
+  for (const name of dir.entries.keys()) bytes += MODE_AT_MOST + name.length + 2 + OID_RAW_BYTES;
+
+  return bytes;
+}
+
+function encodingBytes(dir: Dir): number {
+  let bytes = 0;
+
+  for (const name of dir.entries.keys()) bytes += ENCODED_ENTRY_BYTES + 2 * name.length;
+
+  return bytes;
+}
+
+function encoded(dir: Dir, root: Dir, ids: Map<Dir, string | null>, max: number): Buffer | null {
+  const entries = treeEntriesOf(dir, ids);
+
+  if (!entries.length) return dir === root ? encodeTree([]) : null;
 
   const tree = encodeTree(entries);
 
   if (tree.length > max) throw new LimitError(`a directory's tree of ${entries.length} entries is over the limit of ${max / 2 ** 20} MiB per object`);
 
-  return putObject(d, "tree", tree);
+  return tree;
 }
 
-export async function editTree(d: Tx, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number): Promise<string> {
-  const dir = root === null ? { entries: new Map() } : await openDir(d, root);
+function* below(dir: Dir): Generator<Dir> {
+  for (const e of dir.entries.values()) if (isDir(e)) yield* below(e);
 
-  for (const [path, content] of changes) await applyChange(d, dir, path, content, blob);
+  yield dir;
+}
 
-  return (await writeDir(d, dir, max)) ?? putObject(d, "tree", encodeTree([]));
+export interface Made {
+  tree: string;
+  made: Set<string>;
+}
+
+function held<T>(edit: Meter, bytes: number, use: () => T): T {
+  const reserved = edit.reserve("bytes", bytes);
+  const out = use();
+
+  reserved.settle(0);
+
+  return out;
+}
+
+export function objectsMade(root: Dir, max: number, edit: Meter): Made {
+  const made = new Set<string>();
+  const ids = new Map<Dir, string | null>();
+
+  const add = (oid: string) => {
+    if (made.has(oid)) return;
+
+    edit.charge("bytes", EDITED_ID_BYTES);
+    made.add(oid);
+  };
+
+  for (const dir of below(root)) {
+    const oid = held(edit, encodingBytes(dir), () => {
+      const tree = encoded(dir, root, ids, max);
+
+      return tree === null ? null : hashObject("tree", tree);
+    });
+
+    edit.charge("bytes", EDITED_ID_BYTES);
+    ids.set(dir, oid);
+
+    if (oid !== null) add(oid);
+
+    for (const e of dir.entries.values()) if (!isDir(e) && isNew(e)) add(e.oid);
+  }
+
+  edit.reserve("bytes", writingBytes(root, made.size)).settle(0);
+
+  return { tree: ids.get(root) ?? "", made };
+}
+
+function writingBytes(root: Dir, made: number): number {
+  let most = 0;
+  let dirs = 0;
+
+  for (const dir of below(root)) {
+    dirs++;
+    most = Math.max(most, encodingBytes(dir) + 2 * deflateBound(encodedAtMost(dir)));
+  }
+
+  return EDITED_ID_BYTES * (dirs + made) + most;
+}
+
+export async function writeTree(batch: ObjectBatch, root: Dir, max: number, edit: Meter): Promise<void> {
+  const ids = new Map<Dir, string | null>();
+  const written = new Set<string>();
+
+  for (const dir of below(root)) {
+    for (const e of dir.entries.values()) {
+      if (isDir(e) || !isNew(e) || written.has(e.oid)) continue;
+
+      edit.charge("bytes", EDITED_ID_BYTES);
+      written.add(e.oid);
+      await batch.put("blob", bytesOf(e.content), e.oid);
+    }
+
+    const encoding = edit.reserve("bytes", encodingBytes(dir) + 2 * deflateBound(encodedAtMost(dir)));
+    const tree = encoded(dir, root, ids, max);
+    const oid = tree === null ? null : await batch.put("tree", tree);
+
+    encoding.settle(0);
+    edit.charge("bytes", EDITED_ID_BYTES);
+    ids.set(dir, oid);
+  }
 }
 
 export interface PathChange {

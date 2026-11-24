@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type SqliteFile, sqliteFile } from "../../../examples/workspace/sqlite.js";
 import { Db } from "../src/db.js";
+import { LimitError } from "../src/errors.js";
 import { Repository } from "../src/repository.js";
 import { fetchMeter } from "../src/meter.js";
 import type { Limits } from "../src/seams.js";
@@ -140,9 +141,15 @@ async function overObjects() {
   for (let i = 0; i < OVER_OBJECTS; i++) many[`d${i % 100}/f${i}`] = `${i}\n`;
 
   const before = peakMiB();
-  const took = await ms(() => repo.commit({ expect: null, message: "many files", changes: many }));
+  let refused = "";
 
-  console.log(JSON.stringify({ took, objects: (await repo.metrics()).objects, before, after: peakMiB() }));
+  const took = await ms(() => repo.commit({ expect: null, message: "many files", changes: many }).catch((e: Error) => {
+    if (!(e instanceof LimitError)) throw e;
+
+    refused = e.message;
+  }));
+
+  console.log(JSON.stringify({ took, refused, objects: (await repo.metrics()).objects, before, after: peakMiB() }));
 }
 
 function git(cwd: string, ...args: string[]): Buffer {
@@ -308,7 +315,7 @@ async function bench() {
   const over = JSON.parse(execFileSync(process.execPath, [...process.execArgv, process.argv[1] ?? "", "over"], { encoding: "utf8" }));
 
   report(`a commit of ${OVER_OBJECTS} files under Artifacts' limits (50,000 objects a push), in its own process`,
-    `accepted, ${once(Number(over.took))}, ${Number(over.objects)} objects; that process's peak RSS ${String(over.before)} MiB before the commit, ${String(over.after)} MiB after`);
+    `${over.refused ? `refused (${String(over.refused)})` : "accepted"}, ${once(Number(over.took))}, ${Number(over.objects)} objects stored; that process's peak RSS ${String(over.before)} MiB before the commit, ${String(over.after)} MiB after`);
 
   console.log(`\n| what | figure (a timing says its statistic) | peak RSS so far |\n|---|---|---|`);
 

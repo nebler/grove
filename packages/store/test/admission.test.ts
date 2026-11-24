@@ -94,7 +94,6 @@ describe("Admission", () => {
     assert.equal(worstCase("unbundle", PROD_LIMITS), worstCase("push", PROD_LIMITS) + PROD_LIMITS.maxPushBytes);
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
-    assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("unbundle", PROD_LIMITS));
     assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS) + worstCase("fetch", PROD_LIMITS));
@@ -121,7 +120,6 @@ describe("Admission", () => {
       unbundle: worstCase("unbundle", PROD_LIMITS),
       fetch: worstCase("fetch", PROD_LIMITS),
       gc: worstCase("gc", PROD_LIMITS),
-      commit: worstCase("commit", PROD_LIMITS),
       updateRefs: worstCase("updateRefs", PROD_LIMITS),
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
@@ -130,11 +128,46 @@ describe("Admission", () => {
       unbundle: 360_170_112,
       fetch: 285_212_672,
       gc: 536_870_912,
-      commit: 134_217_728,
       updateRefs: 68_157_440,
       clone: 645_382_784,
       minimum: 930_595_456,
     });
+  });
+
+  it("a commit is admitted on what its keys need, and again once on what its contents turn out to: 3 files once at 75,505,581, 64 MiB with a 32 MiB file at 159,626,056 then in tier one at 338,807,196, and a byte less than that is busy", async () => {
+    const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
+    const files = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`f${String(i).padStart(5, "0")}`, "x"]));
+    const large = { changes: { ...files, a: Buffer.alloc(32 << 20), b: Buffer.alloc((32 << 20) - 140_003) }, message: "m" };
+    const outcomes = [];
+
+    for (const budget of [338_807_196, 338_807_195]) {
+      const asked: number[] = [];
+      const admission = new Admission(budget, { requestWaitMs: 25 });
+      const [tryEnter, enter] = [admission.tryEnter.bind(admission), admission.enter.bind(admission)];
+
+      admission.tryEnter = (bytes) => {
+        const granted = tryEnter(bytes);
+
+        if (granted) asked.push(bytes);
+
+        return granted;
+      };
+
+      admission.enter = (bytes, waitMs) => (asked.push(bytes), enter(bytes, waitMs));
+
+      const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
+
+      await repo.init({ defaultBranch: "main" });
+
+      for (const c of [small, large]) outcomes.push(await repo.commit(c).then(() => "landed", (e: Error) => (e instanceof BusyError ? "busy" : e.message)));
+
+      outcomes.push(asked);
+    }
+
+    assert.deepEqual(outcomes, [
+      "landed", "landed", [75_505_581, 159_626_056, 338_807_196],
+      "landed", "busy", [75_505_581, 159_626_056, 338_807_196],
+    ]);
   });
 
   it("refuses to construct a Repository with an Admission and non-finite limits", () => {
@@ -1215,6 +1248,7 @@ describe("store admission across shared repositories", () => {
     assert.ok(held);
 
     await assert.rejects(repo.commit({ changes: { b: "2" }, message: "busy" }), (e: Error) => e instanceof BusyError && e instanceof LimitError);
+    await assert.rejects(repo.commit({ changes: { "c/d": "a file under", c: "a file" }, message: "sorted only once admitted" }), BusyError);
     await assert.rejects(repo.updateRefs([{ name: "refs/heads/b", expect: null, to: commit }]), BusyError);
     await assert.rejects(repo.bundle(), BusyError);
     await assert.rejects(repo.unbundle((async function* () {})()), BusyError);

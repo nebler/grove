@@ -1,13 +1,17 @@
-import { MAX_PATH_BYTES } from "./limits.js";
-import { types } from "node:util";
+import { EDITED_ENTRY_BYTES, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
+import { editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
+import { addon, checksOf } from "./format/addon.js";
+import { rustChecks } from "./format/checked.js";
+import type { Tier } from "./admission.js";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit, isOid } from "./format/objects.js";
 import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
-import { markGcNeeded, putObject } from "./storage.js";
-import { type Content, editTree } from "./trees.js";
+import { ObjectBatch, markGcNeeded } from "./storage.js";
+import { type Content, DIRECTORY_BYTES, type Staged, type StagedFile, directoriesOf, newStateOf } from "./staged.js";
+import { editTree, objectsMade, writeTree } from "./trees.js";
 
 export interface Person {
   name: string;
@@ -41,8 +45,8 @@ function chargeAuthorAndCommitter(author: Person, charge: (value: string) => voi
 
 const parentFirstPathKey = (path: string) => path.replaceAll("/", "\0");
 
-function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
-  const paths = Object.entries(changes).map(([path, content]) => ({ key: parentFirstPathKey(path), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+export function checkWritesDoNotOverlapChanges(files: StagedFile[]): void {
+  const paths = files.map(({ path, content }) => ({ key: parentFirstPathKey(path), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   const above: typeof paths = [];
 
   for (const p of paths) {
@@ -60,53 +64,106 @@ function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
   }
 }
 
-export function checkCommit(c: CommitInput, limits: Limits) {
+export class OverTierOne extends LimitError {}
+
+export class FitsTierOne extends LimitError {}
+
+export interface CommitSize {
+  declared: number;
+  staging: number;
+  trees: number;
+  largest: number;
+  newState: number;
+}
+
+
+
+
+const SIGNATURE_BYTES = 26;
+const COMMIT_LINES_BYTES = 115;
+
+function commitAtMost(c: Staged): number {
+  const who = c.author ?? GROVE;
+
+  return COMMIT_LINES_BYTES + 2 * (Buffer.byteLength(who.name) + Buffer.byteLength(who.email) + SIGNATURE_BYTES) + Buffer.byteLength(c.message);
+}
+
+const sizeOf = (content: Content | null, max: number) => (content === null ? 0 : "text" in content ? bytesOf(content.text, max) : content.length);
+
+export function checkCommit(c: Staged, limits: Limits): CommitSize {
   if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
 
-  let left = limits.maxPushBytes;
+  let declared = 0;
+  let largest = 0;
+  let newState = DIRECTORY_BYTES;
+  let trees = 1;
+  const maxFile = fileLimit(limits.maxFileBytes);
 
-  const hold = (s: string | Uint8Array) => {
-    left -= bytesOf(s, left);
+  const hold = (bytes: number) => {
+    declared += bytes;
 
-    if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes / 2 ** 20} MiB of a push`);
+    if (declared > limits.maxPushBytes) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes / 2 ** 20} MiB of a push`);
   };
 
-  if (c.author) chargeAuthorAndCommitter(c.author, hold);
+  const holdText = (s: string) => hold(bytesOf(s, limits.maxPushBytes - declared));
 
-  hold(c.message);
+  if (c.author) chargeAuthorAndCommitter(c.author, holdText);
+
+  holdText(c.message);
 
   if (c.author && !(plain(c.author.name) && plain(c.author.email))) throw new InputError("an author's name and email can't hold <, >, a newline or NUL");
 
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
-  for (const [path, content] of Object.entries(c.changes)) {
+  for (const { path, content } of c.files) {
     if (overBytes(path, MAX_PATH_BYTES)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 
     if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path.slice(0, 100)}`);
 
-    hold(path);
+    holdText(path);
+    newState += newStateOf(path);
+    trees += directoriesOf(path);
 
-    const size = content === null ? 0 : bytesOf(content, limits.maxFileBytes);
+    const size = sizeOf(content, maxFile);
 
-    if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes / 2 ** 20} MiB per file`);
+    if (size > maxFile) throw new LimitError(`${path} is over the limit of ${maxFile / 2 ** 20} MiB per file`);
 
-    if (content !== null) hold(content);
+    hold(size);
+    largest = Math.max(largest, size);
   }
 
-  checkWritesDoNotOverlapChanges(c.changes);
+  return { declared, staging: c.files.length * STAGED_FILE_BYTES, trees, largest: Math.max(largest, commitAtMost(c)), newState };
 }
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };
 
-export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: number): Promise<Written> {
-  const at = new Date();
-  const current = await tx.ref(branch);
+const pathsBytes = (files: StagedFile[]) => files.reduce((n, f) => n + EDITED_ENTRY_BYTES + 3 * Buffer.byteLength(f.path), 0);
 
-  if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
+const commitBytes = (c: Commit) =>
+  46 + 48 * c.parents.length + 8 + Buffer.byteLength(c.author) + 11 + Buffer.byteLength(c.committer) + 1 + Buffer.byteLength(c.message);
 
-  const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", types.isUint8Array(content) && !types.isSharedArrayBuffer(content.buffer) ? content : Buffer.from(content)), max);
+const refusalOf = (tier: Tier) => (tier.first ? OverTierOne : LimitError);
+
+async function tipTree(tx: Tx, tip: string, tier: Tier): Promise<string> {
+  return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter(tier.tipBytes, refusalOf(tier))), tip)).commit.tree;
+}
+
+async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, tier: Tier): Promise<string> {
+  const root = current === null ? null : await tipTree(tx, current, tier);
+  const edit = editMeter(tier.edit, refusalOf(tier));
+  const reads = tx.metered(treeReadMeter(tier.treeBytes, refusalOf(tier)));
+
+  edit.charge("bytes", pathsBytes(c.files));
+  checkWritesDoNotOverlapChanges(c.files);
+
+  const changes = c.files.map(({ path, content }): [PathKey, Content | null] => [keyOf(path), content]);
+  const edited = await editTree(reads, root, changes, edit);
+  const { tree, made } = objectsMade(edited, max, edit);
+
+  if (made.size + 1 > maxObjects) throw new LimitError(`the commit makes ${made.size + 1} objects, over the limit of ${maxObjects} objects of a push`);
+
   const who = c.author ?? GROVE;
+  const at = new Date();
 
   const commit: Commit = {
     tree,
@@ -116,12 +173,30 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
     message: c.message.endsWith("\n") ? c.message : `${c.message}\n`,
   };
 
-  const body = encodeCommit(commit);
+  const bytes = commitBytes(commit);
 
-  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
+  if (bytes > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
 
-  const oid = await putObject(tx, "commit", body);
-  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
+  if (!tier.writes) throw new FitsTierOne("the commit's contents need more than its keys' reservation, and its trees fit tier one");
+
+  const batch = new ObjectBatch(tx);
+
+  await writeTree(batch, edited, max, edit);
+
+  const oid = await batch.put("commit", encodeCommit(commit));
+
+  await batch.flush();
+
+  return oid;
+}
+
+export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, tier: Tier): Promise<Written> {
+  const current = await tx.ref(branch);
+
+  if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
+
+  const oid = await stored(tx, current, c, max, maxObjects, tier);
+  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], undefined, rustChecks(checksOf(addon), undefined, tier.edit));
 
   if (result?.ok) return { commit: oid, moved: result.change };
 

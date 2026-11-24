@@ -192,7 +192,7 @@ memory, refused before it is trusted".
 | `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's base dies |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
-| `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query |
+| `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query, and a `log` skip its offset |
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy`, `clean` (the clean clone, below), `forkedAt` (the highest pack id a fork inherited, gc step 7) |
 
@@ -236,17 +236,44 @@ again (on workerd's `main`, 132,651 objects: 34,135 chunk rows read for one clon
 19,928 slices after). A fetch's stream reads its chunks whole. It inflates each entry in Node's zlib
 and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
-on the object asked for, not on its bases. It charges the meter for each chunk it reads and each
-body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
+on the object asked for, not on its bases. It charges the meter for each chunk it reads whole a full 256 KiB before the read, and gives back
+after it what the chunk did not hold (a pack's last chunk is short), so a chunk costs what it stores
+and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
 Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
 cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
-caller a copy, so a caller that edits what it was given changes no later read.
+caller a copy, so a caller that edits what it was given changes no later read. The other way, a commit
+reads its caller's object once, as `commit` is called and before it awaits anything (`staged.ts`:
+the branch, the expected tip, the message and the author's name and email, each a primitive string,
+and each own key of its changes with its content, a string, `null` or a `Uint8Array` (a `Buffer` is
+one; a `DataView` and other typed arrays are refused), whose size is read through the built-in
+`%TypedArray%` getters, never the view's own properties, and kept as a view of the store's own over
+the same memory, 128 bytes a path reserved for it, `STAGED_FILE_BYTES`), so that after it every value
+is a primitive or an object the store made; and everything after (the limits, the count, the reservation, the edit, the hashing and the storing)
+works from that snapshot alone. It copies no bytes, and stores no id and bytes from two readings of
+them: it refuses bytes whose length is not the one it took where it hashes them; a
+commit hashes a file to count it, then hashes it again in the same synchronous step as it compresses
+it to store it, and refuses the commit if the two ids differ (its caller changed the bytes in between);
+a push's piece of body, which the core has just read, is copied whole into the pack's blocks before
+anything awaits (`PackWriter.append` flushes after the copy, in statements of 32 rows, and mid-piece
+only once `UNSTORED_BLOCKS`, 48, whole blocks are unstored: between appends at most 31 whole blocks
+and one partial are, during a push's copy of a 1 MiB piece at most 35 and one partial, so only a
+repack's own entries reach 48).
 
 Every host's `Sql` implementation runs transactions one at a time. Standalone statements wait
 for an open transaction to finish, run atomically, and are seen in the order the caller awaits
 them. OpenOrange queues statements that its transaction API would otherwise refuse.
 Request writes use a transaction handle. Schema migration and initial settings use standalone
 statements under the same SQL contract.
+
+A `log` skips its offset along the index: one recursive query follows up to 4,096 commits
+(`SKIP_PAGE_COMMITS`, and no more than the meter's items left: all of them charged before the query
+runs, and what it did not pass given back) while each has
+one parent row, since the index does not record which parent is first; at a merge, or a commit with no
+row, it reads the commit for its first parent. It trusts the index as it trusts the database: the rows
+are written from checked commits in the transaction that publishes them and deleted with them by gc,
+so a wrong row (one a host's own SQL wrote) would send it down that edge, unchecked against the
+commit's body. 50 commits at offset 500 of 1,000 file-API commits took
+53 statements against 552 when every skipped commit was read.
 
 The parents index gives a root commit a row with an empty parent, so an indexed root is
 distinguishable from a commit with no index row. The migration drops the old quarantine
@@ -551,7 +578,19 @@ depend on the order of the changes.
 ## Limits
 
 Cloudflare Artifacts' (grove-artifacts `LIMITS`): a push of 64 MiB, 50,000 objects, 1 MiB of ref
-commands; a file of 32 MiB (also every tree and commit the file API makes). A repository name: a
+commands; a file of 32 MiB (also every tree and commit the file API makes). A file-API commit is
+held to a push's bytes and objects: it builds its new tree in memory first (reading, charged, the trees
+on the paths it changes), counts the distinct objects it makes (its new blobs, each directory's tree
+that is left with entries, the root's tree and the commit) and refuses past `maxObjects` before it
+writes a row. What that edit holds is charged before it is held, against a budget of its own
+(below): each directory 384 bytes, each entry of a directory's map 384 bytes and four times its name
+(about twice what V8 was measured to keep: 225 and 318), each id its counting and writing keep 128,
+the list of its paths 384 and three times each path, the trees it reads along its paths as they
+inflate, and each tree it encodes while it makes it (160 bytes and twice the name an entry for the
+encoder's output, order and keys, and twice zlib's `deflateBound` for its compressed pieces and their
+join). The largest commit a push's 50,000 objects allow, 49,898 files in 100 directories, peaked at
+51.4 MiB of its 64 in tier one; 50 paths each 2,000 directories deep land in tier two, as on `main`,
+and under a 3 GiB budget are busy before a row is written ("A commit's reservation", below). A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63, and never ending in `.git` (which
 would produce `.git.git` remotes). Token lifetimes: 60 s to a year; expired and revoked tokens stay
 for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Commit inputs accept
@@ -595,7 +634,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
 | Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (the commits and trees of a push of the expressjs/express repository are 9 MiB; past it the check reads them back from the stored pack: at 16 MiB workerd's check took 2.75 s on this Mac against 2.2 s at 64, docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
-| File API whole-object read (`READ_BYTES`) | 64 MiB (twice the file limit so the path's trees fit beside the largest file) |
+| File API whole-object read (`READ_BYTES`) | 64 MiB, twice the largest file a commit writes (`MAX_FILE_BYTES`, 32 MiB, below the host's `maxFileBytes` if that is larger: a commit refuses a larger file, since it could not be read back), so that the trees on its path and its commit fit beside it while they come to under 32 MiB together |
 | Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation; the rest are ignored, which costs only a larger pack) |
 | Annotated tag chain depth (`MAX_TAG_CHAIN_DEPTH`) | 100 |
 | Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files) |
@@ -611,8 +650,10 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 
 Whole-object reads test the stored size before inflating the body.
 
-File-API inserts use at most 800 parameters per statement to stay within SQLite's historical
-999-parameter limit; a push's index rows go in as one JSON parameter of 2,000 rows, and its chunks
+A file-API commit writes its objects in batches of at most 200 (`OBJECT_INSERT_ROWS`, 800 parameters, within
+SQLite's historical 999-parameter limit) and 8 MiB compressed (`PUSH_BATCH_BYTES`, or one larger object
+alone): a statement quarantining their ids as one JSON parameter, and one inserting their bodies as bound
+parameters, as a push writes its index rows and its chunks; a push's index rows go in as one JSON parameter of 2,000 rows, and its chunks
 32 to a statement (96 parameters, 8 MiB). Ref conflict checks pass up to roughly 2,000 parent paths to `json_each`
 as one parameter so long ref names fit under the same SQLite limit. Push and GC write batches keep ordinary transactions under Rivet's
 128 MiB limit on changed pages.
@@ -693,11 +734,98 @@ reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 Mi
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
 `GC_WALK_BYTES + GC_PLAN_BYTES` (512 MiB), within which a repack's blocks being written (16 MiB) and
-one run of entries read (8 MiB) fit, since the walk is closed by then; file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
-(128 MiB); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
+one run of entries read (8 MiB) fit, since the walk is closed by then; a file-API `commit` reserves what it will do (below, "A commit's reservation"); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
 `Admission` before taking the repository lock for the reserved work and releases the lock first.
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.
+
+**A commit's reservation.** A commit's snapshot exists only while a reservation that covers it is
+held. At the call, synchronously, the commit reads its input's `changes` once and lists that
+object's own keys once (the engine builds the list whole, for an object as for a `Proxy`'s `ownKeys`,
+whatever the store does: no JavaScript call lists keys lazily); it keeps that list, the one thing it
+holds before admission, and the commit is of exactly those paths: they are never listed again. From
+the keys it sums what admission needs (their count, their UTF-8 bytes counted from their code units,
+the directories they name and the bound `n` below). Each attempt reserves, for what it knows, tier
+one's or tier two's figure with 8 MiB (`CONTENT_ALLOWANCE_BYTES`) more for contents, message and author
+it has not read or that may change while it waits; the first knows only the keys. Inside its
+reservation an attempt builds the snapshot from the kept keys, reading each value once (128 bytes a
+path, `STAGED_FILE_BYTES`, `s` in all, the key list's share among them): a key the caller has since
+removed refuses the commit, and a key added since is not seen. The snapshot lives in a call the
+attempt awaits and releases its reservation after, so neither exists without the other: an attempt
+abandoned for a larger reservation drops its snapshot, and anything sized from it, before it gives
+the reservation back, and the second attempt builds the snapshot again from the same keys. Values are
+therefore read once an attempt, and what lands is what the landing attempt read. Admission is granted
+at once when nothing waits and the budget has room, and then nothing runs between the call and the
+first snapshot; while a commit waits, its caller runs. From the snapshot `checkCommit` returns its declared bytes `d` (paths,
+contents, message and author, as charged against `maxPushBytes`), its largest object `o` (its largest
+file, or the commit it will make: 115 bytes of lines, the message, and the author and committer at 26
+bytes beside their names and emails, at most the largest file a commit writes), the directories its
+paths name `t` (the root and each path's, at most the trees it can read), and the bound `n` on the
+state its paths can make: per path of `k` components and `b` bytes, `(k − 1)` directories at 384 + 3 ×
+128, `(k + 1)` entries at 384, `7b` and two ids, plus the root. A file's content is a string, a
+`Uint8Array` or `null` (a deletion); `undefined` is refused, as is a path no longer among the
+changes' own keys.
+
+A read holds more than the meter charges for it: a loose object comes back as hex (twice its stored
+bytes), is decoded into a buffer (once), inflates into zlib's pieces and then their join (twice its
+size), and is parsed (once); a packed one comes back as its chunks' hex and their buffers and its
+joined entry, then inflates and is parsed. So a read holds at most six times (`READ_HELD_PER_BYTE`)
+what it is charged.
+
+A commit runs in one of two tiers, each a reservation and the meters it was sized from. A tier's
+three phases follow one another, each after the last let go of what it held, so it reserves
+`d + s + max(tip, written, checked)` with, for its edit's budget `E`, its trees' meter `T` and its
+tip's meter `P`:
+
+- `tip = 6 × min(P, maxFileBytes)`. The branch's tip is read for its tree's line alone: the first
+  1 KiB (`TIP_PREFIX_BYTES`) of its stored stream, inflated to at most 1 MiB, or its entry's first
+  1 KiB in its pack. Only a tip stored as a delta, or whose stream pads its first line past that, is
+  read whole, on the meter `P` (`test/tips.test.ts`: a pushed 2 MiB tip padded with 193 empty
+  stored blocks before its line is read by its prefix, with 194 whole; in tier one a padded tip is
+  read whole up to a commit of exactly 1 MiB, a delta tip up to a message of 524,052 bytes, its base
+  and itself both charged).
+- `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
+  one at a time on the meter `T`, each charged its stored size from its lookup before its body is
+  read, into the edit's state; then it writes, holding a batch under 8 MiB and the copy SQLite binds
+  of it, and the one blob or commit being compressed, `c(o) = o + 2 × deflateBound(o)` (its bytes,
+  zlib's pieces and their join; trees are compressed within `E`, and the room writing needs is
+  checked before a row is written). The quarantine statement's JSON of at most 200 ids is a few KiB.
+- `checked = E + 6 × max(8 MiB, o, min(E / 4, the largest file a commit writes))`. The ref move's
+  check walks within `E`, and reads the commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or
+  one larger object: a special file up to `o`, or a tree, which encodes to at most a quarter of what
+  its entries were charged and to no more than a commit writes).
+
+Tier one is the small one: `E = min(64 MiB, 2 × (n + 8 MiB))` (8 MiB, `EXISTING_TREE_BYTES`, for
+the entries of the trees on its paths that are already stored, and twice the whole because each
+tree's encoding, charged while it is made, is at most what its entries were charged: per entry 160 +
+2 × name and its compressed share against 384 + 4 × name), `T = 4 MiB` (`TREE_READ_BYTES`) and
+`P = 1 MiB` (`TIP_READ_BYTES`). Tier two is what the store's own limits let a commit read and hold,
+main's: the request's 262,144 items for the trees' entries, at most a file's size (`maxFileBytes`)
+for each tree and for the tip, and the request's 1 GiB in all: `T = min(1 GiB, t × maxFileBytes)`,
+`E = 2 × (n + 262,144 × 384 + 4 × T)`, `P = maxFileBytes`. A commit enters on its keys' reservation and runs tier one under it. If its snapshot shows that
+writing in tier one needs more than that reservation (its contents are larger than the 8 MiB allowed
+for), it still reads its tip and its trees and builds its edit under tier one's meters, which that
+reservation covers, and stops before it writes a row; if one of tier one's meters refuses (a tree on
+its paths, its tip or its edit does not fit), it stops there, having written nothing, since writing
+begins only once its room is known. Either way it leaves admission and enters it again once, with
+tier one's figure for a commit whose trees fitted and tier two's for one whose did not, and runs from
+the start, as a push's retry starts over; if what it reads then needs more than that (its contents
+grew past the allowance, or its branch moved and its trees no longer fit), it is busy rather than
+trying a third time. No
+reservation is held while another is waited for, so nothing waits in a cycle. If tier two does not
+fit the budget the commit is busy, with a message that names what its trees need. Tier two refuses
+only by main's limits and the two this work added (the object limit and the 32 MiB file).
+
+Under Artifacts' limits a commit of 3 one-byte files is admitted on its keys at 75,505,581 bytes
+and needs 67,116,977 of them in tier one (the check's reads dominate); a commit of 64 MiB with a
+32 MiB file among 20,002 is admitted on its keys at 159,626,056 and again in tier one at 338,807,196; a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
+`maxPushBytes` raised to 128 MiB) on its keys at 177,697,658 and again in tier one at 260,777,825. A root tree holds a one-file commit in tier one up to 24,673 names of 10 bytes; past it,
+the commit (admitted on its keys at 75,501,199) runs in tier two at 679,480,984 bytes (`T` = 32 MiB, one tree). On a root tree of 200,000
+such names (7.6 MB), the commit's process held at most 211 to 223 MB above what it held before (three
+runs, heap and external memory sampled at every statement and every charge, garbage included): a
+third of that bound, which also covers the larger trees main accepts. Where `main` reserved 128 MiB for
+every commit (and counted neither the reads' hex nor the edit), the 3 GiB default budget holds 42
+small commits at once, and 4 in tier two.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
 nearly one offset per object when a pack consists of deep delta chains. So is the window a fetch's
@@ -805,10 +933,14 @@ or values whose byte count overflows safe integers).
   pack them.
 - **Delta chains are as deep as the pushes made them.** A thin push makes a changed tree a delta on
   the version the server has, so after 1,000 small pushes a tree that each one changed has a chain
-  1,000 deep; gc keeps the chains, and a cold read of a file there made 87 statements (18 ms) once
-  the packs were joined. Before they are, each level is in a pack of its own whose last chunk a read
-  charges as a whole 256 KiB, so a cold read through some 250 such levels is refused at the 64 MiB
-  read limit (measured after 1,000 pushes, before gc; gc runs once 16 small packs are there).
+  1,000 deep; gc keeps the chains, and a cold read of a file there made 87 statements (15 ms) once
+  the packs were joined. Before they are, each level is in a pack of its own, and the same read made
+  2,055 statements (74 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
+  there).
+- **A pushed file the file API cannot read.** A commit writes no file over 32 MiB, but a host whose
+  `maxFileBytes` is larger lets a push store larger ones: they clone and fetch, and `read` returns them
+  while the file, its commit and the trees on its path come to at most 64 MiB together, and refuses them
+  past it. So a file of 32 MiB reads only while that commit and those trees come to under 32 MiB.
 - **An object a push resends is stored again** in that push's pack (git resends what the server's
   refs do not show it has). Reads take one row for it, and clones walk until gc deletes the copy's
   row; its bytes stay until its pack goes.

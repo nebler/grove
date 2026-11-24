@@ -13,17 +13,26 @@ const SAY: Record<Counter, (limit: number) => string> = {
   reach: (l) => `over ${mib(l)} of commits and tags to look through`,
 };
 
+export interface Reservation {
+  settle(used: number): void;
+}
+
 export class Meter {
   readonly #limit: Allowance;
   readonly #left: Allowance;
+  readonly #say: Record<Counter, (limit: number) => string>;
 
-  constructor(allowance: Allowance) {
+  readonly #refusal: new (message: string) => LimitError;
+
+  constructor(allowance: Allowance, say: Partial<Record<Counter, (limit: number) => string>> = {}, refusal: new (message: string) => LimitError = LimitError) {
     this.#limit = { ...allowance };
     this.#left = { ...allowance };
+    this.#say = { ...SAY, ...say };
+    this.#refusal = refusal;
   }
 
   charge(c: Counter, n: number): void {
-    if (!this.take(c, n)) throw new LimitError(SAY[c](this.#limit[c]));
+    if (!this.take(c, n)) throw new this.#refusal(this.#say[c](this.#limit[c]));
   }
 
   take(c: Counter, n: number): boolean {
@@ -34,12 +43,29 @@ export class Meter {
     return true;
   }
 
+  reserve(c: Counter, n: number): Reservation {
+    this.charge(c, n);
+
+    let open = true;
+
+    return {
+      settle: (used) => {
+        if (!open) throw new Error(`a reservation of ${n} ${c} settled twice`);
+
+        if (!(used >= 0 && used <= n)) throw new RangeError(`${used} ${c} used of a reservation of ${n}`);
+
+        open = false;
+        this.#left[c] += n - used;
+      },
+    };
+  }
+
   left(c: Counter): number {
     return this.#left[c];
   }
 
   exhausted(c: Counter, cause: Error): LimitError {
-    return new LimitError(SAY[c](this.#limit[c]), { cause });
+    return new LimitError(this.#say[c](this.#limit[c]), { cause });
   }
 }
 
@@ -48,6 +74,14 @@ export const pushMeter = (bytes = PUSH_BYTES) => new Meter({ bytes, items: DEFAU
 export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITEMS, reach: REACH_BYTES });
 
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
+
+type Refusal = new (message: string) => LimitError;
+
+export const editMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` }, refusal);
+
+export const tipReadMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the branch's tip is a commit over ${mib(l)} whose tree's line is not where it is read first: it can't be committed on` }, refusal);
+
+export const treeReadMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the trees on the commit's paths come to over ${mib(l)}` }, refusal);
 
 export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 

@@ -1,9 +1,11 @@
-import { BASE_BYTES, CHECK_BYTES, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, CONTENT_ALLOWANCE_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import type { CommitSize } from "./commit.js";
+import type { Listing } from "./staged.js";
 import type { Limits } from "./seams.js";
 
 export type Release = () => void;
 
-export type AdmissionKind = "push" | "unbundle" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
+export type AdmissionKind = "push" | "unbundle" | "fetch" | "gc" | "updateRefs" | "clone";
 
 export interface AdmissionOptions {
   requestWaitMs?: number;
@@ -53,13 +55,52 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
       return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":
       return GC_WALK_BYTES + GC_PLAN_BYTES;
-    case "commit":
-      return limits.maxPushBytes + CHECK_BYTES;
     case "updateRefs":
       return CHECK_BYTES + limits.maxRefBytes;
     case "clone":
       return worstCase("fetch", limits) + worstCase("unbundle", limits);
   }
+}
+
+export interface Tier {
+  first: boolean;
+  writes: boolean;
+  edit: number;
+  treeBytes: number;
+  tipBytes: number;
+}
+
+const compressing = (bytes: number) => bytes + 2 * deflateBound(bytes);
+
+export function commitTiers(size: CommitSize, limits: Limits): [Tier, Tier] {
+  const trees = Math.min(PUSH_BYTES, size.trees * limits.maxFileBytes);
+
+  return [
+    { first: true, writes: true, edit: Math.min(EDIT_BYTES, 2 * (size.newState + EXISTING_TREE_BYTES)), treeBytes: TREE_READ_BYTES, tipBytes: TIP_READ_BYTES },
+    { first: false, writes: true, edit: 2 * (size.newState + DEFAULT_METER_ITEMS * EDITED_ENTRY_BYTES + 4 * trees), treeBytes: trees, tipBytes: limits.maxFileBytes },
+  ];
+}
+
+export function tierReservation(size: CommitSize, limits: Limits, tier: Tier): number {
+  checkAdmissionLimits(limits);
+
+  const maxFile = fileLimit(limits.maxFileBytes);
+  const largest = Math.min(size.largest, maxFile);
+  const tip = READ_HELD_PER_BYTE * Math.min(tier.tipBytes, limits.maxFileBytes);
+  const written = tier.edit + Math.max(READ_HELD_PER_BYTE * Math.min(tier.treeBytes, limits.maxFileBytes), 2 * PUSH_BATCH_BYTES + compressing(largest));
+  const checked = tier.edit + READ_HELD_PER_BYTE * Math.max(RUN_BYTES, largest, Math.min(Math.ceil(tier.edit / 4), maxFile));
+
+  return size.declared + size.staging + Math.max(tip, written, checked);
+}
+
+export function attemptReservation(size: CommitSize, limits: Limits, tier: Tier): number {
+  return tierReservation({ ...size, declared: size.declared + CONTENT_ALLOWANCE_BYTES, largest: Math.max(size.largest, CONTENT_ALLOWANCE_BYTES) }, limits, tier);
+}
+
+export function listedReservation(listing: Listing, limits: Limits): number {
+  const size = { declared: listing.pathBytes, staging: listing.keys.length * STAGED_FILE_BYTES, trees: listing.trees, largest: 0, newState: listing.newState };
+
+  return attemptReservation(size, limits, commitTiers(size, limits)[0]);
 }
 
 export function minBudget(limits: Limits): number {
@@ -93,6 +134,16 @@ export class Admission {
 
   get used(): number {
     return this.#used;
+  }
+
+  tryEnter(bytes: number): Release | null {
+    if (!Number.isFinite(bytes) || bytes < 0) throw new RangeError(`invalid reservation size: ${bytes}`);
+
+    if (this.#queue.length > 0 || this.#used + bytes > this.budget) return null;
+
+    this.#used += bytes;
+
+    return this.#releaser(bytes);
   }
 
   enter(bytes: number, waitMs = this.requestWaitMs): Promise<Release | null> {

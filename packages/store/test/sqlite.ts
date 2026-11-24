@@ -22,6 +22,12 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
       db.exec(`INSERT INTO main."${String(t.name)}" SELECT * FROM f."${String(t.name)}"`);
     }
 
+    if (db.prepare("SELECT 1 FROM f.sqlite_master WHERE name = 'sqlite_sequence'").get()) {
+      db.exec("DELETE FROM main.sqlite_sequence; INSERT INTO main.sqlite_sequence SELECT * FROM f.sqlite_sequence");
+    }
+
+    for (const s of db.prepare("SELECT sql FROM f.sqlite_master WHERE type IN ('index', 'trigger', 'view') AND sql IS NOT NULL").all()) db.exec(String(s.sql));
+
     db.exec("DETACH DATABASE f");
   }
 
