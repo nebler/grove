@@ -1,6 +1,7 @@
 export const PUSH_BYTES = 1 << 30;
 export const FETCH_BYTES = 2 ** 32;
-export const READ_BYTES = 64 << 20;
+export const MAX_FILE_BYTES = 32 << 20;
+export const READ_BYTES = 2 * MAX_FILE_BYTES;
 export const REACH_BYTES = 256 << 20;
 export const DEFAULT_METER_ITEMS = 1 << 18;
 export const FETCH_ITEMS = 1 << 20;

@@ -1,6 +1,6 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
 import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, worstCase } from "./admission.js";
-import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
+import { type CommitInput, checkCommit, fileLimit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
 import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
@@ -261,7 +261,7 @@ export class Repository {
 
         const branch = branchRef(c.branch ?? defaultBranch);
 
-        const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));
+        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits)));
 
         if ("refused" in written) throw new InputError(written.refused);
 

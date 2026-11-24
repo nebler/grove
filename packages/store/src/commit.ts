@@ -1,4 +1,4 @@
-import { MAX_PATH_BYTES } from "./limits.js";
+import { MAX_FILE_BYTES, MAX_PATH_BYTES } from "./limits.js";
 import { types } from "node:util";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
@@ -85,10 +85,13 @@ function checkObjectCount(changes: CommitInput["changes"], maxObjects: number): 
   if (objects > maxObjects) throw new LimitError(`the commit writes up to ${objects} objects, over the limit of ${maxObjects} objects of a push`);
 }
 
+export const fileLimit = (limits: Limits) => Math.min(limits.maxFileBytes, MAX_FILE_BYTES);
+
 export function checkCommit(c: CommitInput, limits: Limits) {
   if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
 
   let left = limits.maxPushBytes;
+  const maxFile = fileLimit(limits);
 
   const hold = (s: string | Uint8Array) => {
     left -= bytesOf(s, left);
@@ -111,9 +114,9 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
     hold(path);
 
-    const size = content === null ? 0 : bytesOf(content, limits.maxFileBytes);
+    const size = content === null ? 0 : bytesOf(content, maxFile);
 
-    if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes / 2 ** 20} MiB per file`);
+    if (size > maxFile) throw new LimitError(`${path} is over the limit of ${maxFile / 2 ** 20} MiB per file`);
 
     if (content !== null) hold(content);
   }

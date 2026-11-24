@@ -418,6 +418,21 @@ describe("arguments checked at the door, before any work", () => {
     assert.equal(Buffer.from((await repo.read("main", "small")) ?? []).toString(), "s");
   });
 
+  it("the file API writes no file it cannot read back: one of 32 MiB that does not compress reads as written, one byte more is refused at commit whatever the host's limits", async () => {
+    const repo = new Repository(memorySql());
+    const largest = randomBytes(32 << 20);
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit({ changes: { f: largest }, message: "largest" });
+    assert.ok(largest.equals((await repo.read("main", "f")) ?? Buffer.alloc(0)));
+
+    const before = await repo.metrics();
+    const over = (e: unknown) => e instanceof LimitError && e.message === "g is over the limit of 32 MiB per file";
+
+    await assert.rejects(repo.commit({ changes: { g: Buffer.concat([largest, Buffer.from("x")]) }, message: "over" }), over);
+    assert.deepEqual(await repo.metrics(), before);
+  });
+
   it("the commits a log returns are held to 64 MiB together; the ones its offset skips are not", async () => {
     const repo = new Repository(memorySql());
 
