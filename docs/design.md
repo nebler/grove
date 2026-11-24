@@ -188,7 +188,9 @@ module-level value of the store that grows with data is a `KeptMap` or `KeptList
 with a budget (the request's meter, or an `Allowance` of its own) and charged on every insert; a kept
 value is a string, a number, a boolean, null, bytes, a `KeptMap` or `KeptList`, or a plain record of
 those, checked in one function and frozen as it is kept (a `Map`, a `Set`, an array, a class instance,
-an accessor or a hidden or symbol key is refused, nested or not), so its cost, a function of its
+a hidden or a symbol key is refused, nested or not; an accessor, which freezing would not stop, is
+refused by the build in an object literal or through `Object.defineProperty`, and a class's as a
+class; one in a record made outside the store's source is not seen), so its cost, a function of its
 primitive key and its value, is what is given back when it goes; a list builds an item for keeping only
 after its charge is taken.
 The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
