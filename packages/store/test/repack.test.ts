@@ -176,7 +176,7 @@ describe("gc rewrites packs", () => {
         };
 
         statements.length = 0;
-        await assert.rejects(repack(watched, new Db(watched, unmetered()), spend, 0), LimitError);
+        await assert.rejects(repack(new Db(watched, unmetered()), spend, 0), LimitError);
         outcomes.push({ room, statements: statements.map((q) => q.slice(0, 16)) });
       }
 

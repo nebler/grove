@@ -5,7 +5,7 @@ import { type PackEntry, type StoredObject, TYPE_NUM } from "./format/pack.js";
 import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
-import { Gate, type Sql, type SqlValue, chunks, marks } from "./sql.js";
+import { Gate, type Sql, chunks, marks } from "./sql.js";
 import { type ObjectRow, storedObject } from "./storage.js";
 
 export const ROOT_COMMIT_PARENT = "";
@@ -709,10 +709,6 @@ export interface NewObject {
 }
 
 export class Tx extends Db {
-  run(query: string, ...params: SqlValue[]): Promise<void> {
-    return this.sql.write(query, ...params);
-  }
-
   putParents(rows: [string, string][]): Promise<void> {
     return insertParentRows(this.sql, rows);
   }

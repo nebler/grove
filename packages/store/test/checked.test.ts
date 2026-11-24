@@ -56,7 +56,7 @@ async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: 
   const d = new Db(sql, meterOf());
   const pushed = new PushedObjects(most);
 
-  await migrate(sql);
+  await migrate(d);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
 
   for (const [oid, x] of o.all) {

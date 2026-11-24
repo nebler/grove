@@ -155,7 +155,7 @@ export class Repository {
   }
 
   migrate(): Promise<void> {
-    return this.#shared(() => migrate(this.#sql));
+    return this.#shared(() => migrate(this.#unmetered()));
   }
 
   async init(opts: { defaultBranch: string; readOnly?: boolean; inheritedDefault?: boolean }): Promise<void> {
@@ -168,9 +168,9 @@ export class Repository {
     return this.#shared(async () => {
       const d = this.#unmetered();
 
-      await migrate(this.#sql);
+      await migrate(d);
       await checkNotDeleted(d);
-      await initSettings(this.#sql, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
+      await initSettings(d, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
     });
   }
 
@@ -474,10 +474,13 @@ export class Repository {
   }
 
   needsGc(): Promise<boolean> {
-    return this.#shared(async () =>
-      (await this.#unmetered().meta("clean")) === null || (await this.#unmetered().meta("gcNeeded")) !== null
-      || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0
-      || (await this.#sql.execute("SELECT 1 FROM packs WHERE state <> 'live' LIMIT 1")).length > 0 || (await joinDue(this.#sql)));
+    return this.#shared(async () => {
+      const d = this.#unmetered();
+
+      return (await d.meta("clean")) === null || (await d.meta("gcNeeded")) !== null
+        || (await d.sql.page(1, "SELECT 1 FROM quarantine")).length > 0
+        || (await d.sql.page(1, "SELECT 1 FROM packs WHERE state <> 'live'")).length > 0 || (await joinDue(d));
+    });
   }
 
   async gc(waitMs = GC_WAIT_MS): Promise<GcOutcome> {
@@ -505,7 +508,7 @@ export class Repository {
   }
 
   metrics(): Promise<Metrics> {
-    return this.#shared(() => metricsOf(this.#sql));
+    return this.#shared(() => metricsOf(this.#unmetered()));
   }
 }
 

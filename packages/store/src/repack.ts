@@ -5,7 +5,6 @@ import type { ObjectType } from "./format/objects.js";
 import { PACK_HEADER_BYTES, PACK_TRAILER_BYTES } from "./format/pack.js";
 import { packHeader } from "./format/pack-write.js";
 import { type NewEntry, PackWriter, deletePack, putLocated, withDistance } from "./packs.js";
-import type { Sql } from "./sql.js";
 
 type LivePack = { id: number; bytes: number; rows: number; live: number };
 
@@ -24,19 +23,19 @@ function mostlyDead(p: LivePack, forkedAt: number): boolean {
   return p.id <= forkedAt ? 4 * dead >= 3 * entries : 2 * dead >= entries;
 }
 
-export async function joinDue(sql: Sql): Promise<boolean> {
-  const [small] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM (SELECT 1 FROM packs WHERE state = 'live' AND bytes < ? LIMIT ?)", SMALL_PACK_BYTES, JOIN_PACKS + 1);
+export async function joinDue(d: Db): Promise<boolean> {
+  const [small] = await d.sql.fixed<{ n: number }>(1, "SELECT count(*) AS n FROM (SELECT 1 FROM packs WHERE state = 'live' AND bytes < ? LIMIT ?)", SMALL_PACK_BYTES, JOIN_PACKS + 1);
 
   return (small?.n ?? 0) > JOIN_PACKS;
 }
 
-async function* livePacks(sql: Sql, spend: (bytes: number) => void): AsyncGenerator<LivePack[]> {
+async function* livePacks(d: Db, spend: (bytes: number) => void): AsyncGenerator<LivePack[]> {
   for (let after = 0; ;) {
     spend(GC_PAGE_ROWS * PLANNED_PACK_BYTES);
 
-    const page = await sql.execute<LivePack>(`SELECT id, bytes, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows,
+    const page = await d.sql.page<LivePack>(GC_PAGE_ROWS, `SELECT id, bytes, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows,
         (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) AS live
-      FROM packs p WHERE state = 'live' AND id > ? ORDER BY id LIMIT ?`, after, GC_PAGE_ROWS);
+      FROM packs p WHERE state = 'live' AND id > ? ORDER BY id`, after);
 
     yield page;
 
@@ -46,11 +45,11 @@ async function* livePacks(sql: Sql, spend: (bytes: number) => void): AsyncGenera
   }
 }
 
-async function chosen(sql: Sql, spend: (bytes: number) => void, forkedAt: number): Promise<{ sources: LivePack[]; more: boolean }> {
+async function chosen(d: Db, spend: (bytes: number) => void, forkedAt: number): Promise<{ sources: LivePack[]; more: boolean }> {
   const dead: LivePack[] = [];
   const small: LivePack[] = [];
 
-  for await (const page of livePacks(sql, spend)) {
+  for await (const page of livePacks(d, spend)) {
     for (const p of page) {
       if (p.rows === 0) continue;
 
@@ -78,12 +77,12 @@ async function chosen(sql: Sql, spend: (bytes: number) => void, forkedAt: number
 
 type Row = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; basePack: number | null; baseEntry: number | null };
 
-async function* rowsOf(sql: Sql, pack: number): AsyncGenerator<Row[]> {
+async function* rowsOf(d: Db, pack: number): AsyncGenerator<Row[]> {
   for (let after = -1; ;) {
-    const page = await sql.execute<Row>(`SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
+    const page = await d.sql.page<Row>(LOCATED_PAGE_ROWS, `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
         (SELECT b.pack FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS basePack,
         (SELECT b.at FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS baseEntry
-      FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ?`, pack, after, LOCATED_PAGE_ROWS);
+      FROM located l WHERE pack = ? AND at > ? ORDER BY at`, pack, after);
 
     if (page.length) yield page;
 
@@ -138,13 +137,13 @@ function copiedBase(r: Row, pack: number, offsets: Map<number, Offsets>): number
   return offsets.get(r.basePack)?.of(r.baseEntry) ?? null;
 }
 
-async function copied(sql: Sql, d: Db, writer: PackWriter, pack: LivePack, offsets: Map<number, Offsets>, append: (b: Buffer) => Promise<void>) {
+async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<number, Offsets>, append: (b: Buffer) => Promise<void>) {
   const own = new Offsets(pack.rows);
   const id = await writer.pack();
 
   offsets.set(pack.id, own);
 
-  for await (const page of rowsOf(sql, pack.id)) {
+  for await (const page of rowsOf(d, pack.id)) {
     const located: NewEntry[] = [];
 
     for (const run of runs(page, (r) => r.len)) {
@@ -173,8 +172,8 @@ async function copied(sql: Sql, d: Db, writer: PackWriter, pack: LivePack, offse
   if (own.length !== pack.rows) throw new Error(`pack ${pack.id} holds ${own.length} entries, not the ${pack.rows} gc counted`);
 }
 
-export async function repack(sql: Sql, d: Db, spend: (bytes: number) => void, forkedAt: number): Promise<Repacked> {
-  const { sources, more } = await chosen(sql, spend, forkedAt);
+export async function repack(d: Db, spend: (bytes: number) => void, forkedAt: number): Promise<Repacked> {
+  const { sources, more } = await chosen(d, spend, forkedAt);
 
   if (!sources.length) return { packs: 0, more };
 
@@ -190,7 +189,7 @@ export async function repack(sql: Sql, d: Db, spend: (bytes: number) => void, fo
 
   const offsets = new Map<number, Offsets>();
 
-  for (const p of sources) await copied(sql, d, writer, p, offsets, append);
+  for (const p of sources) await copied(d, writer, p, offsets, append);
 
   await writer.append(sha.digest());
 
@@ -199,8 +198,8 @@ export async function repack(sql: Sql, d: Db, spend: (bytes: number) => void, fo
   if (id === undefined) throw new Error("a repack wrote no pack");
 
   await d.transaction(async (tx) => {
-    await tx.run("UPDATE packs SET state = 'live' WHERE id = ?", id);
-    await tx.run("UPDATE packs SET state = 'dead' WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(sources.map((p) => p.id)));
+    await tx.sql.write("UPDATE packs SET state = 'live' WHERE id = ?", id);
+    await tx.sql.write("UPDATE packs SET state = 'dead' WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(sources.map((p) => p.id)));
   });
 
   for (const p of sources) await deletePack(d, p.id);
