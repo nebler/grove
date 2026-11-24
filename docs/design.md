@@ -242,10 +242,13 @@ and no read selects one the meter has no room for; it charges each body it infla
 Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
 cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
 caller a copy, so a caller that edits what it was given changes no later read. The other way, a commit
-reads its caller's object once, as `commit` is called and before it awaits anything (`staged`: the
-branch, the expected tip, the message, the author, and each path with its content: a string, or the
-bytes with their length as they were then, 128 bytes a path reserved for it, `STAGED_FILE_BYTES`),
-and everything after (the limits, the count, the reservation, the edit, the hashing and the storing)
+reads its caller's object once, as `commit` is called and before it awaits anything (`staged.ts`:
+the branch, the expected tip, the message and the author's name and email, each a primitive string,
+and each own key of its changes with its content, a string, `null` or a `Uint8Array` (a `Buffer` is
+one; a `DataView` and other typed arrays are refused), whose size is read through the built-in
+`%TypedArray%` getters, never the view's own properties, and kept as a view of the store's own over
+the same memory, 128 bytes a path reserved for it, `STAGED_FILE_BYTES`), so that after it every value
+is a primitive or an object the store made; and everything after (the limits, the count, the reservation, the edit, the hashing and the storing)
 works from that snapshot alone. It copies no bytes, and stores no id and bytes from two readings of
 them: it refuses bytes whose length is not the one it took where it hashes them; a
 commit hashes a file to count it, then hashes it again in the same synchronous step as it compresses
@@ -723,7 +726,11 @@ one run of entries read (8 MiB) fit, since the walk is closed by then; a file-AP
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.
 
-**A commit's reservation.** `staged` reads the caller's object once, at most 174,762 paths
+**A commit's reservation.** Before admission a commit does only this: `staged` lists its changes'
+own keys once (the engine builds that list whole, for an object as for a `Proxy`'s `ownKeys`, as
+long as the caller's object already is: no JavaScript call lists keys lazily) and refuses past
+174,762 before it reads a value, then reads each value once into the snapshot, and `checkCommit`
+walks the snapshot. It reads at most 174,762 paths
 (`MAX_COMMIT_PATHS`, as many as the edit's 64 MiB could charge an entry each), 128 bytes each
 (`STAGED_FILE_BYTES`, `s` in all); `checkCommit` then returns from that snapshot its declared bytes
 `d` (paths, contents, message and author, as charged against `maxPushBytes`), its largest object `o`

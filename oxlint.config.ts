@@ -33,6 +33,19 @@ export default defineConfig({
       rules: { "anti-slop/require-readable-spacing": "off" },
     },
     {
+      // The file API's parse boundary: a commit's input is whatever object the host passed. Taking
+      // it once means looking at the runtime type of each value.
+      files: ["packages/store/src/staged.ts"],
+      rules: {
+        "anti-slop/no-runtime-typeof": "off",
+        "anti-slop/no-unknown-parameters": "off",
+        "anti-slop/no-unknown-returns": "off",
+        "anti-slop/no-object-parameters": "off",
+        "anti-slop/no-reflect-get": "off",
+        "anti-slop/no-unsafe-dictionary-type": "off",
+      },
+    },
+    {
       // The parse boundary: action arguments, a fork's input and a copy's refs arrive from the
       // network as whatever JSON a caller sent. Checking them means looking at runtime types.
       files: ["packages/artifacts/src/input.ts"],

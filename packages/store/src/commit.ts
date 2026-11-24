@@ -1,5 +1,4 @@
-import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, MAX_COMMIT_PATHS, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
-import { types } from "node:util";
+import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, MAX_PATH_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
 import { editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { addon, checksOf } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
@@ -10,7 +9,8 @@ import { type Commit, encodeCommit, isOid } from "./format/objects.js";
 import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
-import { type Content, editTree, objectsMade, writeTree } from "./trees.js";
+import type { Content, Staged, StagedFile } from "./staged.js";
+import { editTree, objectsMade, writeTree } from "./trees.js";
 
 export interface Person {
   name: string;
@@ -23,46 +23,6 @@ export interface CommitInput {
   changes: Record<string, Uint8Array | string | null>;
   message: string;
   author?: Person;
-}
-
-export interface StagedFile {
-  path: string;
-  content: Content | null;
-}
-
-export interface Staged {
-  branch: string | undefined;
-  expect: string | null | undefined;
-  message: string;
-  author: Person | undefined;
-  files: StagedFile[];
-}
-
-function stagedContent(path: string, value: Uint8Array | string | null | undefined): Content | null {
-  if (value === null || value === undefined) return null;
-
-  if (!types.isUint8Array(value)) return { text: value };
-
-  if (types.isSharedArrayBuffer(value.buffer)) throw new InputError(`${path.slice(0, 100)}: a file's bytes can't be in a SharedArrayBuffer, which another thread may change`);
-
-  return { bytes: value, length: value.length };
-}
-
-const stagedPerson = (who: Person | undefined): Person | undefined => (who === undefined ? undefined : { name: who.name, email: who.email });
-
-export function staged(c: CommitInput): Staged {
-  const { branch, expect, message, author, changes } = c;
-  const files: StagedFile[] = [];
-
-  for (const path in changes) {
-    if (!Object.hasOwn(changes, path)) continue;
-
-    if (files.length === MAX_COMMIT_PATHS) throw new LimitError(`a commit changes at most ${MAX_COMMIT_PATHS} paths`);
-
-    files.push({ path, content: stagedContent(path, changes[path]) });
-  }
-
-  return { branch, expect, message, author: stagedPerson(author), files };
 }
 
 const GROVE: Person = { name: "grove", email: "grove@localhost" };

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { type StagedFile, checkWritesDoNotOverlapChanges } from "../src/commit.js";
+import { checkWritesDoNotOverlapChanges } from "../src/commit.js";
+import type { StagedFile } from "../src/staged.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";

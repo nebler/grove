@@ -5,7 +5,8 @@ import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import { deflateRawSync, deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
-import { type CommitInput, checkCommit, staged } from "../src/commit.js";
+import { type CommitInput, checkCommit } from "../src/commit.js";
+import { staged } from "../src/staged.js";
 import { Admission, commitReservation } from "../src/admission.js";
 import { BusyError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon, hashObject } from "../src/format/addon.js";
@@ -386,17 +387,22 @@ describe("writes", () => {
     assert.deepEqual([files, asked, info?.message, info?.author.split(" <")[0]], [["x", "first", "kept", null], 1, "as called\n", "first"]);
   });
 
-  it("bytes whose length changes after the call are refused where they are hashed: a resizable buffer grown past the per-file limit lands nothing", async () => {
-    const sql = memorySql();
-    const repo = await newRepo(sql);
-    const grown = new ArrayBuffer(8, { maxByteLength: 34 << 20 });
-    const before = await repo.metrics();
-    const pending = repo.commit({ changes: { f: new Uint8Array(grown), "d/x": "y" }, message: "grown" });
+  it("bytes over a resizable buffer are taken at their length when the commit is called: grown after, the 8 bytes taken land; shrunk after, the commit is refused where they are hashed", async () => {
+    const outcomes = [];
 
-    grown.resize(33 << 20);
+    for (const size of [33 << 20, 4]) {
+      const repo = await newRepo();
+      const buffer = new ArrayBuffer(8, { maxByteLength: 34 << 20 });
 
-    await assert.rejects(pending, /changed while it was committed/);
-    assert.deepEqual([await repo.metrics(), await repo.resolve("main")], [before, null]);
+      new Uint8Array(buffer).fill(0x61);
+
+      const pending = repo.commit({ changes: { f: new Uint8Array(buffer), "d/x": "y" }, message: "resized" });
+
+      buffer.resize(size);
+      outcomes.push(await pending.then(async () => text(await repo.read("main", "f")), (e: Error) => /changed while it was committed/.test(e.message)));
+    }
+
+    assert.deepEqual(outcomes, ["aaaaaaaa", true]);
   });
 
   it("a buffer its caller changes while the commit runs is never stored under another body's id: the commit is refused, nothing lands, and git clones the repository", async () => {

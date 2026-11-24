@@ -6,6 +6,7 @@ import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree } from "./format/ob
 import type { Meter } from "./meter.js";
 import { type PathKey, treeEntries } from "./files.js";
 import type { ObjectBatch } from "./storage.js";
+import { type Content, byteLengthOf } from "./staged.js";
 
 const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 4 * name.length;
 
@@ -48,12 +49,12 @@ function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir, edit: Meter
   dir.entries.set(name, e);
 }
 
-export type Content = { text: string } | { bytes: Uint8Array; length: number };
-
 function bytesOf(c: Content): Uint8Array {
   if ("text" in c) return Buffer.from(c.text);
 
-  if (c.bytes.length !== c.length) throw new InputError(`a file's ${c.length} bytes changed while it was committed, to ${c.bytes.length}: the commit is refused`);
+  const length = byteLengthOf(c.bytes);
+
+  if (length !== c.length) throw new InputError(`a file's ${c.length} bytes changed while it was committed, to ${length}: the commit is refused`);
 
   return c.bytes;
 }
