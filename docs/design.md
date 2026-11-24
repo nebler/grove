@@ -761,7 +761,10 @@ tip's meter `P`:
 - `tip = 6 × min(P, maxFileBytes)`. The branch's tip is read for its tree's line alone: the first
   1 KiB (`TIP_PREFIX_BYTES`) of its stored stream, inflated to at most 1 MiB, or its entry's first
   1 KiB in its pack. Only a tip stored as a delta, or whose stream pads its first line past that, is
-  read whole, on the meter `P`.
+  read whole, on the meter `P` (`test/tips.test.ts`: a pushed 2 MiB tip padded with 193 empty
+  stored blocks before its line is read by its prefix, with 194 whole; in tier one a padded tip is
+  read whole up to a commit of exactly 1 MiB, a delta tip up to a message of 524,052 bytes, its base
+  and itself both charged).
 - `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
   one at a time on the meter `T`, each charged its stored size from its lookup before its body is
   read, into the edit's state; then it writes, holding a batch under 8 MiB and the copy SQLite binds
