@@ -170,7 +170,7 @@ runs and what of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` 
 runs a statement by its name; it takes no SQL text, so a read of stored bytes cannot be written without
 its declared charge, nor a write that returns rows: each is a type error (`gate-escapes.ts`, which the
 typecheck covers). A test reads the store's source through the TypeScript compiler, under the
-repository's tsconfig, and fails on any diagnostic, so no unresolved type passes it; it refuses any
+repository's tsconfig, and fails on any diagnostic, the tsconfig's own included, so no unresolved type passes it; it refuses any
 value whose type is assignable to the host's `Sql` (an `any` among them) outside `sql.ts`, the public
 entry and the `Repository` constructor that hands it to `gateOf`, however it was imported or named,
 and any identifier or bracket read `execute` however it is spelled;
@@ -196,8 +196,9 @@ after its charge is taken.
 The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
 keeping bodies past `PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
 commit's edited directories are charged to the request's meter. A test reads the source's types and
-fails on any class field or module-level value whose type is, or holds in a record's field, a `Map`,
-`Set` or array outside a short
+fails on any class field or module-level value whose type holds a `Map`, `Set` or array at any depth
+(through records, interfaces and aliases declared in the store, unions, intersections and type
+arguments; a class's own fields are checked where it is declared) outside a short
 list, each with its reason (`kept.test.ts`). What remains discipline: that a declaration's widths,
 charge, `used` and cost function are the right ones (they sit in one file and the gate checks values
 against them, but whether a charge covers what is made from the rows, an inflated body, is its
