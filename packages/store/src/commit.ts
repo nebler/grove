@@ -40,7 +40,7 @@ function chargeAuthorAndCommitter(author: Person, charge: (value: string) => voi
 
 const parentFirstPathKey = (path: string) => path.replaceAll("/", "\0");
 
-function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
+export function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
   const paths = Object.entries(changes).map(([path, content]) => ({ key: parentFirstPathKey(path), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   const above: typeof paths = [];
 
@@ -79,7 +79,11 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
-  for (const [path, content] of Object.entries(c.changes)) {
+  for (const path in c.changes) {
+    if (!Object.hasOwn(c.changes, path)) continue;
+
+    const content = c.changes[path] ?? null;
+
     if (overBytes(path, MAX_PATH_BYTES)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 
     if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path.slice(0, 100)}`);
@@ -92,8 +96,6 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
     if (content !== null) hold(content);
   }
-
-  checkWritesDoNotOverlapChanges(c.changes);
 }
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };
@@ -103,6 +105,8 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   const current = await tx.ref(branch);
 
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
+
+  checkWritesDoNotOverlapChanges(c.changes);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
   const edited = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes);

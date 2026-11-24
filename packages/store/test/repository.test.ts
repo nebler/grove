@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { checkCommit } from "../src/commit.js";
+import { checkWritesDoNotOverlapChanges } from "../src/commit.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
@@ -93,7 +93,7 @@ describe("Repository: files", () => {
     };
 
     try {
-      checkCommit({ changes, message: "m" }, unlimited);
+      checkWritesDoNotOverlapChanges(changes);
     } finally {
       String.prototype.startsWith = startsWith;
     }
@@ -101,10 +101,10 @@ describe("Repository: files", () => {
     assert.ok(compared < 4 * 200_000, `${compared} comparisons`);
 
     for (const paths of [["a", "a.txt", "a/b"], ["a/b/c", "a.b", "a"], ["x/y", "x/y/z"]]) {
-      assert.throws(() => checkCommit({ changes: Object.fromEntries(paths.map((p) => [p, "x"])), message: "m" }, unlimited), /can't be a file and a directory/, paths.join(" "));
+      assert.throws(() => checkWritesDoNotOverlapChanges(Object.fromEntries(paths.map((p) => [p, "x"]))), /can't be a file and a directory/, paths.join(" "));
     }
 
-    checkCommit({ changes: { "a/b": null, a: "x", "a.txt": "x" }, message: "m" }, unlimited);
+    checkWritesDoNotOverlapChanges({ "a/b": null, a: "x", "a.txt": "x" });
   });
 
   it("refuses every write when read-only", async () => {

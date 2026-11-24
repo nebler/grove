@@ -1215,6 +1215,7 @@ describe("store admission across shared repositories", () => {
     assert.ok(held);
 
     await assert.rejects(repo.commit({ changes: { b: "2" }, message: "busy" }), (e: Error) => e instanceof BusyError && e instanceof LimitError);
+    await assert.rejects(repo.commit({ changes: { "c/d": "a file under", c: "a file" }, message: "sorted only once admitted" }), BusyError);
     await assert.rejects(repo.updateRefs([{ name: "refs/heads/b", expect: null, to: commit }]), BusyError);
     await assert.rejects(repo.bundle(), BusyError);
     await assert.rejects(repo.unbundle((async function* () {})()), BusyError);
