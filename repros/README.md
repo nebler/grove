@@ -490,7 +490,8 @@ measurements below are one run per configuration, under 3 GiB and two CPUs. Reus
 another 128 MiB to actor ["one"] and is not the displayed experiment (the script now refuses it).
 Each peak column is its own sampled maximum; the columns need not describe the same instant. The
 sampler waits 100 ms between completed samples. The engine's gauges are in bytes and shown here in
-MiB.
+MiB. The outputs below were recorded with the script as of `60f7acc`; later changes touch only its
+failure paths (the sampler's errors, the start inside the shutdown), not what a successful run measures.
 
 ```sh
 npm ci
@@ -541,9 +542,9 @@ memtables are flushed to nothing. 40 s after the sleep the engine's anonymous me
 start by 220 MiB with the defaults, 117 with the block cache capped, 243 with the unflushed budget
 capped and 108 with both. Of that increase, about 88, 85, 111 and 76 MiB are not explained by the
 block-cache gauge, and what they are is not found here. The host's pager cache holds 136 MiB, more
-than the data written, until the actor sleeps, and then reads 0. One run each: the differences
-between the two runs with the block cache capped, and between the defaults and the unflushed budget
-alone, are within what one run can tell.
+than the data written, until the actor sleeps, and then reads 0. There was one run per
+configuration, so these measurements do not estimate run-to-run variation or establish whether the
+smaller differences between configurations are reproducible.
 
 Question: these are bounded process-wide caches that can benefit later reads, and actor sleep does
 not close the engine; could the embedded defaults or an idle cache policy trade some of that reuse

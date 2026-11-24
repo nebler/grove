@@ -38,8 +38,8 @@ const store = actor({
   },
 });
 const registry = setup({ use: { store } });
-await registry.startAndWait();
 try {
+  await registry.startAndWait();
   const engines = enginePids();
   if (engines.length !== 1) throw new Error(`expected one rivet-engine process, found ${engines.length}: run in a fresh container`);
   const [engine] = engines;
@@ -57,12 +57,11 @@ try {
   show("before (actor awake)", await sample());
   const peak = await sample();
   let sampling = true;
-  const sampler = (async () => { while (sampling) { for (const [k, v] of Object.entries(await sample())) peak[k] = Math.max(peak[k], v); await wait(100); } })();
-  const res = await fetch(url, { method: "POST" });
-  const answer = await res.text();
-  sampling = false;
-  await sampler;
-  if (!res.ok) throw new Error(`the write failed: ${res.status} ${answer}`);
+  const sampled = (async () => { while (sampling) { for (const [k, v] of Object.entries(await sample())) peak[k] = Math.max(peak[k], v); await wait(100); } })().then(() => null, (e) => e);
+  const write = fetch(url, { method: "POST" }).then(async (r) => ({ ok: r.ok, status: r.status, answer: await r.text() }));
+  const [{ ok, status, answer }, samplerFailed] = await Promise.all([write.finally(() => { sampling = false; }), sampled]);
+  if (samplerFailed) throw samplerFailed;
+  if (!ok) throw new Error(`the write failed: ${status} ${answer}`);
   const sleptBefore = sleeps.length;
   show(`each one's peak (${answer})`, peak);
   show("after the write", await sample());
