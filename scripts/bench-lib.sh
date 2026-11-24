@@ -94,8 +94,8 @@ start_work() {
   W=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench.XXXXXX") || exit 1
   : > "$W/repos"; : > "$W/namespaces"; : > "$W/unlisted"; : > "$W/finish.txt"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"; : > "$W/label"
   trap finish EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  trap 'trap "" INT TERM; exit 130' INT
+  trap 'trap "" INT TERM; exit 143' TERM
 }
 own_repo() { echo "$1 $2 $3 ${4:-repo}" >> "$W/repos"; }
 own_created() { awk -v ns="$1" -v kind="${2:-repo}" '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print ns, $1, $2, kind; fflush() }' >> "$W/repos"; }

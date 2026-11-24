@@ -225,8 +225,8 @@ fresh_dir "$OUT" || exit 2
 umask 077
 W=$(mktemp -d "${TMPDIR:-/tmp}/artifacts-bench.XXXXXX") || { echo "could not make a work directory" >&2; exit 1; }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'trap "" INT TERM; exit 130' INT
+trap 'trap "" INT TERM; exit 143' TERM
 api_token=$(tr -d '\r\n' < "$CF_TOKEN_FILE") && [ -n "$api_token" ] || { echo "$CF_TOKEN_FILE holds no token" >&2; exit 2; }
 printf 'Authorization: Bearer %s\n' "$api_token" > "$W/auth" || { echo "could not write the API token's header" >&2; exit 1; }
 unset api_token

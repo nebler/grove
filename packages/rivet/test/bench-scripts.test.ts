@@ -137,7 +137,10 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     child.stderr.on("data", (b: Buffer) => { stderr += b.toString(); });
 
     const watching = stopWhen && setInterval(() => {
-      if (stopWhen.test(readFileSync(log, "utf8"))) setTimeout(() => child.kill("SIGTERM"), 1000);
+      if (!stopWhen.test(readFileSync(log, "utf8"))) return;
+
+      clearInterval(watching);
+      setTimeout(() => child.kill("SIGTERM"), 1000);
     }, 200);
 
     const status = await new Promise<number | null>((done) => child.on("close", done));
