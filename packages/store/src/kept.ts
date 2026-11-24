@@ -47,19 +47,33 @@ export class Allowance implements Budget {
   }
 }
 
-function settled<T>(value: T): T {
-  if (!(value instanceof Object) || ArrayBuffer.isView(value) || value instanceof KeptMap || value instanceof KeptList) return value;
-
-  if (Array.isArray(value)) throw new TypeError("an array grows after it is kept: keep its items in a KeptList of their own");
-
-  Object.freeze(value);
-
-  for (const field of Object.values(value)) settled(field);
-
-  return value;
+function refused(what: string): never {
+  throw new TypeError(`${what} can change after it is kept: a kept value is a string, a number, a boolean, null, bytes, a KeptMap or a KeptList, or a plain record of those`);
 }
 
-export class KeptMap<K, V> {
+function settled<T>(value: T): T {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
+
+  if (typeof value === "function") refused("a function");
+
+  if (ArrayBuffer.isView(value) || value instanceof KeptMap || value instanceof KeptList) return value;
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+
+  if (prototype !== Object.prototype && prototype !== null) refused(Array.isArray(value) ? "an array" : "an object that is not a plain record");
+
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+
+    if (typeof key === "symbol" || !field?.enumerable || !("value" in field)) refused(`a record's ${String(key)}, which is a symbol, hidden or an accessor,`);
+
+    settled(field.value);
+  }
+
+  return Object.freeze(value);
+}
+
+export class KeptMap<K extends string | number | bigint, V> {
   readonly #budget: Budget;
   readonly #cost: (k: K, v: V) => number;
   readonly #items = new Map<K, V>();

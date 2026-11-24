@@ -142,4 +142,31 @@ describe("KeptMap and KeptList", () => {
       outcome(() => new KeptMap<string, { nested: string[] }>(new Allowance(10, "over 10"), () => 1).add("b", { nested: [] })),
     ], ["TypeError", "TypeError", "TypeError", "TypeError"]);
   });
+
+  it("a kept value is a string, a number, a boolean, null, bytes, a KeptMap or a KeptList, or a plain record of those; every other shape is refused, nested or not", () => {
+    const kept = <T>(v: T) => {
+      try {
+        new KeptList<T>(new Allowance(100, "over 100")).push(v, 1);
+
+        return "kept";
+      } catch (e) {
+        return e instanceof TypeError ? "refused" : "other";
+      }
+    };
+
+    const accessor = Object.defineProperty({}, "size", { get: () => 1, enumerable: true });
+    const hidden = Object.defineProperty({}, "rows", { value: "x", enumerable: false });
+
+    const allowed = [
+      "a", 1, 1n, true, null, undefined, Buffer.alloc(2), new Uint8Array(2), { type: "blob", data: Buffer.alloc(1) },
+      Object.assign(Object.create(null), { a: 1 }), { inner: { a: "b" } }, { entries: new KeptMap<string, number>(new Allowance(1, "x"), () => 0) },
+    ].map(kept);
+
+    const refused = [
+      new Map(), new Set(), { rows: new Map() }, { inner: { rows: new Set() } }, [], { parts: [] }, new Date(0), () => 1,
+      new (class Box { size = 1; })(), accessor, hidden, { [Symbol("s")]: 1 },
+    ].map(kept);
+
+    assert.deepEqual({ allowed, refused }, { allowed: allowed.map(() => "kept"), refused: refused.map(() => "refused") });
+  });
 });

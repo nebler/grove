@@ -10,29 +10,32 @@ import { walkBody, setMeta } from "./storage.js";
 export type { Want };
 
 export class PushedObjects {
-  readonly #objects: KeptMap<string, { type: ObjectType; data?: Buffer }>;
-  readonly #bodies: Allowance;
+  readonly #types: KeptMap<string, ObjectType>;
+  readonly #bodies: KeptMap<string, Buffer>;
   pack: number | undefined;
 
   constructor(maxObjects: number, retainedByteLimit = PUSHED_BODY_BYTES) {
-    this.#objects = new KeptMap(new Allowance(maxObjects * PACK_INDEX_ENTRY_BYTES, `a push of over ${maxObjects} objects`), () => PACK_INDEX_ENTRY_BYTES);
-    this.#bodies = new Allowance(retainedByteLimit, `over ${retainedByteLimit} bytes of pushed bodies`);
+    this.#types = new KeptMap(new Allowance(maxObjects * PACK_INDEX_ENTRY_BYTES, `a push of over ${maxObjects} objects`), () => PACK_INDEX_ENTRY_BYTES);
+    this.#bodies = new KeptMap(new Allowance(retainedByteLimit, `over ${retainedByteLimit} bytes of pushed bodies`), (_, data) => data.length);
   }
 
   add(oid: string, type: ObjectType, data: Buffer) {
-    if (this.#objects.has(oid)) return;
+    if (this.#types.has(oid)) return;
 
-    const keep = type !== "blob" && this.#bodies.take(data.length);
+    this.#types.add(oid, type);
 
-    this.#objects.add(oid, keep ? { type, data } : { type });
+    if (type !== "blob") this.#bodies.tryAdd(oid, data);
   }
 
   get(oid: string): { type: ObjectType; data?: Buffer } | undefined {
-    return this.#objects.get(oid);
+    const type = this.#types.get(oid);
+    const data = this.#bodies.get(oid);
+
+    return type === undefined ? undefined : data === undefined ? { type } : { type, data };
   }
 
   has(oid: string): boolean {
-    return this.#objects.has(oid);
+    return this.#types.has(oid);
   }
 }
 
