@@ -60,6 +60,31 @@ function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
   }
 }
 
+function directoriesUnder(paths: string[]): number {
+  let directories = 0;
+  let previous: string[] = [];
+
+  for (const key of paths.map(parentFirstPathKey).sort()) {
+    const parts = key.split("\0").slice(0, -1);
+    let shared = 0;
+
+    while (shared < parts.length && parts[shared] === previous[shared]) shared++;
+
+    directories += parts.length - shared;
+    previous = parts;
+  }
+
+  return directories;
+}
+
+function checkObjectCount(changes: CommitInput["changes"], maxObjects: number): void {
+  const paths = Object.keys(changes);
+  const blobs = paths.filter((p) => changes[p] !== null).length;
+  const objects = blobs + directoriesUnder(paths) + 2;
+
+  if (objects > maxObjects) throw new LimitError(`the commit writes up to ${objects} objects, over the limit of ${maxObjects} objects of a push`);
+}
+
 export function checkCommit(c: CommitInput, limits: Limits) {
   if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
 
@@ -94,6 +119,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
   }
 
   checkWritesDoNotOverlapChanges(c.changes);
+  checkObjectCount(c.changes, limits.maxObjects);
 }
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };

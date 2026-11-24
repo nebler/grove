@@ -223,6 +223,22 @@ describe("limits charged where bytes are read", () => {
     await repo.commit({ changes: { a: "x" }, message: "m", author });
   });
 
+  it("a commit writes at most a push's objects, a blob a file, a tree a directory and itself: 8 at a limit of 8 land, 9 are refused before a statement runs", async () => {
+    const { repo, n } = await countedRepo({ ...LIMITS, maxObjects: 8 });
+    const eight = { a: "1", b: "2", "d/c": "3", "d/e/f": "4" };
+    const overObjects = (e: unknown) => e instanceof LimitError && e.message === "the commit writes up to 9 objects, over the limit of 8 objects of a push";
+
+    const { commit } = await repo.commit({ changes: eight, message: "eight" });
+
+    assert.deepEqual([(await repo.metrics()).objects, await repo.resolve("main")], [8, commit]);
+
+    n.statements = 0;
+
+    await assert.rejects(repo.commit({ changes: { ...eight, g: "5" }, message: "nine" }), overObjects);
+    await assert.rejects(repo.commit({ changes: { "p/q/r/s/t/u/v/w": null }, message: "trees" }), overObjects);
+    assert.equal(n.statements, 0);
+  });
+
   it("include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does", async () => {
     for (const refs of [["refs/tags/outer"], ["refs/tags/a=outer", "refs/tags/b=v1"]]) {
       const git = source();

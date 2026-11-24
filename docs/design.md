@@ -539,7 +539,9 @@ depend on the order of the changes.
 ## Limits
 
 Cloudflare Artifacts' (grove-artifacts `LIMITS`): a push of 64 MiB, 50,000 objects, 1 MiB of ref
-commands; a file of 32 MiB (also every tree and commit the file API makes). A repository name: a
+commands; a file of 32 MiB (also every tree and commit the file API makes). A file-API commit is
+held to a push's bytes and objects: what it may write (a blob a file, a tree a directory its changes
+touch, the root's tree and the commit) is counted from its paths before a statement runs. A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63, and never ending in `.git` (which
 would produce `.git.git` remotes). Token lifetimes: 60 s to a year; expired and revoked tokens stay
 for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Commit inputs accept
