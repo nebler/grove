@@ -1,24 +1,37 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import { join, relative } from "node:path";
+import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Meter } from "../src/meter.js";
 import { Gate, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
+import { type Compiled, compiled, each, lineOf } from "./source-types.js";
 
-const SRC = join(import.meta.dirname, "../src");
-const RAW = /\bexecute\b|node:sqlite/;
+function rawHandles(c: Compiled): string[] {
+  const gate = c.files.find((f) => f.path === "sql.ts")?.file;
+  const module = gate && c.checker.getSymbolAtLocation(gate);
+  const sql = module && c.checker.getExportsOfModule(module).find((s) => s.name === "Sql");
 
-type Source = { path: string; text: string };
+  if (!sql) throw new Error("sql.ts exports no Sql");
 
-function sources(dir: string): Source[] {
-  return readdirSync(dir, { withFileTypes: true, recursive: true })
-    .filter((e) => e.isFile() && e.name.endsWith(".ts"))
-    .map((e) => ({ path: relative(SRC, join(e.parentPath, e.name)), text: readFileSync(join(e.parentPath, e.name), "utf8") }));
-}
+  const raw = c.checker.getDeclaredTypeOfSymbol(sql);
+  const out = new Set<string>();
 
-function breaches(files: Source[]): string[] {
-  return files.filter((f) => f.path !== "sql.ts").flatMap((f) => f.text.split("\n").flatMap((line, i) => (RAW.test(line) ? [`${f.path}:${i + 1}`] : [])));
+  const handedToTheGate = (n: ts.Node): boolean =>
+    ts.isConstructorDeclaration(n) ? ts.isClassDeclaration(n.parent) && n.parent.name?.text === "Repository" : n.parent !== undefined && handedToTheGate(n.parent);
+
+  for (const { path, file } of c.files) {
+    if (path === "sql.ts" || path === "index.ts") continue;
+
+    each(file, (n) => {
+      const sqlite = ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && n.moduleSpecifier.text === "node:sqlite";
+      const named = ts.isIdentifier(n) && n.text === "execute";
+      const typed = ts.isIdentifier(n) && c.checker.getTypeAtLocation(n) === raw && !(path === "repository.ts" && handedToTheGate(n));
+
+      if (sqlite || named || typed) out.add(`${path}:${lineOf(file, n)}`);
+    });
+  }
+
+  return [...out];
 }
 
 interface Host {
@@ -47,14 +60,17 @@ const meter = (bytes: number) => new Meter({ bytes, items: 0, reach: 0 });
 const kind = (p: Promise<unknown>) => p.then(() => "ran", (e: Error) => e.constructor.name);
 
 describe("the gate is the only way to SQLite", () => {
-  it("no module of the store but the gate names the host's execute or node:sqlite", () => {
-    assert.deepEqual(breaches(sources(SRC)), []);
+  it("no module of the store but the gate and the public entry has a value of the host's Sql type, however it was imported, but the Repository constructor that hands it to gateOf; none names execute or imports node:sqlite", () => {
+    assert.deepEqual(rawHandles(compiled()), []);
   });
 
-  it("a planted call of the host's execute outside the gate is found, with its line", () => {
-    const planted = { path: "planted.ts", text: "export const all = (sql: Sql) =>\n  sql.execute(\"SELECT hex(z) FROM objects\");\n" };
+  it("a planted module that imports Sql through the public entry and calls execute spelled with an escape is found, as is one that takes the type as gateOf's parameter", () => {
+    const planted = [
+      { path: "planted.ts", text: 'import type { Row, Sql } from "./index.js";\nexport const read = (sql: Sql): Promise<Row[]> => sql.ex\\u0065cute("SELECT hex(z) FROM objects");\n' },
+      { path: "aliased.ts", text: 'import { gateOf } from "./sql.js";\nexport const raw = (sql: Parameters<typeof gateOf>[0]) => sql.transaction(async () => 1);\n' },
+    ];
 
-    assert.deepEqual(breaches([...sources(SRC), planted]), ["planted.ts:2"]);
+    assert.deepEqual(rawHandles(compiled(planted)).sort(), ["aliased.ts:2", "planted.ts:1", "planted.ts:2"]);
   });
 
   it("a gate holds the host's Sql where nothing outside it can reach it, and has no method but its four kinds of statement and a transaction", () => {

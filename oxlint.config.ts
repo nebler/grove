@@ -38,6 +38,8 @@ export default defineConfig({
             { name: "./sql.js", importNames: ["Sql"], message: "Only sql.ts holds the host's Sql; take a Gate or a Db." },
             { name: "../sql.js", importNames: ["Sql"], message: "Only sql.ts holds the host's Sql; take a Gate or a Db." },
             { name: "node:sqlite", message: "The store reaches SQLite only through its host's Sql, inside sql.ts." },
+            { name: "./index.js", message: "The public entry is for hosts; a module of the store imports what it needs from where it is defined." },
+            { name: "../index.js", message: "The public entry is for hosts; a module of the store imports what it needs from where it is defined." },
           ],
           patterns: [{ group: ["**/test/**", "../test/*", "../../test/*"], message: "The store's source does not import its tests' helpers." }],
         }],
