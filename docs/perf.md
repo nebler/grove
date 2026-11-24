@@ -174,6 +174,69 @@ The blocks stay at 56: 40 stored workerd's size slower in every round (by 176, 1
 medians differ by 130 ms), with 8 queries for 2, to save 4 MiB of the 279 MiB a push reserves under
 the default limits.
 
+## The core as WebAssembly against the native addon (2026-11-23, `06a76f0`)
+
+grove's Rust core is reached from Node through a native addon. The same core was built as a WebAssembly
+module with the addon's interface (wasm-bindgen 0.2.129, `wasm32-unknown-unknown`) and measured against
+it through real Rivet actors on the server, the two alternating, each on a fresh container with empty
+data, two rounds pooled. The module was not kept: clones, fetches, reads and small pushes cost the same
+through either, and a whole push is 12% slower on express and 31% slower on a repository of workerd's
+size, in time and in server CPU. Most of that is SHA-1, which in WebAssembly has none of the processor's
+SHA instructions: hashing 1 MiB blobs took 3.2 times as long (1,805 ms a GiB against 567), and `+simd128`
+changed nothing. The module is one 620 KB file for every platform where the addon is 1.3 to 1.4 MB for
+each; it copies every input in and every output out where the addon reads JavaScript's buffers in place;
+its memory only grows (the idle process rested 24 to 34 MiB higher); and a panic would leave the one
+instance unusable for the whole process. What it would buy is loading in runtimes that take no native
+code, and grove runs on none today.
+
+**express**
+
+`RUNS=5 BIG_RUNS=3 SLEEP_RUNS=2 CONC_RUNS=2`, so 10 or 6 or 4 runs per binding pooled, as the second column says.
+
+| metric | runs | addon | WebAssembly | wasm / addon |
+|---|---|---|---|---|
+| push, whole repository | 6, 6 | 2,530.5 ms | 2,823 ms | 1.12 |
+| push, whole repository, server cpu | 6, 6 | 3,719 ms | 4,081.5 ms | 1.10 |
+| push: storing objects (log) | 6, 6 | 1,452.5 ms | 1,780.5 ms | 1.23 |
+| memory after a push: process | 6, 6 | 296.5 MiB | 300.5 MiB | 1.01 |
+| memory after a push: container | 6, 6 | 427 MiB | 409 MiB | 0.96 |
+| clone, awake | 10, 10 | 708.5 ms | 711 ms | 1.00 |
+| clone, awake, server cpu | 10, 10 | 430 ms | 423.5 ms | 0.98 |
+| clone, asleep | 4, 4 | 976 ms | 949.5 ms | 0.97 |
+| ls-remote, asleep (first request after wake) | 4, 4 | 147.5 ms | 147.5 ms | 1.00 |
+| ls-remote, awake | 10, 10 | 81.5 ms | 83.5 ms | 1.02 |
+| push, one small commit | 10, 10 | 122.5 ms | 125 ms | 1.02 |
+| fetch, one new commit | 10, 10 | 138.5 ms | 139 ms | 1.00 |
+| fetch, one new commit, server cpu | 10, 10 | 153 ms | 151.5 ms | 0.99 |
+| 10 clones at once: total | 4, 4 | 3,828.5 ms | 3,876.5 ms | 1.01 |
+| 10 clones at once, server cpu | 4, 4 | 3,135.5 ms | 3,189.5 ms | 1.02 |
+| 10 clones at once: peak memory (container) | 4, 4 | 582 MiB | 567.5 MiB | 0.98 |
+| fork (server's forkMs) | 10, 10 | 75 ms | 80.5 ms | 1.07 |
+
+**workerd**
+
+`/root/grove-work/workerd.git`, a copy with raised limits as in step4-run.sh (`maxPushBytes` 128 MiB, `maxObjects` 250,000, `PUSH_BYTES` 8 GiB), `RUNS=3 BIG_RUNS=1 SLEEP_RUNS=1 CONC=4 CONC_RUNS=1`:
+
+| metric | runs | addon | WebAssembly | wasm / addon |
+|---|---|---|---|---|
+| push, whole repository | 2, 2 | 17,937 ms | 23,517 ms | 1.31 |
+| push, whole repository, server cpu | 2, 2 | 26,878 ms | 35,161 ms | 1.31 |
+| push: storing objects (log) | 2, 2 | 10,190.5 ms | 15,328.5 ms | 1.50 |
+| memory after a push: process | 2, 2 | 515.5 MiB | 525.5 MiB | 1.02 |
+| clone, awake | 6, 6 | 6,621.5 ms | 6,622 ms | 1.00 |
+| clone, awake, server cpu | 6, 6 | 2,455.5 ms | 2,363.5 ms | 0.96 |
+| clone, asleep | 2, 2 | 7,184 ms | 7,216 ms | 1.00 |
+| ls-remote, asleep (first request after wake) | 2, 2 | 150.5 ms | 168.5 ms | 1.12 |
+| ls-remote, awake | 6, 6 | 86.5 ms | 99 ms | 1.14 |
+| push, one small commit | 6, 6 | 131 ms | 136 ms | 1.04 |
+| fetch, one new commit | 6, 6 | 183.5 ms | 177.5 ms | 0.97 |
+| 4 clones at once: total | 2, 2 | 16,707 ms | 16,645.5 ms | 1.00 |
+| 4 clones at once, server cpu | 2, 2 | 7,479 ms | 7,534.5 ms | 1.01 |
+| 4 clones at once: peak memory (container) | 2, 2 | 1,053 MiB | 1,033.5 MiB | 0.98 |
+
+The 12 to 14 ms more for workerd's ls-remote is plausibly its advertisement of many refs being copied into and out of the module. That is only two and six runs.
+
+
 ## After step 4 of the storage redesign (2026-11-23, `efe8d0c`)
 
 gc rewrites a pack half of whose bytes are dead and joins more than 16 packs under 1 MiB; the

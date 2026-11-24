@@ -1,10 +1,38 @@
 # grove
 
-grove is built on one primitive, [`grove-store`](packages/store/README.md): a file store with history that lives in one SQLite database.
-An agent writes files, commits them, reads earlier versions back, sees the log and what changed, and forks the whole store by taking a consistent copy of its database. Every branch move is compare-and-set: a writer that names the tip it built on (`expect`) cannot overwrite a commit it did not see, and gets a conflict to retry instead.
-It keeps everything in git's formats, so a git client can clone from it and push to it, but nothing needs git to use it.
+A file store with history that lives in one SQLite database. An agent writes files, commits them, reads any earlier version, sees the log and what changed, moves back to an old commit, and forks the whole store by forking its database. Everything is kept in git's formats, so any git client can clone it and push to it, but nothing needs git to use it.
 
-Two things are built on it: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
+On [RivetKit](https://rivet.dev) the database is an actor's own: a workspace per actor, forked with the actor, asleep when idle.
+
+```sh
+pnpm install && scripts/build-addon.sh && pnpm --dir demo/workspace start    # then open http://127.0.0.1:8790
+```
+
+[The demo](demo/workspace/README.md) is a scripted agent working in a workspace on real Rivet actors, on a laptop with no container, account or key. You rewind it to any commit, fork it into three agents that go on at once, keep one, and `git clone` any of them.
+
+```ts
+const ws = new Repository(sql);
+await ws.init({ defaultBranch: "main" });
+const first = await ws.commit({ expect: null, message: "Start", changes: { "plan.md": "Monday: read\n" } });
+const next = await ws.commit({ expect: first.commit, message: "Go on", changes: { "plan.md": "Monday: write\n" } });
+await ws.read(first.commit, "plan.md");
+await ws.log("main");
+await ws.diff(first.commit, next.commit);
+```
+
+`expect` names the commit a writer built on: a writer that did not see the tip gets a conflict to retry, and cannot overwrite it.
+
+**Why not plain git, Cloudflare Artifacts or S3?** Plain git needs a file system and a process for each workspace, and its history lives beside the application's state, not in it. Artifacts and S3 are services outside your process. grove is a library: the history is rows in the SQLite database the actor already has, it commits in the same place the actor's other state does, it is forked when the actor is, and you host it yourself. What it adds to a database fork is the history: log, diff, any earlier version, and a clone by any git client.
+
+| On one 4-vCPU server, 2026-11-24 | grove | plain git | Cloudflare Artifacts, published |
+|---|---|---|---|
+| push a repository of cloudflare/workerd's size (94 MiB of packs) | 17.3 s | 8.7 s | 27 s |
+| clone it | 6.6 s | 6.4 s | 8 s |
+| the container's anonymous memory at the peak of that push | 967 MiB | 50 MiB | 40 MB peak, of what is not published |
+
+Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. [Every figure, the method, and the command that reruns it](docs/benchmarks.md).
+
+Two things are built on the store: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
 
 Independent project, with no affiliation with Rivet or Cloudflare.
 
@@ -21,6 +49,7 @@ npx tsx examples/workspace/workspace.ts
 On an Apple M4 Pro shared with other work, with a project of 10,000 files (79 MiB), medians over three runs of the benchmark: committing the first tree took 1.40 to 1.62 s, a commit of 1 to 5 files 3.7 to 4.1 ms, reading a small file 0.22 to 0.23 ms, and `log` of 50 commits 1.19 to 1.25 ms. A fork by copy-on-write clone of the 38.5 MiB file took 3.7 to 5.3 ms, most of it starting `cp`, and the first commit on the clone then took 25 to 28 ms; `VACUUM INTO`, the copy the example makes, took 107 to 179 ms. [Method, every figure and the weak spots](docs/perf.md#the-store-as-an-agents-workspace-2026-11-22-cdf61fd).
 
 - [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQLite. Ref moves use compare-and-set. It does not depend on Rivet.
+- git's formats are read and written by a Rust core, called through a Node addon and not WebAssembly: built as WebAssembly, the same core pushed a repository of workerd's size 31% slower on the server (23.5 s against 17.9 s), mostly because SHA-1 there has none of the processor's SHA instructions, while clones, fetches, reads and small pushes cost the same. The addon's price is one build per platform. [The measurement](docs/perf.md#the-core-as-webassembly-against-the-native-addon-2026-11-23-06a76f0).
 
 ## The Artifacts API on Rivet
 
