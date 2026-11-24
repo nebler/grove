@@ -1,5 +1,5 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
-import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, worstCase } from "./admission.js";
+import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, commitReservation, editBudget, worstCase } from "./admission.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
@@ -104,14 +104,14 @@ export class Repository {
     this.admission = opts.admission;
   }
 
-  #enter(kind: AdmissionKind, wait: "request" | "clone" = "request"): Promise<Release> | undefined {
+  #enter(kind: AdmissionKind, wait: "request" | "clone" = "request", bytes?: number): Promise<Release> | undefined {
     const admission = this.admission;
 
     if (!admission) return undefined;
 
     const waitMs = wait === "clone" ? admission.cloneWaitMs : admission.requestWaitMs;
 
-    return admission.enter(worstCase(kind, this.limits), waitMs).then((release) => {
+    return admission.enter(bytes ?? worstCase(kind, this.limits), waitMs).then((release) => {
       if (release === null) throw new BusyError();
 
       return release;
@@ -246,9 +246,8 @@ export class Repository {
   async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
     if (c.branch !== undefined) checkRef(c.branch);
 
-    checkCommit(c, this.limits);
-
-    const entering = this.#enter("commit");
+    const size = checkCommit(c, this.limits);
+    const entering = this.#enter("commit", "request", this.admission && commitReservation(size, this.limits));
     const admit = entering && await entering;
 
     try {
@@ -261,7 +260,7 @@ export class Repository {
 
         const branch = branchRef(c.branch ?? defaultBranch);
 
-        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects));
+        const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, editBudget(size)));
 
         if ("refused" in written) throw new InputError(written.refused);
 

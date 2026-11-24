@@ -2,13 +2,13 @@ import { types } from "node:util";
 import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { hashObject } from "./format/addon.js";
-import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, deflateBound } from "./limits.js";
+import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, deflateBound } from "./limits.js";
 import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
 import type { Meter } from "./meter.js";
 import { type PathKey, treeEntries } from "./files.js";
 import type { ObjectBatch } from "./storage.js";
 
-const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 3 * name.length;
+const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 4 * name.length;
 
 async function readTree(d: Db, oid: string, edit?: Meter): Promise<Map<PathKey, RawEntry>> {
   const out = new Map<PathKey, RawEntry>();
@@ -113,7 +113,13 @@ function encodedAtMost(dir: Dir): number {
   return bytes;
 }
 
-const encodingBytes = (dir: Dir) => encodedAtMost(dir) + 2 * EDITED_ENTRY_BYTES * dir.entries.size;
+function encodingBytes(dir: Dir): number {
+  let bytes = 0;
+
+  for (const name of dir.entries.keys()) bytes += ENCODED_ENTRY_BYTES + 2 * name.length;
+
+  return bytes;
+}
 
 function encoded(dir: Dir, root: Dir, ids: Map<Dir, string | null>, max: number): Buffer | null {
   const entries = treeEntriesOf(dir, ids);

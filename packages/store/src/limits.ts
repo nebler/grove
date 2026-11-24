@@ -36,9 +36,11 @@ export const PACK_INDEX_ENTRY_BYTES = 136;
 export const PUSH_OBJECTS_IN_FLIGHT = 3;
 export const OBJECT_INSERT_ROWS = 200;
 export const EDIT_BYTES = 64 << 20;
+export const EXISTING_TREE_BYTES = 8 << 20;
 export const EDITED_DIR_BYTES = 384;
 export const EDITED_ENTRY_BYTES = 384;
 export const EDITED_ID_BYTES = 128;
+export const ENCODED_ENTRY_BYTES = 160;
 
 export const READ_BATCH_IDS = 400;
 export const RUN_BYTES = 8 << 20;

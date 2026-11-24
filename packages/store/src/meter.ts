@@ -1,4 +1,4 @@
-import { EDIT_BYTES, FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
+import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -57,7 +57,7 @@ export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITE
 
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 
-export const editMeter = () => new Meter({ bytes: EDIT_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` });
+export const editMeter = (bytes: number) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the commit's edited trees come to over ${mib(l)}: change fewer paths at once` });
 
 export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 

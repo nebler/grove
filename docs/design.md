@@ -560,13 +560,14 @@ commands; a file of 32 MiB (also every tree and commit the file API makes). A fi
 held to a push's bytes and objects: it builds its new tree in memory first (reading, charged, the trees
 on the paths it changes), counts the distinct objects it makes (its new blobs, each directory's tree
 that is left with entries, the root's tree and the commit) and refuses past `maxObjects` before it
-writes a row. What that edit holds is charged before it is held, against 64 MiB of its own
-(`EDIT_BYTES`): each directory 384 bytes and each entry of a directory's map 384 bytes and three times
-its name (about twice what V8 was measured to keep: 225 and 318), each id its counting and writing
-keep 128, the list of its paths the same as an entry, the trees it reads along its paths as they
-inflate, and each tree it encodes, its pieces and its compressed output while it makes them. The
-largest commit a push's 50,000 objects allow, 49,898 files in 100 directories, needs about 51 MiB
-of it; 50 paths each 2,000 directories deep are refused before a row is written. A repository name: a
+writes a row. What that edit holds is charged before it is held, against a budget of its own
+(below): each directory 384 bytes, each entry of a directory's map 384 bytes and four times its name
+(about twice what V8 was measured to keep: 225 and 318), each id its counting and writing keep 128,
+the list of its paths 384 and three times each path, the trees it reads along its paths as they
+inflate, and each tree it encodes while it makes it (160 bytes and twice the name an entry for the
+encoder's output, order and keys, and twice zlib's `deflateBound` for its compressed pieces and their
+join). The largest commit a push's 50,000 objects allow, 49,898 files in 100 directories, peaked at
+51.4 MiB of its 64; 50 paths each 2,000 directories deep are refused before a row is written. A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63, and never ending in `.git` (which
 would produce `.git.git` remotes). Token lifetimes: 60 s to a year; expired and revoked tokens stay
 for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Commit inputs accept
@@ -710,14 +711,32 @@ reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 Mi
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
 `GC_WALK_BYTES + GC_PLAN_BYTES` (512 MiB), within which a repack's blocks being written (16 MiB) and
-one run of entries read (8 MiB) fit, since the walk is closed by then; file-API `commit` reserves `maxPushBytes + PUSH_BATCH_BYTES + f + 2 × deflateBound(f) + CHECK_BYTES`,
-where `f` is the largest file it writes, `min(maxFileBytes, MAX_FILE_BYTES)` (232 MiB: its input; the
-batch of compressed objects it holds, under 8 MiB, when it compresses the next; that object's bytes,
-and its compressed output twice, as `deflateSync`'s pieces and then joined, each at most zlib's
-`deflateBound`; and its check); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
+one run of entries read (8 MiB) fit, since the walk is closed by then; a file-API `commit` reserves what it will do (below, "A commit's reservation"); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
 `Admission` before taking the repository lock for the reserved work and releases the lock first.
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.
+
+**A commit's reservation.** `checkCommit` reads the input before admission and returns its declared
+bytes `d` (paths, contents, message and author, as charged against `maxPushBytes`), its largest object
+`o` (its largest file, or the commit it will make: 115 bytes of lines, the message, and the author and
+committer at 26 bytes beside their names and emails), and a bound `n` on the state its paths can make:
+per path of `k` components and `b` bytes, `(k − 1)` directories at 384 + 3 × 128, `(k + 1)` entries at
+384, `7b` and two ids, plus the root. The edit's budget is `E = min(64 MiB, 2 × (n + 8 MiB))`: 8 MiB
+(`EXISTING_TREE_BYTES`) for the entries of the trees on its paths that are already stored, and twice
+the whole because each tree's encoding, charged while it is made, is at most what its entries were
+charged (per entry 160 + 2 × name and its compressed share against 384 + 4 × name), so it at most
+doubles what is held. The commit reserves `d + max(maxFileBytes, E + PUSH_BATCH_BYTES + c(o))`, where
+`c(o) = o + 2 × deflateBound(o)` (with `o` at most the largest file a commit writes). The phases do not
+overlap: first it reads its branch's tip commit (at most `maxFileBytes`, on the request's meter, freed
+once its tree's id is taken); then it edits and writes, holding the edit's state (within `E`), a batch
+under 8 MiB and the one blob or commit being compressed (within `c(o)`; trees are within `E`); then the
+ref move's check runs with `E` as its walk's budget, after the edit's state and the batch are out of
+reach. A commit of 3 one-byte files under Artifacts' limits reserves 33,554,439 bytes (32 MiB and its
+7 bytes: the tip's read dominates), a 10,000-file first tree like `bench:workspace`'s (79.5 MiB declared, its whole edit budget: it needs `maxPushBytes` raised to 128 MiB) 171,420,027, and
+the largest commit those limits allow 243,290,140 (`worstCase("commit")`: 64 MiB of input, the whole
+edit budget and a 32 MiB file). Where `main` reserved 128 MiB for every commit, the 3 GiB default
+budget now holds 96 small commits at once. A commit whose stored trees along its paths come to more
+than its share of `E` is refused: for a small commit about 19,800 existing entries of 10-byte names.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
 nearly one offset per object when a pack consists of deep delta chains. So is the window a fetch's

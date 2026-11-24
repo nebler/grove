@@ -7,7 +7,8 @@ import { describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { gzipSync } from "node:zlib";
-import { Admission, minBudget, worstCase } from "../src/admission.js";
+import { Admission, commitReservation, minBudget, worstCase } from "../src/admission.js";
+import { type CommitInput, checkCommit } from "../src/commit.js";
 import { BusyError, LimitError } from "../src/errors.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { type GitHttpResult, gitHttp } from "../src/git-http.js";
@@ -135,6 +136,26 @@ describe("Admission", () => {
       clone: 645_382_784,
       minimum: 930_595_456,
     });
+  });
+
+  it("a commit reserves what it will do: 3 files 33,554,439 bytes, a commit as large as the limits allow 235,604,152, and a budget a byte short of that admits the first and refuses the second as busy", async () => {
+    const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
+    const files = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`f${String(i).padStart(5, "0")}`, "x"]));
+    const large = { changes: { ...files, a: Buffer.alloc(32 << 20), b: Buffer.alloc((32 << 20) - 140_003) }, message: "m" };
+    const reserved = (c: CommitInput) => commitReservation(checkCommit(c, PROD_LIMITS), PROD_LIMITS);
+
+    assert.deepEqual([reserved(small), reserved(large), worstCase("commit", PROD_LIMITS)], [33_554_439, 235_604_152, 243_290_140]);
+
+    const outcomes = [];
+
+    for (const budget of [235_604_152, 235_604_151]) {
+      const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission: new Admission(budget, { requestWaitMs: 25 }) });
+
+      await repo.init({ defaultBranch: "main" });
+      for (const c of [small, large]) outcomes.push(await repo.commit(c).then(() => "landed", (e: Error) => (e instanceof BusyError ? "busy" : e.message)));
+    }
+
+    assert.deepEqual(outcomes, ["landed", "landed", "landed", "busy"]);
   });
 
   it("refuses to construct a Repository with an Admission and non-finite limits", () => {
