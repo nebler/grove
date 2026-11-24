@@ -39,7 +39,7 @@ export class Gate {
     return out;
   }
 
-  page<R extends Row>(rows: number, query: string, ...params: SqlValue[]): Promise<R[]> {
+  async page<R extends Row>(rows: number, query: string, ...params: SqlValue[]): Promise<R[]> {
     checkFixed(rows, query);
 
     return this.#limited<R>(rows, query, params);
