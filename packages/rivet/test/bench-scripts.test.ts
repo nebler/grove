@@ -382,6 +382,7 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
       PATH: `${fakes}:${fakeDf(76000, 7000)}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"), GROVE_PORT: "8793",
       HOST_MEMINFO: join(host, "meminfo"), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master", GROVE_ENGINE_DEFAULTS: "1",
     });
+
     const benches = calls.filter((c) => c.includes(" scripts/bench.sh"));
 
     assert.equal(benches.length, 1, calls.join("\n"));
