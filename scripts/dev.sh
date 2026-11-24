@@ -4,7 +4,7 @@ CMD=${1:-restart}
 case "$CMD" in
   -h|--help)
     echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>|build|start]"
-    echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
+    echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 GROVE_ENGINE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
     echo "restart rsyncs with --delete into GROVE_DIR and replaces GROVE_CONTAINER; sh rsyncs too, and needs both named"
     echo "build rsyncs, builds the addon and installs, and starts nothing"
@@ -35,6 +35,8 @@ if [ "${GROVE_LOW_MEMORY:-0}" = 1 ]; then
   SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_CACHE_SIZE_KIB=1024 -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=32768 -e RIVETKIT_SQLITE_OPT_VFS_STAGING_CACHE_TTL_MS=1000"
 fi
 [ "${GROVE_SQLITE_DEFAULTS:-0}" = 1 ] && SQLITE_ENV=
+ENGINE_ENV="-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 -e RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864"
+[ "${GROVE_ENGINE_DEFAULTS:-0}" = 1 ] && ENGINE_ENV=
 SELFHOST=${SELFHOST:-0}
 ENVFLAG=; WHERE="with its own engine"
 if [ "$SELFHOST" = 1 ]; then ENVFLAG="--env-file /root/rivet-cp/node.env"; WHERE="on the self-hosted control plane"; fi
@@ -52,7 +54,7 @@ for v in GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATE
 done
 BUILD="cd $DIR && mkdir -p .cargo-registry && podman run --rm --memory $MEM -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
 INSTALL="( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm --memory $MEM -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) )"
-RUNS="--name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
+RUNS="--name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENGINE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
 HEALTH="node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))'"
 cd "$(dirname "$0")/.."
 if [ "$CMD" != start ]; then

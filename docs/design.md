@@ -260,6 +260,13 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 
 - `sqlite-settings.ts` checks RivetKit 3.1.1's undocumented
   `RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES` setting on first wake and warns if ignored.
+- `scripts/dev.sh` caps the embedded engine's cold-store data block cache at 32 MiB and its unflushed
+  memtables at 64 MiB (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`, `..._UNFLUSHED_BUDGET_BYTES`;
+  RivetKit 3.1.1's defaults are 512 MiB and 1 GiB, and the engine inherits the container's
+  environment). The block cache fills with what is written and is not given back when the actor
+  sleeps: after three workerd-sized pushes the engine held 811 MiB of anonymous memory with the
+  defaults and 186 MiB with the caps, with push and clone times within their run-to-run spread
+  (docs/perf.md). `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's defaults.
 - `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across
   its JavaScript and native layers.
 - `server.ts` moves `Authorization` to `x-grove-authorization` (Rivet's gateway consumes

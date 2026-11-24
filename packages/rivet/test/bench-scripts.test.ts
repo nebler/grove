@@ -298,7 +298,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(readFileSync(join(dir, "dev-start-log"), "utf8"), "");
   });
 
-  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, and a removal that fails stopping the restart", () => {
+  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, the engine's caches capped, and a removal that fails stopping the restart", () => {
     const bin = join(dir, "dev-sh-bin");
     const log = join(dir, "dev-sh-log");
     const main = join(dir, "dev-sh-main", "scripts", "dev.sh");
@@ -328,7 +328,8 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       .replace(" podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=", " podman run --rm --memory 3g -e COREPACK_ENABLE_DOWNLOAD_PROMPT=")
       .replace("podman rm -f grove-perf >/dev/null 2>&1;", "podman rm -f --ignore grove-perf >/dev/null &&")
       .replace(/(npx tsx src\/server\.ts >\/dev\/null) &&(\s+)(for i in )/, '$1 ||$2{ echo "grove-perf was not restarted: the install, the removal of the old container or the start failed" >&2; exit 1; };$2$3')
-      .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 "));
+      .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 ")
+      .replace(/(-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024(?: -e RIVETKIT_SQLITE_OPT_\S+)*) /, "$1 -e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 -e RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864 "));
 
     assert.equal(onMain.length, 26);
     assert.equal(onMain.filter((l, k) => l !== edited[k]).length, 4);
