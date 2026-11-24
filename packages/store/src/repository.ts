@@ -21,7 +21,7 @@ import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js
 import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
-import type { Sql } from "./sql.js";
+import { type Gate, gateOf } from "./sql.js";
 import {
   type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
 } from "./storage.js";
@@ -91,7 +91,7 @@ interface Again {
 }
 
 export class Repository {
-  readonly #sql: Sql;
+  readonly #sql: Gate;
   readonly #log: Log;
   readonly #hooks: Hooks;
   readonly limits: Limits;
@@ -100,8 +100,8 @@ export class Repository {
   readonly #cache = new PackCache();
   readonly #idleMs: number;
 
-  constructor(sql: Sql, opts: RepositoryOptions = {}) {
-    this.#sql = sql;
+  constructor(sql: Parameters<typeof gateOf>[0], opts: RepositoryOptions = {}) {
+    this.#sql = gateOf(sql);
     this.#log = opts.log ?? silent;
     this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
     this.#hooks = opts.hooks ?? {};

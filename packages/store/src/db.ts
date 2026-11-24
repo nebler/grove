@@ -5,7 +5,8 @@ import { type PackEntry, type StoredObject, TYPE_NUM } from "./format/pack.js";
 import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
-import { Gate, type Sql, chunks, marks } from "./sql.js";
+import type { Gate } from "./sql.js";
+import { chunks, marks } from "./sql.js";
 import { type ObjectRow, storedObject } from "./storage.js";
 
 export const ROOT_COMMIT_PARENT = "";
@@ -173,8 +174,8 @@ export class Db {
   readonly cache: PackCache;
   readonly #packs: PackReader;
 
-  constructor(sql: Sql | Gate, meter: Meter, cache = new PackCache()) {
-    this.sql = sql instanceof Gate ? sql : new Gate(sql);
+  constructor(sql: Gate, meter: Meter, cache = new PackCache()) {
+    this.sql = sql;
     this.meter = meter;
     this.cache = cache;
     this.#packs = new PackReader(this.sql, meter, cache);

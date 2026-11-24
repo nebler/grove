@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { describe, it } from "node:test";
 import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
@@ -53,7 +54,7 @@ const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
 
 async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
   const sql = memorySql();
-  const d = new Db(sql, meterOf());
+  const d = new Db(gateOf(sql), meterOf());
   const pushed = new PushedObjects(most);
 
   await migrate(d);
@@ -114,7 +115,7 @@ async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], 
 async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
   const log: Statement[] = [];
   const meter = meterOf(allowance);
-  const d = new Db(logging(sql, log), meter);
+  const d = new Db(gateOf(logging(sql, log)), meter);
   let results: RefResult[] = [];
   let threw: string | null = null;
 
@@ -327,7 +328,7 @@ describe("a push's check", () => {
     const pushed = new PushedObjects();
 
     pushed.add(blob, "blob", modules);
-    await new Db(sql, meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
+    await new Db(gateOf(sql), meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
 
     const second = await runOn(sql, pushed, moves, rustOf(work));
     const recorded = second.reads.filter(([q]) => q === FORGET || q === SET_META);
@@ -698,7 +699,7 @@ describe("the check fails closed", () => {
     const base = await database(o, 0);
     const fork = await forkSql(base.sql);
     const before = await dump(fork);
-    const d = new Db(options.sql ? options.sql(fork) : fork, meterOf(options.allowance));
+    const d = new Db(gateOf(options.sql ? options.sql(fork) : fork), meterOf(options.allowance));
     const asked = moves.filter((m) => !options.only || options.only.includes(m.name.slice("refs/heads/".length)));
     let threw = "nothing";
     let results: RefResult[] = [];

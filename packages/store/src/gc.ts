@@ -10,7 +10,7 @@ import { unmetered } from "./meter.js";
 import { deletePack } from "./packs.js";
 import { repack } from "./repack.js";
 import type { Log } from "./seams.js";
-import { type Sql, chunks, marks } from "./sql.js";
+import { type Gate, chunks, marks } from "./sql.js";
 import { deleteMeta, forgetClean, markCleanIfSo, markGcNeeded } from "./storage.js";
 
 export interface GcResult {
@@ -313,7 +313,7 @@ async function rematerialize(d: Db, doomed: Entry[]) {
 
 const emptyPacks = (d: Db) => d.sql.page<{ id: number }>(GC_PAGE_ROWS, "SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id");
 
-export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
+export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
   const plan = await planCollection(d, chosen, maxPlanBytes);

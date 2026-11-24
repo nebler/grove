@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
@@ -221,7 +222,7 @@ describe("reads of packed objects", () => {
         assert.deepEqual(stale.results.map((r) => r.ok), [false]);
       }
 
-      await assert.rejects(collectGarbage(sql, silent, undefined, 1000), LimitError);
+      await assert.rejects(collectGarbage(gateOf(sql), silent, undefined, 1000), LimitError);
       assert.deepEqual((await sql.execute<{ n: number }>("SELECT count(*) AS n FROM packs")).map((r) => r.n), [50]);
     } finally {
       git.remove();
@@ -415,7 +416,7 @@ describe("reads of packed objects", () => {
     await sql.execute(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
       INSERT INTO located (pack, at, oid, type, size, len) SELECT 1, 12 + 10 * i, unhex(printf('%040x', i)), 'blob', 1, 10 FROM n`);
 
-    const gc = await collectGarbage(sql, silent);
+    const gc = await collectGarbage(gateOf(sql), silent);
 
     assert.deepEqual([gc.reachable, gc.deleted, (await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located")).map((r) => r.n)], [0, 200_000, [0]]);
   });

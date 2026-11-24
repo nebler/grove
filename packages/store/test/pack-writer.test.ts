@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { Db } from "../src/db.js";
@@ -34,7 +35,7 @@ async function writerOn(meter: Meter) {
     transaction: (fn) => sql.transaction(fn),
   };
 
-  return { writer: new PackWriter(new Db(counted, meter)), seen };
+  return { writer: new PackWriter(new Db(gateOf(counted), meter)), seen };
 }
 
 function lcg(seed: number): (below: number) => number {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock } from "../src/lock.js";
@@ -391,7 +392,7 @@ describe("gc's reads of the packs it deletes", () => {
 
     let most = 0;
 
-    await collectGarbage(spied(sql, (_, rows) => void (most = Math.max(most, rows.length))), silent);
+    await collectGarbage(gateOf(spied(sql, (_, rows) => void (most = Math.max(most, rows.length)))), silent);
 
     const [left] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM packs");
 

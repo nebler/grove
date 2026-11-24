@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Db } from "../src/db.js";
+import { gateOf } from "../src/sql.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { addon, walksOf } from "../src/format/addon.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -325,7 +326,7 @@ describe("a step of large commits", () => {
       }
     }
 
-    const watched = new Watched(sql, meterOf());
+    const watched = new Watched(gateOf(sql), meterOf());
 
     await recorded(watched, ["1".repeat(40)]);
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
 import { deflateSync } from "node:zlib";
@@ -326,7 +327,7 @@ describe("work per byte of hostile input", () => {
           work += n;
         });
 
-        const { value, blocks } = await counted(() => collectGarbage(sql, silent, mark));
+        const { value, blocks } = await counted(() => collectGarbage(gateOf(sql), silent, mark));
 
         assert.equal(value.deleted, 3);
 

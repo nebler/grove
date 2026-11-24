@@ -4,7 +4,7 @@ import { collectGarbage } from "./gc.js";
 import { unmetered } from "./meter.js";
 import { moveRefs } from "./refs.js";
 import type { Log } from "./seams.js";
-import type { Sql } from "./sql.js";
+import type { Gate } from "./sql.js";
 import { fullRef, readSettings, writeSettings } from "./storage.js";
 
 export interface SealOptions {
@@ -12,7 +12,7 @@ export interface SealOptions {
   defaultBranchOnly: boolean;
 }
 
-export async function seal(sql: Sql, opts: SealOptions, log: Log): Promise<void> {
+export async function seal(sql: Gate, opts: SealOptions, log: Log): Promise<void> {
   const d = new Db(sql, unmetered());
   const keep = fullRef((await readSettings(d)).defaultBranch);
   let dropped = false;

@@ -35,6 +35,8 @@ function refusedFixed(rows: number, query: string): Promise<never> | undefined {
   return undefined;
 }
 
+export const gateOf = (sql: Sql) => new Gate(sql);
+
 export class Gate {
   readonly #sql: Sql;
 

@@ -1,4 +1,5 @@
 import { RUN_BYTES } from "../src/limits.js";
+import { gateOf } from "../src/sql.js";
 import { Db } from "../src/db.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -259,7 +260,7 @@ it("unmetered database reads bind finite numbers", async () => {
     transaction: (fn) => inner.transaction(fn),
   };
 
-  const d = new Db(sql, unmetered());
+  const d = new Db(gateOf(sql), unmetered());
 
   assert.deepEqual(await d.ancestors([commit]), [commit]);
   assert.deepEqual(await d.object("2e65efe2a145dda7ee51d1741299f848e5bf752e"), { type: "blob", data: Buffer.from("a") });
