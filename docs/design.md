@@ -813,9 +813,9 @@ or values whose byte count overflows safe integers).
   pack them.
 - **Delta chains are as deep as the pushes made them.** A thin push makes a changed tree a delta on
   the version the server has, so after 1,000 small pushes a tree that each one changed has a chain
-  1,000 deep; gc keeps the chains, and a cold read of a file there made 88 statements (16 ms) once
+  1,000 deep; gc keeps the chains, and a cold read of a file there made 87 statements (15 ms) once
   the packs were joined. Before they are, each level is in a pack of its own, and the same read made
-  2,092 statements (75 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
+  2,055 statements (74 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
   there).
 - **A pushed file the file API cannot read.** A commit writes no file over 32 MiB, but a host whose
   `maxFileBytes` is larger lets a push store larger ones: they clone and fetch, and `read` returns them

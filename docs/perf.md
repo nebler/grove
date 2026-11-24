@@ -35,8 +35,25 @@ before a statement runs (60,102 objects over 50,000), in 160 ms.
 
 **A cold read through 1,000 small pushes** (`bench:repack pushes 1000`, one run each, the median of 30
 cold reads): before gc, refused ("the request inflates to over 64 MiB") before (`5761c0b`); 74.9 ms
-and 2,092 statements after (`44fefa1`). After gc joined the packs, 15.96 ms and 87 statements before,
-15.73 ms and 88 after (a lookup of the pack's length, once a pack).
+and 2,092 statements at `44fefa1`, which looked each pack's length up once; 73.6 ms and 2,055
+statements at `713d625`, which reserves a whole chunk and gives back what it does not store, with no
+lookup. After gc joined the packs, 15.96 ms and 87 statements before, 15.73 ms and 88 at `44fefa1`,
+15.32 ms and 87 at `713d625`.
+
+**After the review's fixes** (`713d625`; a commit counts the distinct objects it makes in a first pass
+over its edited tree, encoding each tree twice): `bench:workspace`, five runs, medians of the runs'
+medians: a first tree of 10,000 files 1,074 ms (1,059 to 1,141), a commit of 1 to 5 files 3.74 ms
+(3.59 to 3.83), a log of 50 commits at offset 500 1.79 ms (1.75 to 1.89; 14 ms before, 14 to 16 over
+five runs at `ef6ca0c`). Statements did not change: 173 for the first tree, 27 for a commit of 3 files.
+
+**The lookup's preparation.** RivetKit 3.1.1 prepares every statement too (`sqlite3_prepare_v2` in
+`query_statement`, finalized on return), so a lookup's preparation is paid on Rivet as well. Prepared
+5,000 to 10,000 times on the walk's store: the lookup 39 to 43 µs, its loose half 16, its packed half
+34, a plain join of `json_each` and `located` 5. Split in two statements it would cost more (16 + 34);
+no clause dominates the packed half (without its `GROUP BY` 22 µs, without its columns' `CASE`s and
+subqueries 16, in a noisy run). Turning its three `IN (SELECT oid FROM quarantine)` into a `LEFT JOIN`
+saved 3.5 µs a prepare (38.5 to 39.7 against 42.0 to 43.3), but the walk took 3,575 to 3,733 ms with it
+against 3,536 to 3,580 without (three runs each), so the query was left as it is.
 
 **The format benchmarks** at `44fefa1`, three runs each, against the figures of 2026-11-20 below, when
 pushes were stored as loose objects. None finished before `4b83525`: the tests' SQLite copied a stored
