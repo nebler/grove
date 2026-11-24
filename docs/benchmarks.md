@@ -68,11 +68,14 @@ volume, `grove-bench-<run>-<part>`, and starts grove in a new container named `G
 that volume as its data (`scripts/dev.sh start`, with the test limits and 3 GiB), runs the part on
 that container's ID, then stops and removes the container and the volume. Nothing is emptied and no
 path on the host is grove's data. A container of that name, or a volume of that name, already
-there is a refusal: the run touches no container or volume it did not create. It records each
-volume and container as it creates it (a container's ID through `--cidfile`, so one created by a
-start that fails or is interrupted is recorded too), and at its end, on failure or on an interrupt,
-removes exactly those by ID and name, never with a prune; one it cannot remove is named with its
-command and fails the run. Each part's section of `summary.md` names its container and volume and
+there is a refusal: the run touches no container or volume it did not create. Each volume and
+container it creates carries the label `grove-bench-run=<run>`, and the run records that label
+before it creates anything. At its end, on failure or on an interrupt, it lists the containers and
+then the volumes carrying its label and removes those, by ID and by name, never with a prune: one
+created but whose ID never reached the run (Podman writes `--cidfile` after it has created the
+container) is found too, and nothing without this run's label is touched. One it cannot remove is
+named with its command and fails the run. The ID it measures with is the one `create` printed,
+checked against the cidfile. Each part's section of `summary.md` names its container and volume and
 gives the container's anon memory and grove's and the engine's RSS at the part's start, beside its
 peaks. The plan counts grove's disk as the largest part's rather than the sum, and a minute for
 each start (an allowance, not a measurement; the summary gives each start's time).
@@ -81,7 +84,8 @@ Besides that directory and each part's container and volume, the build (`scripts
 runs two throwaway `--rm` containers to build the addon and install the dependencies, pulls
 `rust:1.99.1-slim-bookworm` and `node:22-bookworm-slim` into Podman's storage if they are not there,
 and writes the cargo registry, `target` and `node_modules` inside the directory; grove starts only
-once the install succeeded. These are shared caches and stay; nothing removes them.
+once the install succeeded. These are caches and stay after the run; a build replaces
+`node_modules` when `pnpm-lock.yaml` no longer matches the copy it kept of it (`.installed`).
 Before any of it, one read-only ssh checks that the server has room for the build, the install and
 the run, and refuses if not. The build and install were measured on 2026-11-23 in the same images,
 arm64, one run each, memory sampled every 1 to 2 s: a release build peaking at 955 MiB and writing
