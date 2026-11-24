@@ -311,6 +311,8 @@ async function rematerialize(d: Db, doomed: Entry[]) {
   for (const batch of deleteBatches(doomed)) await d.transaction((tx) => deleteEntries(tx, batch));
 }
 
+const emptyPacks = (sql: Sql) => sql.execute<{ id: number }>("SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id LIMIT ?", GC_PAGE_ROWS);
+
 export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
@@ -340,9 +342,11 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
 
   for (const batch of deleteBatches(plan.deadEntries)) await d.transaction((tx) => deleteEntries(tx, batch));
 
-  const empty = await sql.execute<{ id: number }>("SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id)");
+  for (const pack of plan.idlePacks) await deletePack(d, pack);
 
-  for (const pack of [...plan.idlePacks, ...empty.map((p) => p.id)]) await deletePack(d, pack);
+  for (let empty = await emptyPacks(sql); empty.length; empty = empty.length < GC_PAGE_ROWS ? [] : await emptyPacks(sql)) {
+    for (const { id } of empty) await deletePack(d, id);
+  }
 
   const repacked = await repack(sql, d, (bytes) => plan.spend(bytes), Number(await d.meta("forkedAt") ?? 0));
 
