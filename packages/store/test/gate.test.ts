@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Meter } from "../src/meter.js";
 import { Gate, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
-import { type Compiled, compiled, each, lineOf } from "./source-types.js";
+import { type Compiled, compiled, each, lineOf, optionsOf } from "./source-types.js";
 
 const inType = (n: ts.Node): boolean => n.parent !== undefined && (ts.isTypeNode(n.parent) || inType(n.parent));
 
@@ -105,6 +105,10 @@ describe("the gate is the only way to SQLite", () => {
     }];
 
     assert.deepEqual(rawHandles(compiled(planted)).sort(), ["derived.ts:2", "derived.ts:3"]);
+  });
+
+  it("a tsconfig the compiler cannot read whole fails the guards with its diagnostic, an unknown option among them", () => {
+    assert.throws(() => optionsOf(JSON.stringify({ compilerOptions: { strict: true, strictTypo: true } })), /Unknown compiler option 'strictTypo'/);
   });
 
   it("a program that does not resolve fails the guards with its diagnostic, so nothing can pass them as an unknown type", () => {

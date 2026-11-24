@@ -6,17 +6,19 @@ export const SRC = join(import.meta.dirname, "../src");
 
 const ROOT = join(import.meta.dirname, "../../..");
 
-function options(): ts.CompilerOptions {
-  const read = ts.readConfigFile(join(ROOT, "tsconfig.json"), ts.sys.readFile);
+const FORMAT: ts.FormatDiagnosticsHost = { getCanonicalFileName: (f) => f, getCurrentDirectory: () => ROOT, getNewLine: () => "\n" };
 
-  if (read.error) throw new Error(ts.flattenDiagnosticMessageText(read.error.messageText, "\n"));
+export function optionsOf(text: string): ts.CompilerOptions {
+  const read = ts.parseConfigFileTextToJson(join(ROOT, "tsconfig.json"), text);
+  const parsed = read.error ? undefined : ts.parseJsonConfigFileContent(read.config, ts.sys, ROOT);
+  const errors = read.error ? [read.error] : (parsed?.errors ?? []);
 
-  return ts.parseJsonConfigFileContent(read.config, ts.sys, ROOT).options;
+  if (errors.length || !parsed) throw new Error(`the repository's tsconfig does not parse, so no guard can read the store's types:\n${ts.formatDiagnostics(errors, FORMAT)}`);
+
+  return parsed.options;
 }
 
-const OPTIONS = options();
-
-const FORMAT: ts.FormatDiagnosticsHost = { getCanonicalFileName: (f) => f, getCurrentDirectory: () => ROOT, getNewLine: () => "\n" };
+const OPTIONS = optionsOf(ts.sys.readFile(join(ROOT, "tsconfig.json")) ?? "");
 
 let baseline: Compiled | undefined;
 
