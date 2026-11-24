@@ -19,6 +19,8 @@ const ALLOWED = {
 } satisfies Record<string, string>;
 
 function grows(c: Compiled, t: ts.Type): boolean {
+  if (t.flags & ts.TypeFlags.Any) return true;
+
   if (t.isUnion()) return t.types.some((u) => grows(c, u));
 
   return (c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(t.getSymbol()?.name ?? "");

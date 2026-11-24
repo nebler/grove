@@ -4,10 +4,21 @@ import ts from "typescript";
 
 export const SRC = join(import.meta.dirname, "../src");
 
-const OPTIONS: ts.CompilerOptions = {
-  target: ts.ScriptTarget.ES2024, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext,
-  strict: true, noEmit: true, skipLibCheck: true, types: ["node"],
-};
+const ROOT = join(import.meta.dirname, "../../..");
+
+function options(): ts.CompilerOptions {
+  const read = ts.readConfigFile(join(ROOT, "tsconfig.json"), ts.sys.readFile);
+
+  if (read.error) throw new Error(ts.flattenDiagnosticMessageText(read.error.messageText, "\n"));
+
+  return ts.parseJsonConfigFileContent(read.config, ts.sys, ROOT).options;
+}
+
+const OPTIONS = options();
+
+const FORMAT: ts.FormatDiagnosticsHost = { getCanonicalFileName: (f) => f, getCurrentDirectory: () => ROOT, getNewLine: () => "\n" };
+
+let baseline: Compiled | undefined;
 
 export interface Planted {
   path: string;
@@ -22,6 +33,8 @@ export interface Compiled {
 const sources = () => readdirSync(SRC, { withFileTypes: true, recursive: true }).flatMap((e) => (e.isFile() && e.name.endsWith(".ts") ? [join(e.parentPath, e.name)] : []));
 
 export function compiled(planted: Planted[] = []): Compiled {
+  if (!planted.length && baseline) return baseline;
+
   const host = ts.createCompilerHost(OPTIONS);
   const extra = new Map(planted.map((p) => [join(SRC, p.path), p.text]));
   const [getSourceFile, fileExists, readFile] = [host.getSourceFile.bind(host), host.fileExists.bind(host), host.readFile.bind(host)];
@@ -36,9 +49,17 @@ export function compiled(planted: Planted[] = []): Compiled {
   host.readFile = (name) => extra.get(name) ?? readFile(name);
 
   const program = ts.createProgram([...sources(), ...extra.keys()], OPTIONS, host);
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+
+  if (diagnostics.length) throw new Error(`the store's source does not compile, so no guard can read its types:\n${ts.formatDiagnostics(diagnostics, FORMAT)}`);
+
   const files = program.getSourceFiles().flatMap((file) => (file.fileName.startsWith(SRC) ? [{ path: relative(SRC, file.fileName), file }] : []));
 
-  return { checker: program.getTypeChecker(), files };
+  const out = { checker: program.getTypeChecker(), files };
+
+  if (!planted.length) baseline = out;
+
+  return out;
 }
 
 export function each(node: ts.Node, visit: (n: ts.Node) => void): void {

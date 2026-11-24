@@ -65,10 +65,12 @@ function settled<T>(value: T): T {
   for (const key of Reflect.ownKeys(value)) {
     const field = Object.getOwnPropertyDescriptor(value, key);
 
-    if (typeof key === "symbol" || !field?.enumerable || !("value" in field)) refused(`a record's ${String(key)}, which is a symbol, hidden or an accessor,`);
-
-    settled(field.value);
+    if (typeof key === "symbol" || !field?.enumerable || field.get !== undefined || field.set !== undefined) refused(`a record's ${String(key)}, which is a symbol, hidden or an accessor,`);
   }
+
+  const fields: unknown[] = Object.values(value);
+
+  for (const field of fields) settled(field);
 
   return Object.freeze(value);
 }

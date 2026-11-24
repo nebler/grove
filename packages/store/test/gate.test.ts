@@ -6,6 +6,31 @@ import { Meter } from "../src/meter.js";
 import { Gate, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
 import { type Compiled, compiled, each, lineOf } from "./source-types.js";
 
+const inType = (n: ts.Node): boolean => n.parent !== undefined && (ts.isTypeNode(n.parent) || inType(n.parent));
+
+function holdsRaw(c: Compiled, n: ts.Node, raw: ts.Type): boolean {
+  if (ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) {
+    const alias = c.checker.getSymbolAtLocation(n.name);
+    const symbol = alias && c.checker.getAliasedSymbol(alias);
+
+    if (!symbol) return true;
+
+    const types = [
+      ...(symbol.flags & ts.SymbolFlags.Type ? [c.checker.getDeclaredTypeOfSymbol(symbol)] : []),
+      ...(symbol.flags & ts.SymbolFlags.Value ? [c.checker.getTypeOfSymbol(symbol)] : []),
+    ];
+
+    return types.length === 0 || types.some((t) => c.checker.isTypeAssignableTo(t, raw));
+  }
+
+  const value = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)
+    || (ts.isIdentifier(n) && !inType(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !ts.isImportSpecifier(n.parent) && !ts.isExportSpecifier(n.parent) && !ts.isImportClause(n.parent));
+
+  const type = value ? c.checker.getTypeAtLocation(n) : undefined;
+
+  return type !== undefined && !(type.flags & ts.TypeFlags.Never) && c.checker.isTypeAssignableTo(type, raw);
+}
+
 function rawHandles(c: Compiled): string[] {
   const gate = c.files.find((f) => f.path === "sql.ts")?.file;
   const module = gate && c.checker.getSymbolAtLocation(gate);
@@ -24,8 +49,8 @@ function rawHandles(c: Compiled): string[] {
 
     each(file, (n) => {
       const sqlite = ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && n.moduleSpecifier.text === "node:sqlite";
-      const named = ts.isIdentifier(n) && n.text === "execute";
-      const typed = ts.isIdentifier(n) && c.checker.getTypeAtLocation(n) === raw && !(path === "repository.ts" && handedToTheGate(n));
+      const named = (ts.isIdentifier(n) && n.text === "execute") || (ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) && n.argumentExpression.text === "execute");
+      const typed = holdsRaw(c, n, raw) && !(path === "repository.ts" && handedToTheGate(n));
 
       if (sqlite || named || typed) out.add(`${path}:${lineOf(file, n)}`);
     });
@@ -71,6 +96,21 @@ describe("the gate is the only way to SQLite", () => {
     ];
 
     assert.deepEqual(rawHandles(compiled(planted)).sort(), ["aliased.ts:2", "planted.ts:1", "planted.ts:2"]);
+  });
+
+  it("a planted host typed as an intersection with the host's Sql, read with a bracket, is found by what it can do, not by its name", () => {
+    const planted = [{
+      path: "derived.ts",
+      text: 'import { gateOf } from "./sql.js";\ntype Host = Parameters<typeof gateOf>[0] & { tag: string };\nexport const read = (sql: Host) => sql["execute"]("SELECT 1");\n',
+    }];
+
+    assert.deepEqual(rawHandles(compiled(planted)).sort(), ["derived.ts:2", "derived.ts:3"]);
+  });
+
+  it("a program that does not resolve fails the guards with its diagnostic, so nothing can pass them as an unknown type", () => {
+    const planted = [{ path: "unresolved.ts", text: 'import { Missing } from "./missing.js";\nexport const held = new Missing();\n' }];
+
+    assert.throws(() => compiled(planted), /unresolved\.ts.*Cannot find module '\.\/missing\.js'/s);
   });
 
   it("a gate holds the host's Sql where nothing outside it can reach it, and has no method but its four kinds of statement and a transaction", () => {

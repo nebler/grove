@@ -18,7 +18,7 @@ export interface Staged {
   files: StagedFile[];
 }
 
-const TYPED_ARRAY = Object.getPrototypeOf(Uint8Array.prototype);
+const TYPED_ARRAY: object = Object.getPrototypeOf(Uint8Array.prototype);
 const OwnUint8Array = Uint8Array;
 const apply = Reflect.apply;
 

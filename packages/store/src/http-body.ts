@@ -150,6 +150,8 @@ class CompressedInput {
   }
 }
 
+const buffersOf = (stream: AsyncIterable<Buffer>): AsyncIterable<Buffer> => stream;
+
 export async function rejectGzipRead(pipelineError: Error, pendingRead: Promise<Uint8Array | undefined> | undefined): Promise<never> {
   try {
     await pendingRead;
@@ -370,9 +372,7 @@ export class PushBody {
     source.pipe(gunzip);
 
     try {
-      for await (const out of gunzip) {
-        const chunk: Buffer = out;
-
+      for await (const chunk of buffersOf(gunzip)) {
         inflated += chunk.length;
 
         const over = inflated - this.#max;

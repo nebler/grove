@@ -264,10 +264,10 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
         return;
       }
 
-      const { value, done } = await parts.next();
+      const next = await parts.next();
 
-      if (done) ctl.close();
-      else ctl.enqueue(value);
+      if (next.done) ctl.close();
+      else ctl.enqueue(next.value);
     },
     async cancel() {
       await parts.return(undefined);
