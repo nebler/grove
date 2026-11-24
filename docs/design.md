@@ -169,9 +169,11 @@ of each column it returns or writes, and, for a read of stored bytes, the charge
 runs and what of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and
 runs a statement by its name; it takes no SQL text, so a read of stored bytes cannot be written without
 its declared charge, nor a write that returns rows: each is a type error (`gate-escapes.ts`, which the
-typecheck covers). A test reads the store's source through the TypeScript compiler and refuses any
-value of the `Sql` type outside `sql.ts`, the public entry and the `Repository` constructor that hands
-it to `gateOf`, however it was imported or named, and any identifier `execute` however it is spelled;
+typecheck covers). A test reads the store's source through the TypeScript compiler, under the
+repository's tsconfig, and fails on any diagnostic, so no unresolved type passes it; it refuses any
+value whose type is assignable to the host's `Sql` (an `any` among them) outside `sql.ts`, the public
+entry and the `Repository` constructor that hands it to `gateOf`, however it was imported or named,
+and any identifier or bracket read `execute` however it is spelled;
 lint refuses an import of the `Sql` type, of the public entry, of `node:sqlite` or of a test helper
 inside the store (`gate.test.ts`). Before a write runs, the gate holds each value it writes to the
 width its column declares (its lists of ids and rows are made by helpers that check each one), so a
@@ -184,12 +186,16 @@ read ending in the `LIMIT` it declares, every write an `INSERT`, `UPDATE`, `DELE
 that SQLite says returns no column, and every read's columns as SQLite reports them. A class field or a
 module-level value of the store that grows with data is a `KeptMap` or `KeptList` (`kept.ts`), made
 with a budget (the request's meter, or an `Allowance` of its own) and charged on every insert; a kept
-value is frozen as it is kept and may hold no array, so its cost, a function of its key and its value,
-is what is given back when it goes; a list builds an item for keeping only after its charge is taken.
+value is a string, a number, a boolean, null, bytes, a `KeptMap` or `KeptList`, or a plain record of
+those, checked in one function and frozen as it is kept (a `Map`, a `Set`, an array, a class instance,
+an accessor or a hidden or symbol key is refused, nested or not), so its cost, a function of its
+primitive key and its value, is what is given back when it goes; a list builds an item for keeping only
+after its charge is taken.
 The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
 keeping bodies past `PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
 commit's edited directories are charged to the request's meter. A test reads the source's types and
-fails on any class field or module-level value whose type is a `Map`, `Set` or array outside a short
+fails on any class field or module-level value whose type is, or holds in a record's field, a `Map`,
+`Set` or array outside a short
 list, each with its reason (`kept.test.ts`). What remains discipline: that a declaration's widths,
 charge, `used` and cost function are the right ones (they sit in one file and the gate checks values
 against them, but whether a charge covers what is made from the rows, an inflated body, is its
@@ -949,6 +955,10 @@ or values whose byte count overflows safe integers).
   below can stay in quarantine: whole and fetchable, but unreadable by id until that gc.
 - **Repositories made before the parents index and its migrate fill** (they have no quarantine
   trigger to mark them) walk their history a level a query on a clone, as before the index.
+- **A rare 502 on the first request to a just-created repository.** Seen once, on the first push to a
+  repository made 119 ms earlier, in one of 7,200 git operations of a benchmark's sessions part; not
+  reproduced in 16 further runs of that part (8 on the branch, 8 on main, 57,600 operations each), so
+  its cause is not established; the benchmark now keeps a failed part's container log.
 - **Namespaces made before incarnation ids (2026-11-16)** are not migrated: their repositories answer
   502, and a namespace with an unfinished make fails on wake.
 - **Memory.** An awake repository holds RivetKit's SQLite page cache (`dev.sh` sets 1,024 pages)
