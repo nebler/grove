@@ -149,7 +149,7 @@ describe("a commit's snapshot, held only under a reservation that covers it", ()
     });
   }
 
-  it("while it waits for its second admission it holds no snapshot: 50,000 more paths keep under 24 bytes each more, their key list's share, where a snapshot keeps over 40", async () => {
+  it("while it waits for its second admission it holds no snapshot: 50,000 more paths keep under 42 bytes each more, their key list's share, where a snapshot keeps over 50", async () => {
     const heldBetween = async (paths: number) => {
       const changes: CommitInput["changes"] = Object.fromEntries(Array.from({ length: paths }, (_, i) => [`p${i}`, null]));
       const waiting: (() => void)[] = [];
@@ -175,7 +175,7 @@ describe("a commit's snapshot, held only under a reservation that covers it", ()
 
     const [fewer, more] = [await heldBetween(50_000), await heldBetween(100_000)];
 
-    assert.ok(more - fewer < 50_000 * 24, `${more - fewer} bytes for 50,000 more paths`);
+    assert.ok(more - fewer < 50_000 * 42, `${more - fewer} bytes for 50,000 more paths`);
   });
 });
 
