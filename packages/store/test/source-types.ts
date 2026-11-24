@@ -29,7 +29,24 @@ export interface Planted {
 
 export interface Compiled {
   checker: ts.TypeChecker;
+  growing: ts.Type;
   files: { path: string; file: ts.SourceFile }[];
+}
+
+const GUARDS = {
+  path: join(import.meta.dirname, "guards.d.ts"),
+  text: "export type Growing = Map<any, any> | ReadonlyMap<any, any> | Set<any> | ReadonlySet<any> | WeakMap<WeakKey, any> | WeakSet<WeakKey> | readonly any[];\n",
+};
+
+function growingOf(program: ts.Program): ts.Type {
+  const checker = program.getTypeChecker();
+  const file = program.getSourceFile(GUARDS.path);
+  const module = file && checker.getSymbolAtLocation(file);
+  const growing = module && checker.getExportsOfModule(module).find((s) => s.name === "Growing");
+
+  if (!growing) throw new Error("the guards' own declarations did not compile");
+
+  return checker.getDeclaredTypeOfSymbol(growing);
 }
 
 const sources = () => readdirSync(SRC, { withFileTypes: true, recursive: true }).flatMap((e) => (e.isFile() && e.name.endsWith(".ts") ? [join(e.parentPath, e.name)] : []));
@@ -38,7 +55,7 @@ export function compiled(planted: Planted[] = []): Compiled {
   if (!planted.length && baseline) return baseline;
 
   const host = ts.createCompilerHost(OPTIONS);
-  const extra = new Map(planted.map((p) => [join(SRC, p.path), p.text]));
+  const extra = new Map([...planted.map((p): [string, string] => [join(SRC, p.path), p.text]), [GUARDS.path, GUARDS.text]]);
   const [getSourceFile, fileExists, readFile] = [host.getSourceFile.bind(host), host.fileExists.bind(host), host.readFile.bind(host)];
 
   host.getSourceFile = (name, language, ...rest) => {
@@ -57,7 +74,7 @@ export function compiled(planted: Planted[] = []): Compiled {
 
   const files = program.getSourceFiles().flatMap((file) => (file.fileName.startsWith(SRC) ? [{ path: relative(SRC, file.fileName), file }] : []));
 
-  const out = { checker: program.getTypeChecker(), files };
+  const out = { checker: program.getTypeChecker(), growing: growingOf(program), files };
 
   if (!planted.length) baseline = out;
 

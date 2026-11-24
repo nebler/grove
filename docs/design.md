@@ -196,10 +196,11 @@ after its charge is taken.
 The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
 keeping bodies past `PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
 commit's edited directories are charged to the request's meter. A test reads the source's types and
-fails on any class field or module-level value whose type holds a `Map`, `Set` or array at any depth
-(through records, interfaces and aliases declared in the store, unions, intersections and type
-arguments; a class's own fields are checked where it is declared) outside a short
-list, each with its reason (`kept.test.ts`). What remains discipline: that a declaration's widths,
+fails on any class field or module-level value from whose type it reaches, through properties, index
+signatures, union and intersection members, type arguments, base types and type parameters'
+constraints and defaults, a type assignable to a `Map`, `Set`, `WeakMap`, `WeakSet`, array or tuple,
+or `any`; it stops at `KeptMap`, `KeptList` and the store's classes, whose own fields are checked where
+each is declared. What it finds outside a short list, each with its reason, fails (`kept.test.ts`). What remains discipline: that a declaration's widths,
 charge, `used` and cost function are the right ones (they sit in one file and the gate checks values
 against them, but whether a charge covers what is made from the rows, an inflated body, is its
 author's claim, and a cost must be a function of the key and the frozen value alone); that a value

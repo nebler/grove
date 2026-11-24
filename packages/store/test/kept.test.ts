@@ -5,8 +5,6 @@ import { LimitError } from "../src/errors.js";
 import { Allowance, KeptList, KeptMap } from "../src/kept.js";
 import { type Compiled, SRC, compiled, each, lineOf } from "./source-types.js";
 
-const GROWING = new Set(["Map", "Set", "WeakMap", "WeakSet", "ReadonlyMap", "ReadonlySet"]);
-
 const ALLOWED = {
   "body.ts#parts": "a request body's pieces, which BodyBytes's callers hold to their byte limit before they append",
   "admission.ts#queue": "one waiter for each caller waiting for admission, not data",
@@ -14,45 +12,59 @@ const ALLOWED = {
   "packs.ts#blocks": "at most HELD_BLOCKS blocks of a push, a constant, inside PUSH_HELD_BYTES that admission reserves",
   "storage.ts#rows": "an ObjectBatch's rows, flushed at OBJECT_INSERT_ROWS rows or PUSH_BATCH_BYTES",
   "git-http.ts#NEEDS_MORE": "two error codes, a constant",
+  "http-body.ts#cancel": "one AbortController, whose signal's reason the standard library types as any: it holds the one reason it is aborted with",
   "sql.ts#COMPILED": "one entry for each declared statement, a constant",
+  "statements.ts#TABLES": "the names of the schema's tables, a constant",
   "statements.ts#SCHEMA_STATEMENTS": "the names of the schema's statements, a constant",
   "statements.ts#STATEMENTS": "the declared statements, whose widths are lists of constants, a constant",
 } satisfies Record<string, string>;
 
 const KEPT = new Set(["KeptMap", "KeptList"]);
 
-const ownRecord = (t: ts.Type) => {
-  const symbol = t.getSymbol();
+const declaredInStore = (symbol: ts.Symbol | undefined) => (symbol?.declarations ?? []).some((d) => d.getSourceFile().fileName.startsWith(SRC));
 
-  return ((symbol?.flags ?? 0) & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) !== 0 || (symbol?.declarations ?? []).some((d) => d.getSourceFile().fileName.startsWith(SRC));
-};
+const checkedWhereDeclared = (t: ts.Type) => declaredInStore(t.getSymbol()) && (KEPT.has(t.getSymbol()?.name ?? "") || ((t.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0);
 
 const isReference = (t: ts.Type): t is ts.TypeReference => "target" in t;
 
-function grows(c: Compiled, t: ts.Type, seen = new Set<ts.Type>()): boolean {
-  if (t.flags & ts.TypeFlags.Any) return true;
+function reachable(c: Compiled, t: ts.Type): ts.Type[] {
+  const args = [...(isReference(t) ? c.checker.getTypeArguments(t) : []), ...(t.aliasTypeArguments ?? [])];
 
-  if (seen.has(t)) return false;
+  if (t.isUnion() || t.isIntersection()) return [...t.types, ...args];
 
-  seen.add(t);
+  if (t.flags & ts.TypeFlags.TypeParameter) return [c.checker.getBaseConstraintOfType(t), c.checker.getDefaultFromTypeParameter(t)].flatMap((u) => (u ? [u] : []));
 
-  if (t.isUnion() || t.isIntersection()) return t.types.some((u) => grows(c, u, seen));
+  if (checkedWhereDeclared(t)) return KEPT.has(t.getSymbol()?.name ?? "") ? [] : args;
 
-  const name = t.getSymbol()?.name ?? "";
+  if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length || t.getConstructSignatures().length) return args;
 
-  if (KEPT.has(name)) return false;
+  return [
+    ...args,
+    ...c.checker.getPropertiesOfType(t).map((p) => c.checker.getTypeOfSymbol(p)),
+    ...c.checker.getIndexInfosOfType(t).map((info) => info.type),
+    ...(t.isClassOrInterface() ? c.checker.getBaseTypes(t) : []),
+  ];
+}
 
-  if ((c.checker.isArrayType(t) && !c.checker.isTupleType(t)) || GROWING.has(name)) return true;
+function grows(c: Compiled, start: ts.Type): boolean {
+  const seen = new Set<ts.Type>();
+  const next = [start];
 
-  if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length) return false;
+  for (let t = next.pop(); t !== undefined; t = next.pop()) {
+    if (seen.has(t)) continue;
 
-  const args = isReference(t) ? c.checker.getTypeArguments(t) : [];
+    seen.add(t);
 
-  if (args.some((a) => grows(c, a, seen))) return true;
+    if (t.flags & ts.TypeFlags.Any) return true;
 
-  const aClass = ((t.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0;
+    const kept = KEPT.has(t.getSymbol()?.name ?? "") && declaredInStore(t.getSymbol());
 
-  return !aClass && ownRecord(t) && c.checker.getPropertiesOfType(t).some((p) => grows(c, c.checker.getTypeOfSymbol(p), seen));
+    if (!kept && !(t.flags & ts.TypeFlags.Never) && c.checker.isTypeAssignableTo(t, c.growing)) return true;
+
+    next.push(...reachable(c, t));
+  }
+
+  return false;
 }
 
 function accessors(c: Compiled): string[] {
@@ -91,37 +103,13 @@ function unkept(c: Compiled): string[] {
 }
 
 describe("what the store keeps past a call grows only through a charge", () => {
-  it("no class field or module-level value of the store's source has the type of a Map, a Set or an array but inside KeptMap and KeptList, or one allowed with its reason", () => {
+  it("no class field or module-level value of the store's source reaches, through its properties, index signatures, members, type arguments, base types or type parameters, a type that is a Map, a Set, a WeakMap, a WeakSet, an array or a tuple, or any, but inside KeptMap and KeptList, or is allowed with its reason", () => {
     const growing = unkept(compiled());
 
     assert.deepEqual({ unallowed: growing.filter((k) => !(k in ALLOWED)), allowed: Object.keys(ALLOWED).filter((k) => growing.includes(k)).sort() }, {
       unallowed: [],
       allowed: Object.keys(ALLOWED).sort(),
     });
-  });
-
-  it("a Map or Set held through a record's named type is found to any depth: an interface, a type alias, a union, an intersection, a generic interface or class and an interface inside an interface", () => {
-    const text = [
-      "interface Plan { rows: Map<string, Buffer> }",
-      "type Alias = { ids: Set<string> };",
-      "interface Box<T> { value: T }",
-      "interface Outer { inner: Plan }",
-      "export class C {",
-      "  held: Plan = { rows: new Map() };",
-      "  aliased: Alias = { ids: new Set() };",
-      "  either: Plan | undefined = undefined;",
-      "  both: Plan & { n: number } = { rows: new Map(), n: 1 };",
-      "  boxed: Box<Map<string, string>> = { value: new Map() };",
-      "  deep: Outer = { inner: { rows: new Map() } };",
-      "  fine: Box<string> = { value: \"x\" };",
-      "  generic: Holder<Set<string>> = new Holder(new Set());",
-      "}",
-      "class Holder<T> { constructor(readonly value: T) {} }",
-    ].join("\n");
-
-    assert.deepEqual(unkept(compiled([{ path: "nested.ts", text }])).filter((k) => k.startsWith("nested.ts")).sort(), [
-      "nested.ts#aliased", "nested.ts#both", "nested.ts#boxed", "nested.ts#deep", "nested.ts#either", "nested.ts#generic", "nested.ts#held",
-    ]);
   });
 
   it("no record in the store's source has an accessor, which freezing would not stop from changing what it returns: a getter or setter in an object literal, or Object.defineProperty, is found", () => {
@@ -133,22 +121,51 @@ describe("what the store keeps past a call grows only through a charge", () => {
     });
   });
 
-  it("planted class fields and module-level values are found by their type, however they are made: Array<string>(), an array assigned in the constructor, a Map a function makes, a nonempty array, a Map or Set inside a record", () => {
-    const text = [
-      "const makeMap = () => new Map<string, Buffer>();",
-      "export const held = makeMap();",
-      "export const named = [\"a\", \"b\"];",
-      "export class Cache {",
-      "  readonly list = Array<string>();",
-      "  later: string[];",
-      "  constructor() {",
-      "    this.later = [];",
-      "  }",
-      "  readonly #plan = { rows: new Map<string, string>(), inner: { ids: new Set<string>() } };",
-      "}",
-    ].join("\n");
+  it("every form a growing structure has been held in across five reviews is found, and none of the kept or fixed ones is", () => {
+    const forms: [form: string, text: string, found: boolean][] = [
+      ["a Map field", "export class C { held = new Map<string, string>(); }", true],
+      ["an array field", "export class C { held: string[] = []; }", true],
+      ["Array<string>()", "export class C { readonly held = Array<string>(); }", true],
+      ["an array assigned in the constructor", "export class C { held: string[]; constructor() { this.held = []; } }", true],
+      ["a Map a function makes", "const make = () => new Map<string, Buffer>();\nexport const held = make();", true],
+      ["a nonempty array", 'export const held = ["a", "b"];', true],
+      ["a WeakMap", "export class C { held = new WeakMap<object, string>(); }", true],
+      ["a WeakSet", "export class C { held = new WeakSet<object>(); }", true],
+      ["a readonly array", "export class C { held: readonly string[] = []; }", true],
+      ["a tuple holding a Map", "export class C { held!: [Map<string, Buffer>]; }", true],
+      ["a fixed tuple of numbers", "export class C { held: readonly [number, number] = [1, 2]; }", true],
+      ["a Map in a literal record", "export class C { readonly held = { rows: new Map<string, string>() }; }", true],
+      ["a Set two literal records down", "export class C { readonly held = { inner: { ids: new Set<string>() } }; }", true],
+      ["a Map in an interface", "interface Plan { rows: Map<string, Buffer> }\nexport class C { held!: Plan; }", true],
+      ["a Set in a type alias", "type Alias = { ids: Set<string> };\nexport class C { held!: Alias; }", true],
+      ["a union with an interface holding a Map", "interface Plan { rows: Map<string, Buffer> }\nexport class C { held: Plan | undefined = undefined; }", true],
+      ["an intersection with an interface holding a Map", "interface Plan { rows: Map<string, Buffer> }\nexport class C { held!: Plan & { n: number }; }", true],
+      ["a generic interface holding a Map", "interface Box<T> { value: T }\nexport class C { held!: Box<Map<string, string>>; }", true],
+      ["a generic class holding a Set", "class Holder<T> { constructor(readonly value: T) {} }\nexport class C { held = new Holder(new Set<string>()); }", true],
+      ["an interface inside an interface", "interface Plan { rows: Map<string, Buffer> }\ninterface Outer { inner: Plan }\nexport class C { held!: Outer; }", true],
+      ["Record<string, Map>", "export class C { dictionary: Record<string, Map<string, Buffer>> = {}; }", true],
+      ["an interface's string index signature", "interface Index { [key: string]: Map<string, Buffer> }\nexport class C { held: Index = {}; }", true],
+      ["a number index signature", "export class C { held: { [at: number]: Set<string> } = {}; }", true],
+      ["an interface extending one that holds a Map", "interface Base { rows: Map<string, Buffer> }\ninterface Plan extends Base { n: number }\nexport class C { held!: Plan; }", true],
+      ["a finite mapped type", 'export class C { held!: { [K in "rows"]: Map<string, Buffer> }; }', true],
+      ["a resolved conditional type", "type Pick<T> = T extends string ? { rows: Map<string, Buffer> } : number;\nexport class C { held!: Pick<string>; }", true],
+      ["a type parameter's constraint", "export class C<T extends Map<string, string>> { held!: T; }", true],
+      ["a type parameter's default", "interface Box<T = Set<string>> { value: T }\nexport class C { held!: Box; }", true],
+      ["any", "export class C { held: any; }", true],
+      ["a KeptMap", 'import { Allowance, KeptMap } from "./kept.js";\nexport class C { held = new KeptMap<string, Buffer>(new Allowance(1, "x"), (_, v) => v.length); }', false],
+      ["a KeptList", 'import { Allowance, KeptList } from "./kept.js";\nexport class C { held = new KeptList<number>(new Allowance(1, "x")); }', false],
+      ["a Buffer", "export class C { held = Buffer.alloc(1); }", false],
+      ["a Uint8Array", "export class C { held = new Uint8Array(1); }", false],
+      ["a string, a number", 'export class C { held = "x"; n = 1; }', false],
+      ["a record of primitives", 'export class C { held = { mode: "100644", size: 1 }; }', false],
+      ["a generic interface of a string", "interface Box<T> { value: T }\nexport class C { held!: Box<string>; }", false],
+    ];
 
-    assert.deepEqual(unkept(compiled([{ path: "planted.ts", text }])).filter((k) => k.startsWith("planted.ts")).sort(), ["planted.ts#held", "planted.ts#later", "planted.ts#list", "planted.ts#named", "planted.ts#plan"]);
+    const program = compiled(forms.map(([, text], i) => ({ path: `form${i}.ts`, text })));
+    const found = new Set(unkept(program).map((k) => k.split("#")[0]));
+    const wrong = forms.flatMap(([form, , expected], i) => (found.has(`form${i}.ts`) === expected ? [] : [form]));
+
+    assert.deepEqual(wrong, []);
   });
 });
 
