@@ -30,7 +30,7 @@ await ws.diff(first.commit, next.commit);
 | clone it | 6.6 s | 6.4 s | 8 s |
 | the container's anonymous memory at the peak of that push | 967 MiB | 50 MiB | 40 MB peak, of what is not published |
 
-Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. [Every figure, the method, and the command that reruns it](docs/benchmarks.md).
+Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. A push of that size is over grove's default limits, which are Cloudflare's (64 MiB and 50,000 objects a push); the run raised them. [Every figure, the method, and the command that reruns it](docs/benchmarks.md).
 
 Two things are built on the store: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
 
