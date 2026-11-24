@@ -79,4 +79,43 @@ describe("KeptMap and KeptList", () => {
 
     assert.deepEqual({ value: map.get("a"), left: room.left() }, { value: 2, left: 6 });
   });
+
+  it("an item a list builds for keeping is built only once its charge is taken: with no room, nothing is built", () => {
+    const list = new KeptList<Buffer>(new Allowance(10, "over 10"));
+    let built = 0;
+
+    const build = () => {
+      built++;
+
+      return Buffer.alloc(11);
+    };
+
+    assert.throws(() => list.make(11, build), LimitError);
+    assert.deepEqual({ built, kept: list.length }, { built: 0, kept: 0 });
+  });
+
+  it("a kept value cannot be changed to hold more than it was charged: its fields are frozen, and an array, which grows, is refused", () => {
+    const map = new KeptMap<string, { parts: string }>(new Allowance(10, "over 10"), () => 1);
+    const list = new KeptList<{ at: number }>(new Allowance(10, "over 10"));
+
+    map.add("a", { parts: "x" });
+    list.push({ at: 1 }, 1);
+
+    const outcome = (f: () => void) => {
+      try {
+        f();
+
+        return "changed";
+      } catch (e) {
+        return e instanceof TypeError ? "TypeError" : "other";
+      }
+    };
+
+    assert.deepEqual([
+      outcome(() => Object.assign(map.get("a") ?? {}, { parts: "x".repeat(1000) })),
+      outcome(() => Object.assign(list.at(0) ?? {}, { at: 2 })),
+      outcome(() => new KeptList<string[]>(new Allowance(10, "over 10")).push([], 1)),
+      outcome(() => new KeptMap<string, { nested: string[] }>(new Allowance(10, "over 10"), () => 1).add("b", { nested: [] })),
+    ], ["TypeError", "TypeError", "TypeError", "TypeError"]);
+  });
 });

@@ -47,6 +47,18 @@ export class Allowance implements Budget {
   }
 }
 
+function settled<T>(value: T): T {
+  if (!(value instanceof Object) || ArrayBuffer.isView(value) || value instanceof KeptMap || value instanceof KeptList) return value;
+
+  if (Array.isArray(value)) throw new TypeError("an array grows after it is kept: keep its items in a KeptList of their own");
+
+  Object.freeze(value);
+
+  for (const field of Object.values(value)) settled(field);
+
+  return value;
+}
+
 export class KeptMap<K, V> {
   readonly #budget: Budget;
   readonly #cost: (k: K, v: V) => number;
@@ -70,6 +82,8 @@ export class KeptMap<K, V> {
   }
 
   tryAdd(k: K, value: V): boolean {
+    settled(value);
+
     const held = this.#items.get(k);
     const more = this.#cost(k, value) - (held === undefined ? 0 : this.#cost(k, held));
 
@@ -144,7 +158,24 @@ export class KeptList<T> {
   }
 
   push(item: T, cost: number): void {
+    settled(item);
+
     if (!this.#budget.take(cost)) throw this.#budget.refusal();
+
+    this.#items.push(item);
+  }
+
+  make(cost: number, build: () => T): void {
+    if (!this.#budget.take(cost)) throw this.#budget.refusal();
+
+    let item: T;
+
+    try {
+      item = settled(build());
+    } catch (e) {
+      this.#budget.giveBack(cost);
+      throw e;
+    }
 
     this.#items.push(item);
   }

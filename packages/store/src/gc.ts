@@ -112,14 +112,19 @@ class GcPlan {
     const dead = side === "dead";
 
     const cost = rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES;
-    const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
-    if (oids.length !== rows.length * OID_RAW_BYTES) throw new Error("the gc plan contains an invalid object id");
+    const packed = () => {
+      const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
+
+      if (oids.length !== rows.length * OID_RAW_BYTES) throw new Error("the gc plan contains an invalid object id");
+
+      return oids;
+    };
 
     if (dead) {
-      this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) }, cost);
+      this.dead.make(cost, () => ({ oids: packed(), sizes: Float64Array.from(rows, (row) => row.size) }));
       this.deleted += rows.length;
-    } else this.live.push(oids, cost);
+    } else this.live.make(cost, packed);
   }
 
   entries(side: "dead" | "doomed" | "copies", entries: Iterable<Entry>) {
