@@ -149,9 +149,7 @@ against_cloudflare() {
   echo "| a session's small push, p50 / p99 | $session_push | | |"
   echo "| forks a second, $fork_n at once / a fork's call, p50 | $forks_rate / $fork_call | | |"
   echo
-  echo "- Medians, of the runs each \`table.md\` counts: express's whole push $(cell git "push, whole repository" 1), its awake clone"
-  echo "  $(cell git "clone, awake" 1), its idle clone $(cell git "$GIT_IDLE" 1), its $conc_n clones at once $(cell git "$GIT_CONC" 1); workerd's push"
-  echo "  $(cell cloudflare "push, whole repository" 1), its awake clone $(cell cloudflare "clone, awake" 1), its idle clone $(cell cloudflare "$CF_IDLE" 1)."
+  echo "- Medians, of the runs each \`table.md\` counts: express's whole push $(cell git "push, whole repository" 1), its awake clone $(cell git "clone, awake" 1), its idle clone $(cell git "$GIT_IDLE" 1), its $conc_n clones at once $(cell git "$GIT_CONC" 1); workerd's push $(cell cloudflare "push, whole repository" 1), its awake clone $(cell cloudflare "clone, awake" 1), its idle clone $(cell cloudflare "$CF_IDLE" 1)."
   echo "- **Memory, by what was measured.** *Container anon*: the anonymous memory in the container's cgroup (grove's process and its"
   echo "  engine, or lighttpd and git); its peak is the largest of samples taken every 100 ms, so a spike shorter than that can be missed,"
   echo "  and file-backed memory and page cache are not in it. *Process RSS*: the resident set of grove's Node process, or of the"
