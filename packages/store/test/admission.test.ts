@@ -134,18 +134,25 @@ describe("Admission", () => {
     });
   });
 
-  it("a commit is admitted on what its keys need, and again once on what its contents turn out to: 3 files once at 75,505,581, 64 MiB with a 32 MiB file at 159,626,056 then in tier one at 330,418,588, and a byte less than that is busy", async () => {
+  it("a commit is admitted on what its keys need, and again once on what its contents turn out to: 3 files once at 75,505,581, 64 MiB with a 32 MiB file at 159,626,056 then in tier one at 338,807,196, and a byte less than that is busy", async () => {
     const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
     const files = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`f${String(i).padStart(5, "0")}`, "x"]));
     const large = { changes: { ...files, a: Buffer.alloc(32 << 20), b: Buffer.alloc((32 << 20) - 140_003) }, message: "m" };
     const outcomes = [];
 
-    for (const budget of [330_418_588, 330_418_587]) {
+    for (const budget of [338_807_196, 338_807_195]) {
       const asked: number[] = [];
       const admission = new Admission(budget, { requestWaitMs: 25 });
       const [tryEnter, enter] = [admission.tryEnter.bind(admission), admission.enter.bind(admission)];
 
-      admission.tryEnter = (bytes) => (asked.push(bytes), tryEnter(bytes));
+      admission.tryEnter = (bytes) => {
+        const granted = tryEnter(bytes);
+
+        if (granted) asked.push(bytes);
+
+        return granted;
+      };
+
       admission.enter = (bytes, waitMs) => (asked.push(bytes), enter(bytes, waitMs));
 
       const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
@@ -158,8 +165,8 @@ describe("Admission", () => {
     }
 
     assert.deepEqual(outcomes, [
-      "landed", "landed", [75_505_581, 159_626_056, 330_418_588],
-      "landed", "busy", [75_505_581, 159_626_056, 330_418_588],
+      "landed", "landed", [75_505_581, 159_626_056, 338_807_196],
+      "landed", "busy", [75_505_581, 159_626_056, 338_807_196],
     ]);
   });
 

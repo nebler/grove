@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, LISTED_CONTENT_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, CONTENT_ALLOWANCE_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
 import type { CommitSize } from "./commit.js";
 import type { Listing } from "./staged.js";
 import type { Limits } from "./seams.js";
@@ -93,12 +93,14 @@ export function tierReservation(size: CommitSize, limits: Limits, tier: Tier): n
   return size.declared + size.staging + Math.max(tip, written, checked);
 }
 
-export const commitReservation = (size: CommitSize, limits: Limits) => tierReservation(size, limits, commitTiers(size, limits)[0]);
+export function attemptReservation(size: CommitSize, limits: Limits, tier: Tier): number {
+  return tierReservation({ ...size, declared: size.declared + CONTENT_ALLOWANCE_BYTES, largest: Math.max(size.largest, CONTENT_ALLOWANCE_BYTES) }, limits, tier);
+}
 
 export function listedReservation(listing: Listing, limits: Limits): number {
-  const size = { declared: listing.pathBytes + LISTED_CONTENT_BYTES, staging: listing.paths * STAGED_FILE_BYTES, trees: listing.trees, largest: LISTED_CONTENT_BYTES, newState: listing.newState };
+  const size = { declared: listing.pathBytes, staging: listing.keys.length * STAGED_FILE_BYTES, trees: listing.trees, largest: 0, newState: listing.newState };
 
-  return commitReservation(size, limits);
+  return attemptReservation(size, limits, commitTiers(size, limits)[0]);
 }
 
 export function minBudget(limits: Limits): number {

@@ -1,6 +1,6 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
-import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
-import { type CommitInput, type CommitSize, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
+import { type CommitInput, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
@@ -83,9 +83,11 @@ function branchRef(branch: string): string {
   return ref;
 }
 
-interface Taken {
-  c: Staged;
-  size: CommitSize;
+type Committed = { commit: string; moved: RefChange };
+
+interface Again {
+  tier: "one" | "two";
+  reserve: number;
 }
 
 export class Repository {
@@ -249,68 +251,59 @@ export class Repository {
     return this.#request(callMeter(), (d) => filePaths(d, ref, dir));
   }
 
-  async commit(input: CommitInput): Promise<{ commit: string; moved: RefChange }> {
+  async commit(input: CommitInput): Promise<Committed> {
     const listing = listed(input);
+    const first = await this.#attempt(listing, this.admission ? listedReservation(listing, this.limits) : 0, undefined);
+
+    if ("commit" in first) return first;
+
+    const second = await this.#attempt(listing, first.reserve, first.tier);
+
+    if (!("commit" in second)) throw new Error("a commit's second attempt asked for a third");
+
+    return second;
+  }
+
+  async #attempt(listing: Listing, reserve: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
     const admission = this.admission;
-    const reserved = admission ? listedReservation(listing, this.limits) : 0;
-    let admitted = admission?.tryEnter(reserved);
+    const admitted = admission?.tryEnter(reserve) ?? (admission ? await admission.enter(reserve, admission.requestWaitMs) : undefined);
 
-    if (admission && admitted === null) admitted = await admission.enter(reserved, admission.requestWaitMs);
-
-    if (admitted === null) throw new BusyError();
-
-    let taken: Taken;
+    if (admitted === null) throw new BusyError(again ? `the commit's trees and contents need ${reserve} bytes of the memory budget: try again` : undefined);
 
     try {
-      taken = this.#taken(listing);
-    } catch (e) {
-      admitted?.();
-      throw e;
-    }
-
-    const { c, size } = taken;
-    const [first, second] = commitTiers(size, this.limits);
-    const fits = !admission || tierReservation(size, this.limits, first) <= reserved;
-    let then = second;
-
-    try {
-      return await this.#committed(c, { ...first, writes: fits });
-    } catch (e) {
-      if (e instanceof FitsTierOne) then = first;
-      else if (!(e instanceof OverTierOne)) throw e;
+      return await this.#underReservation(listing, reserve, again);
     } finally {
       admitted?.();
     }
-
-    return this.#retried(c, size, then);
   }
 
-  #taken(listing: Listing): Taken {
+  async #underReservation(listing: Listing, reserved: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
     const c = staged(listing);
 
     if (c.branch !== undefined) checkRef(c.branch);
 
-    return { c, size: checkCommit(c, this.limits) };
-  }
+    const size = checkCommit(c, this.limits);
+    const [one, two] = commitTiers(size, this.limits);
+    const tier = again === "two" ? two : one;
+    const fits = !this.admission || tierReservation(size, this.limits, tier) <= reserved;
+    const changed = new BusyError("the commit's contents or the trees on its paths changed while it waited for admission: try again");
 
-  async #retried(c: Staged, size: CommitSize, tier: Tier): Promise<{ commit: string; moved: RefChange }> {
-    const reserved = this.admission && tierReservation(size, this.limits, tier);
-    const admitted = this.admission && reserved !== undefined ? await this.admission.enter(reserved, this.admission.requestWaitMs) : undefined;
-
-    if (admitted === null) throw new BusyError(`the commit's trees and contents need ${reserved} bytes of the memory budget: try again`);
+    if (again !== undefined && !fits) throw changed;
 
     try {
-      return await this.#committed(c, tier);
+      return await this.#committed(c, { ...tier, writes: fits });
     } catch (e) {
-      if (e instanceof OverTierOne) throw new BusyError("the trees on the commit's paths changed while it was admitted: try again");
+      if (again !== undefined && (e instanceof FitsTierOne || e instanceof OverTierOne)) throw changed;
+
+      if (e instanceof FitsTierOne) return { tier: "one", reserve: attemptReservation(size, this.limits, one) };
+
+      if (e instanceof OverTierOne) return { tier: "two", reserve: attemptReservation(size, this.limits, two) };
 
       throw e;
-    } finally {
-      admitted?.();
     }
   }
 
-  async #committed(c: Staged, tier: Tier): Promise<{ commit: string; moved: RefChange }> {
+  async #committed(c: Staged, tier: Tier): Promise<Committed> {
     return this.#request(callMeter(), async (d) => {
       const { defaultBranch } = await checkWritable(d);
 

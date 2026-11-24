@@ -114,7 +114,7 @@ export function newStateOf(path: string): number {
 export interface Listing {
   input: object;
   changes: object;
-  paths: number;
+  keys: readonly string[];
   pathBytes: number;
   newState: number;
   trees: number;
@@ -136,7 +136,13 @@ export function listed(c: unknown): Listing {
     trees += directoriesOf(path);
   }
 
-  return { input: c, changes, paths: keys.length, pathBytes, newState, trees };
+  return { input: c, changes, keys, pathBytes, newState, trees };
+}
+
+function ownValue(changes: object, path: string): unknown {
+  if (!Object.hasOwn(changes, path)) throw new InputError(`${named(path)}: a path the commit was called with is no longer in its changes`);
+
+  return field(changes, path);
 }
 
 export function staged(listing: Listing): Staged {
@@ -148,6 +154,6 @@ export function staged(listing: Listing): Staged {
     expect: stagedExpect(expect),
     message: text(message, "a commit's message"),
     author: stagedPerson(author),
-    files: Object.keys(changes).map((path) => ({ path, content: stagedContent(path, field(changes, path)) })),
+    files: listing.keys.map((path) => ({ path, content: stagedContent(path, ownValue(changes, path)) })),
   };
 }

@@ -90,6 +90,95 @@ async function committedOn(names: number, nameBytes: number, budget: number): Pr
   return { asked: admission.asked, tree: (await repo.readCommit(commit))?.tree };
 }
 
+class Gated extends Admission {
+  readonly asked: number[] = [];
+  readonly waiting: (() => void)[];
+
+  constructor(budget: number, waiting: (() => void)[]) {
+    super(budget, { requestWaitMs: 5_000 });
+    this.waiting = waiting;
+  }
+
+  override tryEnter(bytes: number) {
+    this.asked.push(bytes);
+
+    return this.waiting[this.asked.length - 1] ? null : super.tryEnter(bytes);
+  }
+
+  override enter(bytes: number, waitMs: number) {
+    this.waiting[this.asked.length - 1]?.();
+
+    return super.enter(bytes, waitMs);
+  }
+}
+
+const ATTEMPTS = { first: 0, second: 1 } as const;
+
+describe("a commit's snapshot, held only under a reservation that covers it", () => {
+  for (const [when, attempt] of Object.entries(ATTEMPTS)) {
+    it(`while it waits for its ${when} admission, keys added are not seen and a value replaced is what lands; a key removed refuses it, nothing landing`, async () => {
+      const outcomes = [];
+
+      for (const removing of [false, true]) {
+        const changes: CommitInput["changes"] = { f: "before", h: "kept", big: Buffer.alloc(9 << 20) };
+        const waiting: (() => void)[] = [];
+
+        waiting[attempt] = () => {
+          for (let i = 0; i < 100_000; i++) changes[`added${i}`] = "x";
+
+          changes.f = "replaced";
+
+          if (removing) delete changes.h;
+        };
+
+        const admission = new Gated(3 * 2 ** 30, waiting);
+        const repo = new Repository(memorySql(), { limits: LIMITS, admission });
+
+        await repo.init({ defaultBranch: "main" });
+
+        const landed = await repo.commit({ changes, message: "waits" }).then(() => "landed", (e: Error) => e.message);
+        const files = await Promise.all(["f", "h", "added0"].map(async (p) => text(await repo.read("main", p))));
+
+        outcomes.push({ landed, files, attempts: admission.asked.length });
+      }
+
+      assert.deepEqual(outcomes, [
+        { landed: "landed", files: ["replaced", "kept", null], attempts: 2 },
+        { landed: "h: a path the commit was called with is no longer in its changes", files: [null, null, null], attempts: attempt + 1 },
+      ]);
+    });
+  }
+
+  it("while it waits for its second admission it holds no snapshot: 50,000 more paths keep under 24 bytes each more, their key list's share, where a snapshot keeps over 40", async () => {
+    const heldBetween = async (paths: number) => {
+      const changes: CommitInput["changes"] = Object.fromEntries(Array.from({ length: paths }, (_, i) => [`p${i}`, null]));
+      const waiting: (() => void)[] = [];
+      let [between, before] = [Infinity, 0];
+
+      waiting[1] = () => {
+        collect();
+        between = process.memoryUsage().heapUsed - before;
+      };
+
+      const admission = new Gated(3 * 2 ** 30, waiting);
+      const repo = new Repository(memorySql(), { limits: LIMITS, admission });
+
+      changes.big = Buffer.alloc(9 << 20);
+      await repo.init({ defaultBranch: "main" });
+      collect();
+      before = process.memoryUsage().heapUsed;
+      await repo.commit({ changes, message: "many" });
+      assert.equal(admission.asked.length, 2);
+
+      return between;
+    };
+
+    const [fewer, more] = [await heldBetween(50_000), await heldBetween(100_000)];
+
+    assert.ok(more - fewer < 50_000 * 24, `${more - fewer} bytes for 50,000 more paths`);
+  });
+});
+
 describe("a commit's two tiers of admission", () => {
   it("a one-file commit on each wide root tree main accepts lands, in tier two, with the tree git makes", async () => {
     const outcomes = [];
@@ -97,9 +186,9 @@ describe("a commit's two tiers of admission", () => {
     for (const [names, nameBytes] of [[19_000, 200], [100_000, 10], [200_000, 10]] as const) outcomes.push(await committedOn(names, nameBytes, 3 * 2 ** 30));
 
     assert.deepEqual(outcomes, [
-      { asked: [75_501_199, 671_092_376], tree: gitTree(19_000, 200) },
-      { asked: [75_501_199, 671_092_376], tree: gitTree(100_000, 10) },
-      { asked: [75_501_199, 671_092_376], tree: gitTree(200_000, 10) },
+      { asked: [75_501_199, 679_480_984], tree: gitTree(19_000, 200) },
+      { asked: [75_501_199, 679_480_984], tree: gitTree(100_000, 10) },
+      { asked: [75_501_199, 679_480_984], tree: gitTree(200_000, 10) },
     ]);
   });
 
@@ -169,7 +258,7 @@ describe("a commit's two tiers of admission", () => {
     const repo = new Repository(sql, { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
     const refused = await repo.commit({ changes: { a: ONE }, message: "one file" }).then(() => "landed", (e: Error) => (e instanceof BusyError ? e.message : `${e.message}`));
 
-    assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the commit's trees and contents need 671092376 bytes of the memory budget: try again", [], true]);
+    assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the commit's trees and contents need 679480984 bytes of the memory budget: try again", [], true]);
 
     const fresh = new Repository(memorySql(), { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
 
@@ -184,7 +273,7 @@ describe("a commit's two tiers of admission", () => {
 
     assert.deepEqual(outcomes, [
       { asked: [75_501_199], tree: gitTree(24_673, 10) },
-      { asked: [75_501_199, 671_092_376], tree: gitTree(24_674, 10) },
+      { asked: [75_501_199, 679_480_984], tree: gitTree(24_674, 10) },
     ]);
   });
 });
