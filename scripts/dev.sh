@@ -66,7 +66,8 @@ case "$CMD" in
     ssh "$HOST" "cd $DIR && mkdir -p data && \
       $INSTALL && \
       podman rm -f --ignore $NAME >/dev/null && \
-      podman run -d $RUNS -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
+      podman run -d $RUNS -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null || \
+      { echo \"$NAME was not restarted: the install, the removal of the old container or the start failed\" >&2; exit 1; }; \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME $HEALTH 2>/dev/null && break; sleep 1; done; \
       podman logs $NAME 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line (scripts/dev.sh logs)\" >&2; exit 1; }; \
       echo $NAME up $WHERE" ;;

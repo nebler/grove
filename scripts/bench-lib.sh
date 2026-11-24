@@ -199,8 +199,8 @@ frozen_tree() {
 }
 finish() {
   local status=$? c m p left
-  trap - EXIT
   trap '' INT TERM
+  trap - EXIT
   while read -r c m p; do
     "$CLI" exec "$c" rm -f "$m" >/dev/null 2>&1 || echo "could not stop the memory sampler in $c ($m); it stops by itself within an hour" | tee -a "$W/finish.txt" >&2
     kill "$p" 2>/dev/null

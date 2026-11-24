@@ -61,8 +61,8 @@ forget() { local r kept=; for r in $LIVE; do [ "$r" = "$1" ] || kept="$kept $r";
 LEFT=
 cleanup() {
   local status=$? r p c
-  trap - EXIT
   trap '' INT TERM
+  trap - EXIT
   for p in $(jobs -p); do
     for c in $(frozen_tree "$p"); do kill "$c" 2>/dev/null; kill -CONT "$c" 2>/dev/null; done
   done
