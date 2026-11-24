@@ -336,6 +336,58 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.deepEqual(issued(join(ROOT, "scripts", "dev.sh")), edited);
   });
 
+  it("dev.sh restart and start give the embedded engine both cache caps, and GROVE_ENGINE_DEFAULTS=1 leaves both out", () => {
+    const bin = join(dir, "dev-caps-bin");
+    const log = join(dir, "dev-caps-log");
+    const caps = "-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 -e RIVET__STORAGE__COLD_STORE__UNFLUSHED_BUDGET_BYTES=67108864 ";
+
+    mkdirSync(bin, { recursive: true });
+
+    for (const tool of ["ssh", "rsync"]) {
+      writeFileSync(join(bin, tool), `#!/bin/sh\nprintf '%s %s\\n' "${tool}" "$*" >> "$DEV_LOG"\n`);
+      chmodSync(join(bin, tool), 0o755);
+    }
+
+    const started = (cmd: string, defaults: string) => {
+      writeFileSync(log, "");
+      spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), cmd], {
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", ...(defaults ? { GROVE_ENGINE_DEFAULTS: defaults } : {}) },
+      });
+
+      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => l.split(caps).length - 1);
+    };
+
+    assert.deepEqual([started("restart", ""), started("start", ""), started("restart", "1"), started("start", "1")], [[1], [1], [0], [0]]);
+  });
+
+  it("bench-server.sh passes GROVE_ENGINE_DEFAULTS on to bench.sh on the server, whose dev.sh start reads it", async () => {
+    const fakes = join(dir, "engine-defaults-fakes");
+    const host = join(dir, "engine-defaults-host");
+
+    mkdirSync(join(host, "grove-perf"), { recursive: true });
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "ssh"), `#!/bin/sh
+printf '%s\\n' "ssh $*" >> "$FAKE_LOG"
+shift
+case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
+`);
+    writeFileSync(join(fakes, "rsync"), `#!/bin/sh\nprintf '%s\\n' "rsync $*" >> "$FAKE_LOG"\n`);
+    writeFileSync(join(fakes, "podman"), "#!/bin/sh\necho \"Error: no such container\" >&2\nexit 1\n");
+
+    for (const tool of ["ssh", "rsync", "podman"]) chmodSync(join(fakes, tool), 0o755);
+
+    writeFileSync(join(host, "meminfo"), "MemTotal: 8000000 kB\nMemAvailable: 5120000 kB\n");
+
+    const { calls } = await run("bench-server.sh", [], {
+      PATH: `${fakes}:${fakeDf(76000, 7000)}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"), GROVE_PORT: "8793",
+      HOST_MEMINFO: join(host, "meminfo"), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master", GROVE_ENGINE_DEFAULTS: "1",
+    });
+    const benches = calls.filter((c) => c.includes(" scripts/bench.sh"));
+
+    assert.equal(benches.length, 1, calls.join("\n"));
+    assert.match(benches[0] ?? "", /^ssh u@h cd \S+ && GROVE_CONTAINER=grove-perf .* env .* GROVE_ENGINE_DEFAULTS=1 .*scripts\/bench\.sh$/);
+  });
+
   it("parts on an instance bench.sh does not own run on it as it stands, and each part's section says what ran before it", async () => {
     const out = join(dir, "shared-out");
     const { calls } = await run("bench.sh", ["sessions", "forks"], { EXPRESS_REPO: join(dir, "src"), BENCH_OUT: out, SESSIONS: "1", COMMITS: "1", FORKS: "1", FORK_WRITES: "0", IDLE: "0" });
