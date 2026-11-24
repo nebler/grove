@@ -59,8 +59,10 @@ try {
   let sampling = true;
   const sampled = (async () => { while (sampling) { for (const [k, v] of Object.entries(await sample())) peak[k] = Math.max(peak[k], v); await wait(100); } })().then(() => null, (e) => e);
   const write = fetch(url, { method: "POST" }).then(async (r) => ({ ok: r.ok, status: r.status, answer: await r.text() }));
-  const [{ ok, status, answer }, samplerFailed] = await Promise.all([write.finally(() => { sampling = false; }), sampled]);
-  if (samplerFailed) throw samplerFailed;
+  const [written, samplerFailed] = await Promise.allSettled([write.finally(() => { sampling = false; }), sampled]);
+  if (written.status === "rejected") throw written.reason;
+  if (samplerFailed.value) throw samplerFailed.value;
+  const { ok, status, answer } = written.value;
   if (!ok) throw new Error(`the write failed: ${status} ${answer}`);
   const sleptBefore = sleeps.length;
   show(`each one's peak (${answer})`, peak);
