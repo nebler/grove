@@ -4,11 +4,9 @@ import { join, relative } from "node:path";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Meter } from "../src/meter.js";
-import { Gate, type Row } from "../src/sql.js";
-import { memorySql, spied } from "./sqlite.js";
+import { Gate, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
 
 const SRC = join(import.meta.dirname, "../src");
-const GATE = "sql.ts";
 const RAW = /\bexecute\b|node:sqlite/;
 
 type Source = { path: string; text: string };
@@ -20,16 +18,33 @@ function sources(dir: string): Source[] {
 }
 
 function breaches(files: Source[]): string[] {
-  return files.filter((f) => f.path !== GATE).flatMap((f) => f.text.split("\n").flatMap((line, i) => (RAW.test(line) ? [`${f.path}:${i + 1}`] : [])));
+  return files.filter((f) => f.path !== "sql.ts").flatMap((f) => f.text.split("\n").flatMap((line, i) => (RAW.test(line) ? [`${f.path}:${i + 1}`] : [])));
 }
 
-const statements = () => {
-  const seen: string[] = [];
+interface Host {
+  sql: Sql;
+  ran: [string, SqlValue[]][];
+}
 
-  return { seen, gate: new Gate(spied(memorySql(), (q) => void seen.push(q))) };
-};
+function host(rows: Row[], seen: () => void = () => {}): Host {
+  const ran: [string, SqlValue[]][] = [];
+
+  const sql: Sql = {
+    execute: async <R extends Row>(q: string, ...p: SqlValue[]) => {
+      ran.push([q, p]);
+      seen();
+
+      // SAFETY: the stand-in host hands back the rows the test chose, as a host hands back whatever its database holds.
+      return rows as R[];
+    },
+    transaction: (fn) => fn(sql),
+  };
+
+  return { sql, ran };
+}
 
 const meter = (bytes: number) => new Meter({ bytes, items: 0, reach: 0 });
+const kind = (p: Promise<unknown>) => p.then(() => "ran", (e: Error) => e.constructor.name);
 
 describe("the gate is the only way to SQLite", () => {
   it("no module of the store but the gate names the host's execute or node:sqlite", () => {
@@ -41,57 +56,84 @@ describe("the gate is the only way to SQLite", () => {
 
     assert.deepEqual(breaches([...sources(SRC), planted]), ["planted.ts:2"]);
   });
+
+  it("a gate holds the host's Sql where nothing outside it can reach it, and has no method but its four kinds of statement and a transaction", () => {
+    const gate = gateOf(host([]).sql);
+
+    assert.deepEqual({ own: Reflect.ownKeys(gate), methods: Object.getOwnPropertyNames(Gate.prototype).sort() }, {
+      own: [],
+      methods: ["charged", "constructor", "fixed", "page", "transaction", "write"],
+    });
+  });
 });
 
-describe("the gate's refusals", () => {
-  it("a fixed or paged read of stored bytes, or of more than 4,096 rows, is refused before any statement runs", async () => {
-    const { seen, gate } = statements();
-    const refused = (p: Promise<Row[]>) => p.then(() => "ran", (e: Error) => e.constructor.name);
-
-    const outcomes = [
-      await refused(gate.fixedText(1, "SELECT hex(z) FROM objects WHERE oid = ?", "a")),
-      await refused(gate.pageText(10, "SELECT o.z FROM objects o")),
-      await refused(gate.pageText(4097, "SELECT oid FROM objects")),
-    ];
-
-    assert.deepEqual({ outcomes, seen }, { outcomes: ["RangeError", "RangeError", "RangeError"], seen: [] });
+describe("the gate checks what a host returns against the statement's declaration", () => {
+  it("a fixed read whose value is wider than its column declares is refused: a body under a name that should hold a short value", async () => {
+    assert.equal(await kind(gateOf(host([{ v: "z".repeat(4097) }]).sql).fixed("meta", "k")), "Error");
   });
 
-  it("a write that would return rows is refused before it runs", async () => {
-    const { seen, gate } = statements();
-    const refused = (p: Promise<void>) => p.then(() => "ran", (e: Error) => e.constructor.name);
-
-    assert.deepEqual({ outcomes: [await refused(gate.writeText("SELECT 1")), await refused(gate.writeText("INSERT INTO t VALUES (1) RETURNING 1"))], seen }, { outcomes: ["RangeError", "RangeError"], seen: [] });
+  it("a fixed read with a column it does not declare is refused: a SELECT * that would bring the body", async () => {
+    assert.equal(await kind(gateOf(host([{ oid: "a".repeat(40), z: "x" }]).sql).fixed("refByName", "refs/heads/main")), "Error");
   });
 
-  it("a fixed read that returns more rows than it claims fails, having asked for one row more", async () => {
-    const { seen, gate } = statements();
+  it("a fixed read that returns more rows than it claims is refused, having asked for one more", async () => {
+    const h = host([{ oid: "a".repeat(40) }, { oid: "b".repeat(40) }]);
 
-    await assert.rejects(gate.fixedText(1, "SELECT 1 UNION ALL SELECT 2"), /bounded by 1 rows returned more/);
-    assert.deepEqual(seen, ["SELECT 1 UNION ALL SELECT 2 LIMIT 2"]);
+    assert.deepEqual({ outcome: await kind(gateOf(h.sql).fixed("refByName", "refs/heads/main")), ran: h.ran }, {
+      outcome: "Error",
+      ran: [["SELECT oid FROM refs WHERE name = ? LIMIT 2", ["refs/heads/main"]]],
+    });
   });
 
-  it("a charged read reserves its bound before the statement and keeps what it used", async () => {
-    const m = meter(100);
+  it("a write that returns rows is refused", async () => {
+    assert.equal(await kind(gateOf(host([{ one: 1 }]).sql).write("setMeta", "k", "v")), "Error");
+  });
+
+  it("a write of a VALUES list longer than it declares runs nothing", async () => {
+    const h = host([]);
+    const rows = Array.from({ length: 33 }, (_, i): [number, number, Uint8Array] => [1, i, new Uint8Array(1)]);
+
+    assert.deepEqual({ outcome: await kind(gateOf(h.sql).write("writeChunks", rows)), ran: h.ran }, { outcome: "RangeError", ran: [] });
+  });
+
+  it("a read asked for more rows than its LIMIT holds runs nothing", async () => {
+    const h = host([]);
+
+    assert.deepEqual({ outcome: await kind(gateOf(h.sql).fixed("toSend", Array.from({ length: 401 }, (_, i) => String(i)))), ran: h.ran }, { outcome: "RangeError", ran: [] });
+  });
+});
+
+describe("a charged read", () => {
+  it("is charged its bound before the statement and keeps what its declaration says the rows hold", async () => {
+    const m = meter(1 << 20);
     const left: number[] = [];
-    const gate = new Gate(spied(memorySql(), () => void left.push(m.left("bytes"))));
+    const h = host([{ seq: 0, hex: "ab".repeat(10) }], () => void left.push(m.left("bytes")));
 
-    await gate.chargedText(m, { rows: 2, bytes: 60, used: (rows) => 10 * rows.length }, "SELECT 1 UNION ALL SELECT 2");
+    await gateOf(h.sql).charged(m, "chunksBetween", 1, 0, 0);
 
-    assert.deepEqual({ atStatement: left, after: m.left("bytes") }, { atStatement: [40], after: 80 });
+    assert.deepEqual({ atStatement: left, after: m.left("bytes") }, { atStatement: [(1 << 20) - (256 << 10)], after: (1 << 20) - 10 });
   });
 
-  it("a charged read whose rows pass its bound is refused as a limit, and the meter is as it was", async () => {
-    const m = meter(100);
+  it("that returns more stored bytes than it was charged is refused, and the meter is as it was: a reservation of one chunk cannot bring two", async () => {
+    const m = meter(1 << 20);
 
-    await assert.rejects(new Gate(memorySql()).chargedText(m, { rows: 1, bytes: 50 }, "SELECT 1 UNION ALL SELECT 2"), LimitError);
-    assert.equal(m.left("bytes"), 100);
+    assert.deepEqual({ outcome: await kind(gateOf(host([{ seq: 0, hex: "ab".repeat(512 << 10) }]).sql).charged(m, "chunksBetween", 1, 0, 0)), left: m.left("bytes") }, {
+      outcome: "RangeError",
+      left: 1 << 20,
+    });
   });
 
-  it("a charged read that cannot get its reservation runs no statement", async () => {
-    const { seen, gate } = statements();
+  it("whose rows pass its bound is refused as a limit, and the meter is as it was", async () => {
+    const m = meter(1 << 20);
+    const two = [{ seq: 0, hex: "" }, { seq: 1, hex: "" }];
 
-    await assert.rejects(gate.chargedText(meter(10), { rows: 1, bytes: 11 }, "SELECT 1"), LimitError);
-    assert.deepEqual(seen, []);
+    assert.deepEqual({ outcome: await kind(gateOf(host(two).sql).charged(m, "chunksBetween", 1, 0, 0)), left: m.left("bytes") }, { outcome: "LimitError", left: 1 << 20 });
+  });
+
+  it("that cannot get its charge runs no statement", async () => {
+    const h = host([]);
+
+    await assert.rejects(gateOf(h.sql).charged(meter(10), "chunksBetween", 1, 0, 0), LimitError);
+    assert.deepEqual(h.ran, []);
   });
 });
