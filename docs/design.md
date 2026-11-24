@@ -801,7 +801,10 @@ path, `STAGED_FILE_BYTES`, `s` in all, the key list's share among them): a key t
 removed refuses the commit, and a key added since is not seen. The snapshot lives in a call the
 attempt awaits and releases its reservation after, so neither exists without the other: an attempt
 abandoned for a larger reservation drops its snapshot, and anything sized from it, before it gives
-the reservation back, and the second attempt builds the snapshot again from the same keys. Values are
+the reservation back, and the second attempt builds the snapshot again from the same keys. A test holds
+a weak reference to bytes the first attempt staged and finds them collected while the commit waits for
+its second admission, on every Node; the heap's growth tells a held snapshot from none only on Linux
+arm64 with Node 22, so that measurement runs only there. Values are
 therefore read once an attempt, and what lands is what the landing attempt read. Admission is granted
 at once when nothing waits and the budget has room, and then nothing runs between the call and the
 first snapshot; while a commit waits, its caller runs. From the snapshot `checkCommit` returns its declared bytes `d` (paths,
