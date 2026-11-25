@@ -28,6 +28,36 @@ export default defineConfig({
   },
   overrides: [
     {
+      // The host's Sql reaches the store through gateOf alone: no module of the store but the gate
+      // and the public entry that re-exports it for hosts can name its type, and none imports a
+      // test helper that holds one.
+      files: ["packages/store/src/**"],
+      rules: {
+        "no-restricted-imports": ["error", {
+          paths: [
+            { name: "./sql.js", importNames: ["Sql"], message: "Only sql.ts holds the host's Sql; take a Gate or a Db." },
+            { name: "../sql.js", importNames: ["Sql"], message: "Only sql.ts holds the host's Sql; take a Gate or a Db." },
+            { name: "node:sqlite", message: "The store reaches SQLite only through its host's Sql, inside sql.ts." },
+            { name: "./index.js", message: "The public entry is for hosts; a module of the store imports what it needs from where it is defined." },
+            { name: "../index.js", message: "The public entry is for hosts; a module of the store imports what it needs from where it is defined." },
+          ],
+          patterns: [{ group: ["**/test/**", "../test/*", "../../test/*"], message: "The store's source does not import its tests' helpers." }],
+        }],
+      },
+    },
+    {
+      // The gate measures the values a statement writes and the rows a host returns against the
+      // widths each statement declares, and kept.ts checks the shape of each value it keeps: both
+      // mean looking at whether a value is text, bytes, a record or something else.
+      files: ["packages/store/src/sql.ts", "packages/store/src/statements.ts", "packages/store/src/kept.ts"],
+      rules: { "anti-slop/no-runtime-typeof": "off" },
+    },
+    {
+      // The public entry re-exports Sql for hosts, and the gate is where it is held.
+      files: ["packages/store/src/index.ts", "packages/store/src/sql.ts"],
+      rules: { "no-restricted-imports": "off" },
+    },
+    {
       // The repros are standalone scripts of 20 to 50 lines, read top to bottom in one screen.
       files: ["repros/**"],
       rules: { "anti-slop/require-readable-spacing": "off" },

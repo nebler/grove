@@ -52,8 +52,8 @@ export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => vo
     return next(...args);
   };
 
-  stream.return = (value) => ending(() => returned(value));
-  stream.throw = (e) => ending(() => thrown(e));
+  stream.return = (value: undefined) => ending(() => returned(value));
+  stream.throw = (e: Error) => ending(() => thrown(e));
 
   return stream;
 }

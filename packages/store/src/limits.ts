@@ -73,6 +73,7 @@ export const INLINE_OBJECT_BYTES = Math.floor(RUN_BYTES / READ_BATCH_IDS);
 export const REF_PAGE_ROWS = 2000;
 export const PARENT_ROW_BYTES = 150;
 export const DELTA_BASE_BATCH_IDS = 4096;
+export const FIXED_READ_ROWS = DELTA_BASE_BATCH_IDS;
 export const ANCESTOR_PAGE_IDS = 4096;
 
 export const GC_PAGE_ROWS = 2000;

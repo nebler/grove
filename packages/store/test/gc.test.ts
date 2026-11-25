@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock } from "../src/lock.js";
@@ -6,7 +7,10 @@ import { releaseOnStreamEndOrIdle } from "../src/stream.js";
 import type { GcOutcome, Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { fetchInto, newRepo, push, source, stored, text } from "./repos.js";
-import { gated, memorySql } from "./sqlite.js";
+import { collectGarbage } from "../src/gc.js";
+import { GC_PAGE_ROWS } from "../src/limits.js";
+import { silent } from "../src/seams.js";
+import { gated, memorySql, spied } from "./sqlite.js";
 
 describe("Repository: crashes and gc", () => {
   it("a push killed between its objects and its refs: its objects wait in quarantine; a restart sees them and its gc clears them", async () => {
@@ -376,5 +380,22 @@ describe("Repository: gc excludes other requests", () => {
     assert.equal(await repo.needsGc(), true);
     assertCollected(await repo.gc(), { reachable: 0, deleted: 3, repacked: 0 });
     assert.equal(await repo.needsGc(), false);
+  });
+});
+
+describe("gc's reads of the packs it deletes", () => {
+  it("2,001 empty live packs are deleted, and no statement returns more than a page of 2,000 rows", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+    await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2001) INSERT INTO packs (state, bytes) SELECT 'live', 0 FROM n");
+
+    let most = 0;
+
+    await collectGarbage(gateOf(spied(sql, (_, rows) => void (most = Math.max(most, rows.length)))), silent);
+
+    const [left] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM packs");
+
+    assert.deepEqual({ most, left: left?.n }, { most: GC_PAGE_ROWS, left: 0 });
   });
 });

@@ -3,6 +3,7 @@ import { InputError, LimitError } from "./errors.js";
 import { hashObject } from "./format/addon.js";
 import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, deflateBound } from "./limits.js";
 import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
+import { KeptMap, meterBudget } from "./kept.js";
 import type { Meter } from "./meter.js";
 import { type PathKey, treeEntries } from "./files.js";
 import type { ObjectBatch } from "./storage.js";
@@ -10,15 +11,10 @@ import { type Content, byteLengthOf } from "./staged.js";
 
 const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 4 * name.length;
 
-async function readTree(d: Db, oid: string, edit?: Meter): Promise<Map<PathKey, RawEntry>> {
+async function readTree(d: Db, oid: string): Promise<Map<PathKey, RawEntry>> {
   const out = new Map<PathKey, RawEntry>();
 
-  for await (const e of treeEntries(d, oid)) {
-    const key = e.name.toString("latin1");
-
-    edit?.charge("bytes", entryBytes(key));
-    out.set(key, e);
-  }
+  for await (const e of treeEntries(d, oid)) out.set(e.name.toString("latin1"), e);
 
   return out;
 }
@@ -31,7 +27,7 @@ interface NewFile {
 }
 
 export interface Dir {
-  entries: Map<PathKey, RawEntry | NewFile | Dir>;
+  entries: KeptMap<PathKey, RawEntry | NewFile | Dir>;
 }
 
 const isDir = (e: RawEntry | NewFile | Dir | undefined): e is Dir => e !== undefined && "entries" in e;
@@ -40,17 +36,23 @@ const isNew = (e: RawEntry | NewFile): e is NewFile => "content" in e;
 async function openDir(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
   edit.charge("bytes", EDITED_DIR_BYTES);
 
-  if (oid === null) return { entries: new Map() };
+  const entries = new KeptMap<PathKey, RawEntry | NewFile | Dir>(meterBudget(edit, "bytes"), entryBytes);
+
+  if (oid === null) return { entries };
 
   d.meter.reserve("bytes", (await d.sizeOf(oid)) ?? 0).settle(0);
 
-  return { entries: await readTree(d, oid, edit) };
+  for await (const e of treeEntries(d, oid)) {
+    const key = e.name.toString("latin1");
+
+    entries.add(key, e);
+  }
+
+  return { entries };
 }
 
-function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir, edit: Meter) {
-  if (!dir.entries.has(name)) edit.charge("bytes", entryBytes(name));
-
-  dir.entries.set(name, e);
+function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir) {
+  dir.entries.add(name, e);
 }
 
 function bytesOf(c: Content): Uint8Array {
@@ -79,15 +81,15 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
       e = await openDir(d, null, edit);
     }
 
-    place(dir, part, e, edit);
+    place(dir, part, e);
     dir = e;
   }
 
   const was = dir.entries.get(name);
   const mode = !isDir(was) && was?.mode === "100755" ? "100755" : "100644";
 
-  if (content === null) dir.entries.delete(name);
-  else place(dir, name, { mode, name: Buffer.from(name, "latin1"), oid: hashObject("blob", bytesOf(content)), content }, edit);
+  if (content === null) dir.entries.drop(name);
+  else place(dir, name, { mode, name: Buffer.from(name, "latin1"), oid: hashObject("blob", bytesOf(content)), content });
 }
 
 export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], edit: Meter): Promise<Dir> {
@@ -101,7 +103,7 @@ export async function editTree(d: Db, root: string | null, changes: [PathKey, Co
 function treeEntriesOf(dir: Dir, ids: Map<Dir, string | null>): RawEntry[] {
   const entries: RawEntry[] = [];
 
-  for (const [name, e] of dir.entries) {
+  for (const [name, e] of dir.entries.entries()) {
     if (!isDir(e)) entries.push(e);
     else {
       const oid = ids.get(e) ?? null;

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { gateOf } from "../src/sql.js";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -248,9 +249,9 @@ async function bench() {
 
   report(`diff of the tip and 100 commits back (${changed} paths)`, spread(await samples(20, () => repo.diff(back100, tip))));
 
-  const history = await new Db(sql, fetchMeter()).ancestors([tip]);
+  const history = await new Db(gateOf(sql), fetchMeter()).ancestors([tip]);
 
-  report(`Db.ancestors of the tip, one query (${history.length} ids)`, spread(await samples(20, () => new Db(sql, fetchMeter()).ancestors([tip]))));
+  report(`Db.ancestors of the tip, one query (${history.length} ids)`, spread(await samples(20, () => new Db(gateOf(sql), fetchMeter()).ancestors([tip]))));
 
   const cloneTimes: number[] = [];
   const cpStartTimes: number[] = [];

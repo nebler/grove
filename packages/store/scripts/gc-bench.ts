@@ -1,4 +1,5 @@
 import { GC_WALK_BYTES } from "../src/limits.js";
+import { gateOf } from "../src/sql.js";
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
 import { collectGarbage } from "../src/gc.js";
@@ -107,16 +108,16 @@ async function run(from: string) {
   await held();
 
   const startTime = performance.now();
-  const result = await collectGarbage(timed, silent);
+  const result = await collectGarbage(gateOf(timed), silent);
   const ms = performance.now() - startTime;
   const measured = memorySql({ from });
   const before = await held();
   let atPages = 0;
 
-  await collectGarbage(
+  await collectGarbage(gateOf(
     pausing(measured, async () => {
       atPages = await held();
-    }),
+    })),
     silent,
   );
 
@@ -127,7 +128,7 @@ async function ownBytes(from: string): Promise<number> {
   const walks = walksOf(addon);
 
   const fits = (maxBytes: number) =>
-    collectGarbage(memorySql({ from }), silent, rustMark(walks, () => {}, maxBytes)).then(
+    collectGarbage(gateOf(memorySql({ from })), silent, rustMark(walks, () => {}, maxBytes)).then(
       () => true,
       (e: Error) => {
         if (e instanceof LimitError) return false;

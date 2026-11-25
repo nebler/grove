@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Db } from "../src/db.js";
+import { gateOf } from "../src/sql.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { addon, walksOf } from "../src/format/addon.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -28,8 +29,8 @@ interface Walked {
 const logging = (sql: Sql, log: string[]): Sql => ({
   execute: (query, ...params) => {
     if (query.includes("FROM refs")) log.push(`list refs ${params.join(" ")}`);
-    else if (query.includes("AS quarantined, 0 AS rank")) log.push(`lookup ${JSON.parse(String(params[3])).length}`);
-    else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${params.length}`);
+    else if (query.includes("AS quarantined, 0 AS rank")) log.push(`lookup ${JSON.parse(String(params.find((p) => String(p).startsWith("[")))).length}`);
+    else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${JSON.parse(String(params[0])).length}`);
     else if (query.includes("pack_chunks")) log.push("read chunks");
     else if (query.includes("JOIN located l ON l.pack =")) log.push("read bases");
     else log.push(query);
@@ -325,7 +326,7 @@ describe("a step of large commits", () => {
       }
     }
 
-    const watched = new Watched(sql, meterOf());
+    const watched = new Watched(gateOf(sql), meterOf());
 
     await recorded(watched, ["1".repeat(40)]);
 

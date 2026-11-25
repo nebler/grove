@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import type { Hooks, Log } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -433,6 +434,40 @@ describe("a clean clone: the stored packs as they are", () => {
 
       await assert.rejects(d.storedCopy([git.run("rev-parse", "main")]), LimitError);
       assert.equal(read, false);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a stored clone is charged an item for each gap gc left in a pack it splices: 3 gaps take it from 3 items to 6, and 5 are refused", async () => {
+    const git = new Git();
+    const w = await watched();
+
+    try {
+      history(git, 5);
+      git.run("branch", "side", "main~1");
+      git.run("checkout", "-q", "side");
+      git.write("side.txt", "side\n");
+      git.commit("side");
+      assert.equal((await push(git, w.repo, ["main", "side"])).unpack, "ok");
+
+      const fork = await watched(await forkSql(w.sql));
+
+      await fork.repo.seal({ readOnly: false, defaultBranchOnly: true });
+
+      const [gaps] = await fork.sql.execute<{ n: number }>(`SELECT count(*) AS n FROM (SELECT at, lag(at + len, 1, 12) OVER (PARTITION BY pack ORDER BY at) AS last FROM located) WHERE at <> last`);
+
+      const clone = async (items: number) => {
+        const meter = new Meter({ bytes: Infinity, items, reach: Infinity });
+        const pack = await fork.repo.send([...new Set((await fork.repo.refs()).values())], [], { ofs: true, thin: false }, meter);
+
+        for await (const _ of pack.chunks);
+
+        return 1000 - meter.left("items");
+      };
+
+      assert.deepEqual({ gaps: gaps?.n, used: await clone(1000), path: fork.paths.at(-1) }, { gaps: 3, used: 6, path: "stored" });
+      await assert.rejects(clone(5), LimitError);
     } finally {
       git.remove();
     }

@@ -76,8 +76,8 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
 
       for (const oid of r.checked) checked.push(oid);
 
-      if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
-      else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);
+      if (m.to === null) await tx.sql.write("deleteRef", m.name);
+      else await tx.sql.write("setRef", m.name, m.to);
 
       if (current !== null && current !== m.to && !r.oldReached) orphans = true;
 

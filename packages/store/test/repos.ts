@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { randomBytes } from "node:crypto";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,7 +16,7 @@ import { memorySql } from "./sqlite.js";
 
 export const meterOf = (over: Partial<Allowance> = {}) => new Meter({ bytes: Infinity, items: Infinity, reach: Infinity, ...over });
 
-export const dbOf = (sql: Sql, meter = meterOf()) => new Db(sql, meter);
+export const dbOf = (sql: Sql, meter = meterOf()) => new Db(gateOf(sql), meter);
 
 export const stored = (sql: Sql, type: ObjectType, data: Uint8Array) => dbOf(sql).transaction(async (tx) => {
   const batch = new ObjectBatch(tx);

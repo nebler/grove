@@ -1,4 +1,5 @@
 import { GC_PAGE_ROWS, GC_WALK_BYTES } from "../src/limits.js";
+import { gateOf } from "../src/sql.js";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -189,7 +190,7 @@ describe("gc's marking, judged by git", () => {
     await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
     await repo.updateRefs([{ name: "refs/tags/first", expect: null, to: first }]);
 
-    const { deleted } = await collectGarbage(sql, kept().log, rust());
+    const { deleted } = await collectGarbage(gateOf(sql), kept().log, rust());
 
     assert.equal(deleted, 3);
   });
@@ -466,7 +467,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     const { log, warned } = kept();
 
-    const refused = await collectGarbage(sql, log, rust(4096)).then(
+    const refused = await collectGarbage(gateOf(sql), log, rust(4096)).then(
       () => "collected",
       (e: Error) => [e instanceof LimitError, "code" in e ? e.code : "no code", e.message],
     );
@@ -502,11 +503,11 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
 
   const { log } = kept();
 
-  await assert.rejects(collectGarbage(measured, log, rust(), GC_PAGE_ROWS * 28 + 256), LimitError);
+  await assert.rejects(collectGarbage(gateOf(measured), log, rust(), GC_PAGE_ROWS * 28 + 256), LimitError);
   assert.deepEqual(pageLengths, [GC_PAGE_ROWS, 4]);
   assert.deepEqual(await dump(sql), before);
 
-  const { deleted, reachable } = await collectGarbage(sql, log, rust());
+  const { deleted, reachable } = await collectGarbage(gateOf(sql), log, rust());
 
   assert.deepEqual({ deleted, reachable, needsGc: await repo.needsGc() }, { deleted: GC_PAGE_ROWS + 1, reachable: 3, needsGc: false });
 });
@@ -545,7 +546,7 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
 
       const { log, warned } = kept();
 
-      came.push({ came: await outcome(made.sql, made.repo, [], () => collectGarbage(wrap(made.sql), log, chosen)), warned });
+      came.push({ came: await outcome(made.sql, made.repo, [], () => collectGarbage(gateOf(wrap(made.sql)), log, chosen)), warned });
     }
 
     assert.deepEqual(came.slice(1), came.slice(1).map(() => came[0]), "the same whatever needsGc said");
@@ -633,7 +634,7 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
       const counts: Record<string, number> = {};
       const { sql } = await fork();
 
-      await collectGarbage(spied(sql, counts), kept().log, mark);
+      await collectGarbage(gateOf(spied(sql, counts)), kept().log, mark);
 
       assert.deepEqual(Object.keys(QUERIES).filter((q) => (counts[q] ?? 0) < 2), []);
     });
@@ -667,7 +668,7 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
     const made = await failing_();
     const before = await dump(made.sql);
 
-    await assert.rejects(collectGarbage(made.sql, kept().log, throwing), (e) => e === thrown);
+    await assert.rejects(collectGarbage(gateOf(made.sql), kept().log, throwing), (e) => e === thrown);
     assert.deepEqual(await dump(made.sql), before);
   });
 
@@ -743,7 +744,7 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
       ] as const) {
         const made = await failing_(bad);
 
-        classes.push(await collectGarbage(made.sql, kept().log, chosen).then(() => "collected", (e: Error) => [e instanceof LimitError, e instanceof InputError]));
+        classes.push(await collectGarbage(gateOf(made.sql), kept().log, chosen).then(() => "collected", (e: Error) => [e instanceof LimitError, e instanceof InputError]));
       }
 
       assert.deepEqual(classes, [[true, false], [false, true], [false, true]]);
@@ -783,7 +784,7 @@ describe("the marking's driver", () => {
 
     let work = 0;
 
-    const { deleted } = await collectGarbage(spying, kept().log, rustMark(watched, (w) => {
+    const { deleted } = await collectGarbage(gateOf(spying), kept().log, rustMark(watched, (w) => {
       work += w;
     }));
 

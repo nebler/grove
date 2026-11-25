@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { describe, it } from "node:test";
 import { Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
@@ -176,7 +177,7 @@ describe("gc rewrites packs", () => {
         };
 
         statements.length = 0;
-        await assert.rejects(repack(watched, new Db(watched, unmetered()), spend, 0), LimitError);
+        await assert.rejects(repack(new Db(gateOf(watched), unmetered()), spend, 0), LimitError);
         outcomes.push({ room, statements: statements.map((q) => q.slice(0, 16)) });
       }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { describe, it } from "node:test";
 import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
@@ -53,10 +54,10 @@ const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
 
 async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
   const sql = memorySql();
-  const d = new Db(sql, meterOf());
-  const pushed = new PushedObjects(most);
+  const d = new Db(gateOf(sql), meterOf());
+  const pushed = new PushedObjects(Infinity, most);
 
-  await migrate(sql);
+  await migrate(d);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
 
   for (const [oid, x] of o.all) {
@@ -99,7 +100,7 @@ interface Run {
 const KEEP = "INSERT OR REPLACE INTO special";
 
 const BY = "verdictsBy";
-const READ_BY = "SELECT v FROM meta WHERE k = ?";
+const READ_BY = "SELECT v FROM meta WHERE k = ? LIMIT 2";
 const FORGET = "DELETE FROM special";
 const SET_META = "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
 
@@ -114,7 +115,7 @@ async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], 
 async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
   const log: Statement[] = [];
   const meter = meterOf(allowance);
-  const d = new Db(logging(sql, log), meter);
+  const d = new Db(gateOf(logging(sql, log)), meter);
   let results: RefResult[] = [];
   let threw: string | null = null;
 
@@ -166,7 +167,7 @@ const branch = (name: string, to: string, expect: string | null = null): RefMove
 it("keeps each pushed body once without copying it", () => {
   const first = Buffer.from("first");
   const second = Buffer.from("second");
-  const pushed = new PushedObjects(first.length + second.length);
+  const pushed = new PushedObjects(Infinity, first.length + second.length);
 
   pushed.add(nothing(1), "commit", first);
   pushed.add(nothing(1), "commit", first);
@@ -324,10 +325,10 @@ describe("a push's check", () => {
 
     assert.deepEqual([first.reads.length, asks.length], [4, 0]);
 
-    const pushed = new PushedObjects();
+    const pushed = new PushedObjects(Infinity);
 
     pushed.add(blob, "blob", modules);
-    await new Db(sql, meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
+    await new Db(gateOf(sql), meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
 
     const second = await runOn(sql, pushed, moves, rustOf(work));
     const recorded = second.reads.filter(([q]) => q === FORGET || q === SET_META);
@@ -698,7 +699,7 @@ describe("the check fails closed", () => {
     const base = await database(o, 0);
     const fork = await forkSql(base.sql);
     const before = await dump(fork);
-    const d = new Db(options.sql ? options.sql(fork) : fork, meterOf(options.allowance));
+    const d = new Db(gateOf(options.sql ? options.sql(fork) : fork), meterOf(options.allowance));
     const asked = moves.filter((m) => !options.only || options.only.includes(m.name.slice("refs/heads/".length)));
     let threw = "nothing";
     let results: RefResult[] = [];

@@ -32,7 +32,15 @@ export class Meter {
   }
 
   charge(c: Counter, n: number): void {
-    if (!this.take(c, n)) throw new this.#refusal(this.#say[c](this.#limit[c]));
+    if (!this.take(c, n)) this.refuse(c);
+  }
+
+  refuse(c: Counter): never {
+    throw this.refusal(c);
+  }
+
+  refusal(c: Counter): LimitError {
+    return new this.#refusal(this.#say[c](this.#limit[c]));
   }
 
   take(c: Counter, n: number): boolean {
@@ -58,6 +66,12 @@ export class Meter {
         this.#left[c] += n - used;
       },
     };
+  }
+
+  giveBack(c: Counter, n: number): void {
+    if (!(n >= 0 && this.#left[c] + n <= this.#limit[c])) throw new RangeError(`${n} ${c} given back, more than was charged`);
+
+    this.#left[c] += n;
   }
 
   left(c: Counter): number {

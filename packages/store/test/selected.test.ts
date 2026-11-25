@@ -17,7 +17,7 @@ async function chosen(sql: Sql, select: Selected, wants: string[], common: strin
 
   const recording: Sql = {
     execute: (query, ...params) => {
-      const operation = query.includes("AS quarantined, 0 AS rank") ? `lookup objects ${String(JSON.parse(String(params[3])).length)}`
+      const operation = query.includes("AS quarantined, 0 AS rank") ? `lookup objects ${String(JSON.parse(String(params.find((p) => String(p).startsWith("[")))).length)}`
         : query.startsWith("WITH RECURSIVE") ? "expand parents"
         : query.includes("FROM refs") ? "list tags"
         : query.startsWith("SELECT j.key AS i") ? "lookup bases"
@@ -139,7 +139,7 @@ it("answers a tree that disappears after lookup as missing", async () => {
     execute: async <R extends Row>(query: string, ...params: SqlValue[]): Promise<R[]> => {
       const rows = await sql.execute<R>(query, ...params);
 
-      if (query.includes("AS quarantined, 0 AS rank") && String(params[3]).includes(tree)) {
+      if (query.includes("AS quarantined, 0 AS rank") && params.some((p) => String(p).includes(tree))) {
         await sql.execute("DELETE FROM objects WHERE oid = ?", tree);
 
         return rows.map((row) => row.oid === tree ? { ...row, compressedHex: null } : row);

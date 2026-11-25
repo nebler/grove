@@ -370,6 +370,10 @@ start_instance() {
   STARTED_MS=$(elapsed "$t") || stop_run "$part" "the clock failed"
 }
 stop_instance() {
+  if [ -n "$PART_FAILED" ]; then
+    "$CLI" logs "$C" > "$OUT/$1-grove.log" 2>&1 && echo "$1: grove's log is in $OUT/$1-grove.log" >> "$OUT/status.txt" ||
+      echo "cleanup: could not keep the log of container $C of part $1: $CLI logs $C" >> "$OUT/status.txt"
+  fi
   "$CLI" stop -t 30 "$C" >/dev/null 2>&1 || echo "cleanup: could not stop container $C of part $1: $CLI stop $C" >> "$OUT/status.txt"
   "$CLI" rm "$C" >/dev/null 2>&1 || echo "cleanup: could not remove container $C of part $1: $CLI rm -f $C" >> "$OUT/status.txt"
   "$CLI" volume rm "$VOLUME" >/dev/null 2>&1 || echo "cleanup: could not remove volume $VOLUME of part $1: $CLI volume rm $VOLUME" >> "$OUT/status.txt"
@@ -393,9 +397,12 @@ begin_part() {
   printf '%s\t%s\t%s\t%s\t%s\n' "$part" "$how" "$anon" "$g" "$e" >> "$OUT/starts.tsv"
   RAN="$RAN $part"
 }
+PART_FAILED=
 part_done() {
   local part=$1 rc=$2
+  PART_FAILED=
   if [ "$rc" = 0 ] && [ -f "$OUT/$part/table.md" ]; then echo "$part ok" >> "$OUT/parts.txt"; return; fi
+  PART_FAILED=1
   echo "$part failed (exit $rc): $(tr '\n' ';' < "$OUT/$part/status.txt" 2>/dev/null)" | tee -a "$OUT/parts.txt" "$OUT/status.txt" >&2
 }
 run_perf() {

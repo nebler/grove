@@ -219,6 +219,16 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.match(summary, /^Started on a fresh instance: container c0ffee000002 on volume grove-bench-[0-9]+-forks, both created by this run for this part, answering [0-9]+ s after it was created\./m);
   });
 
+  it("a part that fails on an instance bench.sh started keeps that container's log in the results before the container is removed", async () => {
+    const { calls, out } = await starting("keeps-log", { FAKE_CREATE_STATUS: "1" }, undefined, ["sessions"]);
+    const order = calls.filter((c) => /^(logs|stop -t 30|rm) c0ffee000001$/.test(c)).slice(-3);
+
+    assert.deepEqual({ order, log: readFileSync(join(out, "sessions-grove.log"), "utf8") }, {
+      order: ["logs c0ffee000001", "stop -t 30 c0ffee000001", "rm c0ffee000001"],
+      log: "grove: git on http://0.0.0.0:8787/<namespace>/<repo>.git\n",
+    });
+  });
+
   it("bench.sh starting its own instances refuses a container name that is taken or the main instance's, before it creates anything", async () => {
     const taken = await starting("taken", { FAKE_NAME_TAKEN: "1" });
     const main = await starting("main", { GROVE_CONTAINER: "grove" });

@@ -163,11 +163,59 @@ checks the result of collection.
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
 passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
-request's `Db` (`db.ts`) carries it, and its methods are the only way below the door to read rows:
-none returns bytes the meter has no room for. A method charges before the query that returns the
-bytes, or, where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`), the
-query returns a body only if it fits what the meter has left and the method charges it then; a
-pack's chunks are charged whole, or a slice of one by its length, before the query that reads them. The pkt-line reader, the pack reader
+request's `Db` (`db.ts`) carries it. Every statement the store runs is declared once, by name, in `statements.ts`:
+its text with the `LIMIT` that bounds it, whether it reads or writes, the rows it may return, the width
+of each column it returns or writes, and, for a read of stored bytes, the charge it makes before it
+runs and what of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and
+runs a statement by its name; it takes no SQL text, so a read of stored bytes cannot be written without
+its declared charge, nor a write that returns rows: each is a type error (`gate-escapes.ts`, which the
+typecheck covers). A test reads the store's source through the TypeScript compiler, under the
+repository's tsconfig, and fails on any diagnostic, the tsconfig's own included, so no unresolved type passes it; it refuses any
+value whose type is assignable to the host's `Sql` (an `any` among them) outside `sql.ts`, the public
+entry and the `Repository` constructor that hands it to `gateOf`, however it was imported or named,
+and any identifier or bracket read `execute` however it is spelled;
+lint refuses an import of the `Sql` type, of the public entry, of `node:sqlite` or of a test helper
+inside the store (`gate.test.ts`). Before a write runs, the gate holds each value it writes to the
+width its column declares (its lists of ids and rows are made by helpers that check each one), so a
+fixed read of what the store wrote cannot be wider than declared. After a read, it checks what the
+host returned: the first row's columns by name, each value's width, the rows against the bound for
+every read (a charged read's row past it is refused as a limit, with the meter as it was) and the stored
+bytes a charged read returned against what it charged; a write that returns a row is refused.
+`statements.test.ts` holds the catalogue to its rules: no comment or second statement in a text, every
+read ending in the `LIMIT` it declares, every write an `INSERT`, `UPDATE`, `DELETE`, `CREATE` or `DROP`
+that SQLite says returns no column, and every read's columns as SQLite reports them. A class field or a
+module-level value of the store that grows with data is a `KeptMap` or `KeptList` (`kept.ts`), made
+with a budget (the request's meter, or an `Allowance` of its own) and charged on every insert; a kept
+value is a string, a number, a boolean, null, bytes, a `KeptMap` or `KeptList`, or a plain record of
+those, checked in one function and frozen as it is kept (a `Map`, a `Set`, an array, a class instance,
+a hidden or a symbol key is refused, nested or not; an accessor, which freezing would not stop, is
+refused by the build in an object literal or through `Object.defineProperty`, and a class's as a
+class; one in a record made outside the store's source is not seen), so its cost, a function of its
+primitive key and its value, is what is given back when it goes; a list builds an item for keeping only
+after its charge is taken.
+The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
+keeping bodies past `PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
+commit's edited directories are charged to the request's meter. A test reads the source's types and
+fails on any class field or module-level value from whose type it reaches, through properties, index
+signatures, union and intersection members, type arguments, base types and type parameters'
+constraints and defaults, a type assignable to a `Map`, `Set`, `WeakMap`, `WeakSet`, array or tuple,
+or `any`; it stops at `KeptMap`, `KeptList` and the store's classes, whose own fields are checked where
+each is declared. What it finds outside a short list, each with its reason, fails (`kept.test.ts`). What remains discipline: that a declaration's widths,
+charge, `used` and cost function are the right ones (they sit in one file and the gate checks values
+against them, but whether a charge covers what is made from the rows, an inflated body, is its
+author's claim, and a cost must be a function of the key and the frozen value alone); that a value
+written before the write check, or into the database by anything but the store, is refused only after
+the host has returned it, and nothing but the database bounds the bytes that wastes; that widths count
+characters, not bytes, and a number or a NULL is not checked against a row's declared type; that
+SQLite's own work inside a statement (a sort, a recursive walk) is bounded by its `LIMIT`s and its
+inputs, not charged; that a function's local or returned maps and lists (a diff's tree cache,
+`objectsMade`'s set of ids) are bounded by the batch or the charged rows they come from, since the
+checks see class fields and module-level values only; that gc, seal, migration and settings run on an
+unmetered meter bounded by their page and batch sizes; that a page of refs is counted as items after it
+is read, the page's size being declared; and that the `Repository` constructor names the host's `Sql`
+only as `Parameters<typeof gateOf>[0]`. The hosts, `packages/rivet` and `packages/artifacts`, hold a
+`Sql` to give the store; artifacts' own database of namespaces and tokens is outside the store and its
+gate. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The pack reader charges
 each object's size when it reads the object's header, before it inflates a byte of it, and each
 entry it reads back from the stored pack (its size and its stored length) before it asks for the
@@ -175,7 +223,7 @@ bytes, so a meter with no room refuses a read-back with no stored byte read. The
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Checks`, `format/checked.ts`). Each fetch walk visits a given commit once,
 and the fetch meter bounds the combined work of negotiation and selection. Public methods check their arguments (lengths, counts,
-safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
+safe integers) before any work. *Tests:* the gate's refusals (`gate.test.ts`), "every stored byte a query returns was charged first"
 (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
 (`limits.test.ts`); "charges a read-back before it reads the stored bytes" and "refused at a limit as
 its bytes arrive" (`streamed.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"
@@ -631,7 +679,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Stored pack chunk (`CHUNK_BYTES`) | 256 KiB (Storage, above) |
 | Chunks and resolved objects a repository keeps in memory (`CHUNK_CACHE_BYTES`, `OBJECT_CACHE_BYTES`) | 8 MiB each; an object over 256 KiB is not kept (`CACHED_OBJECT_BYTES`) |
 | Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
-| A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
+| A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges the push's meter nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB: it reserves each query's text from the 2 MiB set aside for it. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
 | Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (the commits and trees of a push of the expressjs/express repository are 9 MiB; past it the check reads them back from the stored pack: at 16 MiB workerd's check took 2.75 s on this Mac against 2.2 s at 64, docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | File API whole-object read (`READ_BYTES`) | 64 MiB, twice the largest file a commit writes (`MAX_FILE_BYTES`, 32 MiB, below the host's `maxFileBytes` if that is larger: a commit refuses a larger file, since it could not be read back), so that the trees on its path and its commit fit beside it while they come to under 32 MiB together |
@@ -753,7 +801,10 @@ path, `STAGED_FILE_BYTES`, `s` in all, the key list's share among them): a key t
 removed refuses the commit, and a key added since is not seen. The snapshot lives in a call the
 attempt awaits and releases its reservation after, so neither exists without the other: an attempt
 abandoned for a larger reservation drops its snapshot, and anything sized from it, before it gives
-the reservation back, and the second attempt builds the snapshot again from the same keys. Values are
+the reservation back, and the second attempt builds the snapshot again from the same keys. A test holds
+a weak reference to bytes the first attempt staged and finds them collected while the commit waits for
+its second admission, on every Node; the heap's growth tells a held snapshot from none only on Linux
+arm64 with Node 22, so that measurement runs only there. Values are
 therefore read once an attempt, and what lands is what the landing attempt read. Admission is granted
 at once when nothing waits and the budget has room, and then nothing runs between the call and the
 first snapshot; while a commit waits, its caller runs. From the snapshot `checkCommit` returns its declared bytes `d` (paths,
@@ -911,6 +962,10 @@ or values whose byte count overflows safe integers).
   below can stay in quarantine: whole and fetchable, but unreadable by id until that gc.
 - **Repositories made before the parents index and its migrate fill** (they have no quarantine
   trigger to mark them) walk their history a level a query on a clone, as before the index.
+- **A rare 502 on the first request to a just-created repository.** Seen once, on the first push to a
+  repository made 119 ms earlier, in one of 7,200 git operations of a benchmark's sessions part; not
+  reproduced in 16 further runs of that part (8 on the branch, 8 on main, 57,600 operations each), so
+  its cause is not established; the benchmark now keeps a failed part's container log.
 - **Namespaces made before incarnation ids (2026-11-16)** are not migrated: their repositories answer
   502, and a namespace with an unfinished make fails on wake.
 - **Memory.** An awake repository holds RivetKit's SQLite page cache (`dev.sh` sets 1,024 pages)

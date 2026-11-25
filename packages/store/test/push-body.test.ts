@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { gateOf } from "../src/sql.js";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -91,7 +92,7 @@ describe("a push's body between the socket and the stream", () => {
 
     await new Repository(sql).init({ defaultBranch: "main" });
 
-    const writer = new PackWriter(new Db(sql, unmetered()));
+    const writer = new PackWriter(new Db(gateOf(sql), unmetered()));
     const pieces = Array.from({ length: 100_000 }, () => Uint8Array.of(1));
 
     for (const piece of pieces) await writer.append(piece);
@@ -120,7 +121,7 @@ describe("a push's body between the socket and the stream", () => {
       transaction: (fn) => sql.transaction(fn),
     };
 
-    const writer = new PackWriter(new Db(counted, unmetered()));
+    const writer = new PackWriter(new Db(gateOf(counted), unmetered()));
     const written = randomBytes(33 << 20);
 
     for (let at = 0; at < written.length; at += 65536) await writer.append(written.subarray(at, at + 65536));

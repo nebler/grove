@@ -95,7 +95,7 @@ export async function readBody(req: Request, { maxBytes, plainOverflow, deadline
 
 class CompressedInput {
   readonly #cancel = new AbortController();
-  readonly #chunks: AsyncGenerator<Uint8Array>;
+  readonly #chunks: AsyncGenerator<Uint8Array, void, undefined>;
   #remainingBytes: number;
   #pending: Promise<Uint8Array | undefined> | undefined;
 
@@ -149,6 +149,8 @@ class CompressedInput {
     await this.#chunks.return(undefined);
   }
 }
+
+const buffersOf = (stream: AsyncIterable<Buffer>): AsyncIterable<Buffer> => stream;
 
 export async function rejectGzipRead(pipelineError: Error, pendingRead: Promise<Uint8Array | undefined> | undefined): Promise<never> {
   try {
@@ -280,7 +282,7 @@ export async function discardBody(req: Request, cap: number, deadlineMs: number)
 }
 
 export class PushBody {
-  readonly #wire: AsyncGenerator<Uint8Array>;
+  readonly #wire: AsyncGenerator<Uint8Array, void, undefined>;
   readonly #max: number;
   readonly #gzip: boolean;
   #wireBytes = 0;
@@ -370,9 +372,7 @@ export class PushBody {
     source.pipe(gunzip);
 
     try {
-      for await (const out of gunzip) {
-        const chunk: Buffer = out;
-
+      for await (const chunk of buffersOf(gunzip)) {
         inflated += chunk.length;
 
         const over = inflated - this.#max;

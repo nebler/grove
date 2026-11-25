@@ -1,46 +1,27 @@
 import { OBJECT_INSERT_ROWS, PUSH_BATCH_BYTES, READ_BATCH_IDS } from "./limits.js";
-import { type Body, Db, type NewObject, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
+import { type Body, type Db, type NewObject, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
 import { OID_HEX_BYTES, type ObjectType } from "./format/objects.js";
 import type { StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress } from "./format/zlib.js";
-import { unmetered } from "./meter.js";
-import { type Sql } from "./sql.js";
+import { SCHEMA_STATEMENTS, TABLES } from "./statements.js";
 
-const SCHEMA = [
-  "CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
-  "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
-  "CREATE TABLE IF NOT EXISTS packs (id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL CHECK (state IN ('quarantine', 'live', 'dead')), bytes INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS pack_chunks (pack INTEGER NOT NULL, seq INTEGER NOT NULL, z BLOB NOT NULL, PRIMARY KEY (pack, seq))",
-  `CREATE TABLE IF NOT EXISTS located (pack INTEGER NOT NULL, at INTEGER NOT NULL, oid BLOB NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL,
-    len INTEGER NOT NULL, base_at INTEGER, base BLOB, PRIMARY KEY (pack, at)) WITHOUT ROWID`,
-  "CREATE INDEX IF NOT EXISTS located_oid ON located (oid)",
-];
+export async function migrate(d: Db) {
+  for (const statement of SCHEMA_STATEMENTS) await d.sql.write(statement);
 
-export async function migrate(sql: Sql) {
-  for (const statement of SCHEMA) await sql.execute(statement);
+  await d.sql.write("markEmptiedFromFence");
 
-  await sql.execute("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
+  for (const drop of ["dropExports", "dropPinned", "dropCaptured"] as const) await d.sql.write(drop);
 
-  for (const table of ["exports", "pinned", "captured"]) await sql.execute(`DROP TABLE IF EXISTS ${table}`);
-
-  await indexParents(sql);
-  await sql.execute(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom', 'lastPushAt')
-    OR k LIKE 'copy:%'`);
+  await indexParents(d);
+  await d.sql.write("forgetOldMeta");
 }
 
-async function indexParents(sql: Sql) {
-  const d = new Db(sql, unmetered());
-
+async function indexParents(d: Db) {
   if (!(await d.hasTrigger("quarantine_new"))) return;
 
-  const write = sql.execute.bind(sql);
-  const parentPageBytes = OID_HEX_BYTES * READ_BATCH_IDS;
+    const parentPageBytes = OID_HEX_BYTES * READ_BATCH_IDS;
 
   for await (const { oid, data } of d.commitsAfter("")) {
     let packedParents: string;
@@ -53,7 +34,7 @@ async function indexParents(sql: Sql) {
       throw e;
     }
 
-    if (packedParents.length === 0) await insertParentRows(write, [[oid, ROOT_COMMIT_PARENT]]);
+    if (packedParents.length === 0) await insertParentRows(d.sql, [[oid, ROOT_COMMIT_PARENT]]);
 
     for (let start = 0; start < packedParents.length; start += parentPageBytes) {
       const rows: [string, string][] = [];
@@ -61,11 +42,11 @@ async function indexParents(sql: Sql) {
 
       for (let offset = start; offset < end; offset += OID_HEX_BYTES) rows.push([oid, packedParents.slice(offset, offset + OID_HEX_BYTES)]);
 
-      await insertParentRows(write, rows);
+      await insertParentRows(d.sql, rows);
     }
   }
 
-  await sql.execute("DROP TRIGGER quarantine_new");
+  await d.sql.write("dropQuarantineTrigger");
 }
 
 export type ObjectRow = { oid: string; type: ObjectType; size: number; compressedHex: string };
@@ -114,11 +95,11 @@ export function walkBody(object: Body): WalkBody {
 }
 
 export async function setMeta(d: Tx, k: string, v: string) {
-  await d.run("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
+  await d.sql.write("setMeta", k, v);
 }
 
 export async function deleteMeta(d: Tx, k: string) {
-  await d.run("DELETE FROM meta WHERE k = ?", k);
+  await d.sql.write("deleteMeta", k);
 }
 
 export async function markGcNeeded(d: Tx) {
@@ -132,17 +113,11 @@ export async function forgetClean(d: Tx) {
 }
 
 export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<number>) {
-  await d.run(`DELETE FROM meta WHERE k = '${CLEAN}' AND (?
-    OR EXISTS (SELECT 1 FROM json_each(?) j JOIN located a ON a.pack = j.value WHERE EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(a.oid)))
-      OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = a.oid AND b.pack <> a.pack)))`,
-  Number(orphaned), JSON.stringify([...livened]));
+  await d.sql.write("settleClean", orphaned, [...livened]);
 }
 
 export async function markCleanIfSo(d: Tx) {
-  const [found] = await d.all<{ dirty: number }>(`SELECT EXISTS (SELECT 1 FROM quarantine)
-    OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
-    OR EXISTS (SELECT 1 FROM objects o WHERE EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(o.oid)))
-    OR EXISTS (SELECT 1 FROM located a JOIN located b ON b.oid = a.oid AND b.pack > a.pack) AS dirty`);
+  const [found] = await d.sql.fixed("dirty");
 
   if (found && !found.dirty) await setMeta(d, CLEAN, "1");
 }
@@ -155,14 +130,10 @@ export interface Metrics {
   storedBytes: number;
 }
 
-export async function metricsOf(d: Sql): Promise<Metrics> {
-  const [n] = await d.execute<{ n: number; size: number; stored: number }>(
-    "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects");
-
-  const [packed] = await d.execute<{ n: number; size: number }>(
-    "SELECT count(*) AS n, coalesce(sum(l.size), 0) AS size FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'");
-
-  const [packs] = await d.execute<{ bytes: number }>("SELECT coalesce(sum(bytes), 0) AS bytes FROM packs");
+export async function metricsOf(d: Db): Promise<Metrics> {
+  const [n] = await d.sql.fixed("looseMetrics");
+  const [packed] = await d.sql.fixed("packedMetrics");
+  const [packs] = await d.sql.fixed("packBytes");
 
   return {
     objects: (n?.n ?? 0) + (packed?.n ?? 0),
@@ -173,7 +144,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 
 export async function clearAll(d: Db, after: (tx: Tx) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs"]) await tx.run(`DELETE FROM ${table}`);
+    for (const table of TABLES) await tx.sql.write(`clear_${table}`);
 
     await after(tx);
   });
@@ -184,13 +155,12 @@ export interface Settings {
   readOnly: boolean;
 }
 
-export async function initSettings(sql: Sql, s: Settings) {
+export async function initSettings(d: Db, s: Settings) {
   for (const [k, v] of [["defaultBranch", s.defaultBranch], ["readOnly", s.readOnly ? "1" : "0"]] as const) {
-    await sql.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
+    await d.sql.write("initMeta", k, v);
   }
 
-  await sql.execute(`INSERT OR IGNORE INTO meta (k, v) SELECT '${CLEAN}', '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
-    AND NOT EXISTS (SELECT 1 FROM packs) AND NOT EXISTS (SELECT 1 FROM quarantine)`);
+  await d.sql.write("markCleanIfEmpty");
 }
 
 export async function readSettings(d: Db): Promise<Settings> {
