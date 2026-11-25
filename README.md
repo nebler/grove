@@ -24,11 +24,11 @@ await ws.diff(first.commit, next.commit);
 
 **Why not plain git, Cloudflare Artifacts or S3?** Plain git needs a file system and a process for each workspace, and its history lives beside the application's state, not in it. Artifacts and S3 are services outside your process. grove is a library: the history is rows in the SQLite database the actor already has, it commits in the same place the actor's other state does, it is forked when the actor is, and you host it yourself. What it adds to a database fork is the history: log, diff, any earlier version, and a clone by any git client.
 
-| On one 4-vCPU server, 2026-11-24 | grove | plain git | Cloudflare Artifacts, published |
+| On one 4-vCPU server, 2026-11-25 | grove | plain git | Cloudflare Artifacts, published |
 |---|---|---|---|
-| push a repository of cloudflare/workerd's size (94 MiB of packs) | 17.3 s | 8.7 s | 27 s |
-| clone it | 6.6 s | 6.4 s | 8 s |
-| the container's anonymous memory at the peak of that push | 967 MiB | 50 MiB | 40 MB peak, of what is not published |
+| push a repository of cloudflare/workerd's size (94 MiB of packs) | 17.2 s | 8.9 s | 27 s |
+| clone it | 6.6 s | 6.5 s | 8 s |
+| the container's anonymous memory at the peak of that push | 763 MiB | 59 MiB | 40 MB peak, of what is not published |
 
 Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. A push of that size is over grove's default limits, which are Cloudflare's (64 MiB and 50,000 objects a push); the run raised them.
 
@@ -65,19 +65,19 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-24T04:25:57Z,
-grove at `95d2feb`. Each part started on a fresh instance.
+One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-25T00:17:29Z,
+grove at `ab61d49`. Each part started on a fresh instance.
 Medians; workerd's push is 1 run. Written from the run's `summary.md` by `scripts/bench-page.sh`.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| express: whole-repository push | 2.42 s | 0.98 s |
-| express: clone, awake / after 45 s idle | 0.68 s / 0.98 s | 0.63 s |
-| express: 10 clones at once | 3.80 s | 2.97 s |
-| workerd: push | 17.3 s | 8.7 s |
-| workerd: clone, awake / after 45 s idle | 6.6 s / 7.2 s | 6.4 s |
-| workerd: container anon peak during the push | 967 MiB | 50 MiB |
-| A session's small push, p50 | 240 ms | |
+| express: whole-repository push | 2.28 s | 0.98 s |
+| express: clone, awake / after 45 s idle | 0.70 s / 0.95 s | 0.64 s |
+| express: 10 clones at once | 3.85 s | 2.97 s |
+| workerd: push | 17.2 s | 8.9 s |
+| workerd: clone, awake / after 45 s idle | 6.6 s / 7.1 s | 6.5 s |
+| workerd: container anon peak during the push | 763 MiB | 59 MiB |
+| A session's small push, p50 | 252 ms | |
 | Forks a second, 8 at once | 27 | |
 
 workerd's figures need three limits raised for a test run. Cloudflare published 27 s for workerd's push, 8 s for its clone and

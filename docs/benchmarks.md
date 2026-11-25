@@ -8,43 +8,42 @@ figures. `scripts/bench.sh` runs the four workloads below; [docs/perf.md](perf.m
 Every grove and plain-git figure below comes from one run of `scripts/bench.sh`, written from its
 `summary.md` by `scripts/bench-page.sh <results directory>`; none is copied by hand.
 
-- Run: 2026-11-24T04:25:57Z, grove at `95d2feb`. grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB. Client: Linux aarch64, git version 2.53.0.
+- Run: 2026-11-25T00:17:29Z, grove at `ab61d49`. grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB. Client: Linux aarch64, git version 2.53.0.
 - Sources pushed: express: /root/grove-work/express, master at 43fca52d, 6186 commits, 32576 objects reachable, packs 10.80 MiB; workerd: /root/grove-work/workerd.git, main at ca34b08b7, 13891 commits, 132563 objects reachable, packs 94.28 MiB.
 - Command: `GROVE_CONTAINER=grove-perf GROVE_PORT=8793 EXPRESS_REPO=/root/grove-work/express WORKERD_REPO=/root/grove-work/workerd.git scripts/bench.sh git sessions forks cloudflare`.
 - The room check's estimate for it: 992 MiB of disk for work trees, 343 MiB beside grove's data, grove's container allowed 1091 MiB, the machine 401 MiB more.
 - How each part started:
-  - git: a fresh instance: container 252fa6dfc9a20aca336275621c7e2515d3574adcd99db34fc870208644e4afc8 on volume grove-bench-202611240425571170388-git, both created by this run for this part, answering 7 s after it was created. At the start: container anon 197 MiB, grove process RSS 171 MiB, engine process RSS 54 MiB.
-  - sessions: a fresh instance: container 67c43144d3f3cfd5d84cbd02812de99ddc62bfeebe8d3b81da8460e0ce64c684 on volume grove-bench-202611240425571170388-sessions, both created by this run for this part, answering 7 s after it was created. At the start: container anon 192 MiB, grove process RSS 174 MiB, engine process RSS 52 MiB.
-  - forks: a fresh instance: container d7b367d90dd778db519f645596a4204ef2ace9b063f20f05470a0092b37c1aad on volume grove-bench-202611240425571170388-forks, both created by this run for this part, answering 8 s after it was created. At the start: container anon 196 MiB, grove process RSS 177 MiB, engine process RSS 52 MiB.
-  - cloudflare: a fresh instance: container 9404dd6f9f80e4543b96b8c5dc4f8b0f905cc98bb438e0b2d1c2932bd7be10b3 on volume grove-bench-202611240425571170388-cloudflare, both created by this run for this part, answering 7 s after it was created. At the start: container anon 198 MiB, grove process RSS 177 MiB, engine process RSS 52 MiB.
+  - git: a fresh instance: container 2dbcc1f416b03e2d6f6923bbace45adcc898c6fd1924c08645e915834f34720f on volume grove-bench-202611250017291340832-git, both created by this run for this part, answering 7 s after it was created. At the start: container anon 190 MiB, grove process RSS 171 MiB, engine process RSS 58 MiB.
+  - sessions: a fresh instance: container f0e9e6971a81d7f395a3a50887af6b3a09f603c38d69cdfa79ce112694d22db7 on volume grove-bench-202611250017291340832-sessions, both created by this run for this part, answering 7 s after it was created. At the start: container anon 197 MiB, grove process RSS 175 MiB, engine process RSS 56 MiB.
+  - forks: a fresh instance: container 29b5da7b4a4f1f5f0e3e8fb7c27b76a09ab496fbccde81d028b041fb54bb8418 on volume grove-bench-202611250017291340832-forks, both created by this run for this part, answering 8 s after it was created. At the start: container anon 191 MiB, grove process RSS 172 MiB, engine process RSS 54 MiB.
+  - cloudflare: a fresh instance: container 37ec6591ab99ca9f1435ee306265191fb42e332769e79fea7b59222af7cf24b1 on volume grove-bench-202611250017291340832-cloudflare, both created by this run for this part, answering 8 s after it was created. At the start: container anon 194 MiB, grove process RSS 176 MiB, engine process RSS 53 MiB.
 
 | | grove | plain git | Cloudflare Artifacts, published [cf] |
 |---|---|---|---|
-| workerd: push, whole repository | 17.3 s | 8.7 s | 27 s |
-| workerd: clone, awake | 6.6 s | 6.4 s | 8 s |
-| workerd: clone after 45 s idle | 7.2 s | no such state | |
-| workerd: container anon at the part's start | 198 MiB | | |
-| workerd: container anon peak during the push | 967 MiB | 50 MiB | 40 MB peak, of what is not published |
-| workerd: grove process RSS at the part's start / 5 s after the push | 177 MiB / 522 MiB | | |
-| workerd: engine process RSS at the part's start / 5 s after the push | 52 MiB / 430 MiB | | |
-| express: push, whole repository | 2419 ms | 976 ms | |
-| express: clone, awake / after 45 s idle | 684 ms / 983.5 ms | 632 ms | |
-| express: 10 clones at once | 3802 ms | 2965.5 ms | |
-| express: 10 clones at once, container anon peak | 563 MiB | 21 MiB | |
-| express: push of one small commit / fetch of it | 121 ms / 127 ms | 62 ms / 60 ms | |
-| express: ls-remote | 68 ms | 34 ms | |
-| express: fork, the server's own time | 81 ms | no equivalent | |
-| a session's small push, p50 / p99 | 240 / 367 ms | | |
-| forks a second, 8 at once / a fork's call, p50 | 27 / 247 ms | | |
+| workerd: push, whole repository | 17.2 s | 8.9 s | 27 s |
+| workerd: clone, awake | 6.6 s | 6.5 s | 8 s |
+| workerd: clone after 45 s idle | 7.1 s | no such state | |
+| workerd: container anon at the part's start | 194 MiB | | |
+| workerd: container anon peak during the push | 763 MiB | 59 MiB | 40 MB peak, of what is not published |
+| workerd: grove process RSS at the part's start / 5 s after the push | 176 MiB / 505 MiB | | |
+| workerd: engine process RSS at the part's start / 5 s after the push | 53 MiB / 245 MiB | | |
+| express: push, whole repository | 2284 ms | 977 ms | |
+| express: clone, awake / after 45 s idle | 696 ms / 951 ms | 638 ms | |
+| express: 10 clones at once | 3846 ms | 2969 ms | |
+| express: 10 clones at once, container anon peak | 540 MiB | 21 MiB | |
+| express: push of one small commit / fetch of it | 115 ms / 121 ms | 62 ms / 59 ms | |
+| express: ls-remote | 66 ms | 34 ms | |
+| express: fork, the server's own time | 83 ms | no equivalent | |
+| a session's small push, p50 / p99 | 252 / 392 ms | | |
+| forks a second, 8 at once / a fork's call, p50 | 27 / 246 ms | | |
 
 - Medians, of the runs each `table.md` counts: express's whole push 3, its awake clone 5, its idle clone 2, its 10 clones at once 2; workerd's push 1, its awake clone 3, its idle clone 1.
 - **Memory, by what was measured.** *Container anon*: the anonymous memory in the container's cgroup (grove's process and its
   engine, or lighttpd and git); its peak is the largest of samples taken every 100 ms, so a spike shorter than that can be missed,
   and file-backed memory and page cache are not in it. *Process RSS*: the resident set of grove's Node process, or of the
   engine's process, read once at the part's start and once 5 s after the push.
-- **Engine settings.** These figures were measured before scripts/dev.sh capped the embedded engine's cold-store block cache at 32 MiB. That run used RivetKit 3.1.1's default of 512 MiB. The commands below now use the cap; this table has not been rerun with it. A separate workerd-sized comparison is in docs/perf.md; its results do not replace this table. To rerun with the default, set `GROVE_ENGINE_DEFAULTS=1`; `bench-server.sh` passes it on to the server.
 - **Against Cloudflare's 40 MB.** grove's memory is far above Cloudflare's published figure: its container anon peak during workerd's push was
-  967 MiB, and 5 s after the push grove's process held 522 MiB and the engine's 430 MiB; Cloudflare published a 40 MB
+  763 MiB, and 5 s after the push grove's process held 505 MiB and the engine's 245 MiB; Cloudflare published a 40 MB
   peak whose scope it has not said. The two are given as they are, not as a ratio.
 - **[cf]**: from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, as reported to this project; neither the talk's method
   nor the commit of workerd it pushed is published, and the figures were not measured here.
