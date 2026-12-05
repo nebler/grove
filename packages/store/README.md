@@ -33,7 +33,7 @@ await ws.diff(first.commit, second.commit);
 
 ## API
 
-Everything is a method of `Repository` unless it says otherwise. A `ref` is a branch name (`main`), a full ref (`refs/heads/main`), a tag, `HEAD`, or a commit id.
+`grove-store` exports the file store: `Repository`, its types and errors, and the `Sql` seam. The git transport's names (`gitHttp`, `Access`, `GitHttpResult`, `ReceiveResult`, `PackStream`, `SendOptions`, `NEGOTIATION_BYTES`) are in `grove-store/git`, for a host that serves git clients; a host that only keeps files never imports it. Everything is a method of `Repository` unless it says otherwise. A `ref` is a branch name (`main`), a full ref (`refs/heads/main`), a tag, `HEAD`, or a commit id.
 
 | Group | Call | What it does |
 |---|---|---|
@@ -55,7 +55,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 | history | `log(ref, { limit?, offset?, after? })` | Commits along first parents, newest first: 20 by default, at most 1,000. `after`, a commit id from an earlier page, starts the page at that commit's first parent, so a commit that lands between pages shifts none of them; `ref` is then not read, and an `after` that is no stored commit throws `NotFoundError`. `offset` skips from wherever the page starts. |
 | history | `diff(from, to)` | Which paths were added, deleted or modified between two commits. It names paths; it does not compare lines. |
 | history | `readCommit(oid)`, `hasFirstParent(ref, oid, limit)` | A commit by id; whether a commit is on a ref's first-parent line within `limit` steps. |
-| git transport | `gitHttp(repo, request, access)` | Function: answers a git smart HTTP `Request` (clone, fetch, push) with `{ response, push? }`, the `Response` and, for a push, its result. |
+| git transport | `gitHttp(repo, request, access)` | Function, from `grove-store/git`: answers a git smart HTTP `Request` (clone, fetch, push) with `{ response, push? }`, the `Response` and, for a push, its result. |
 | git transport | `receive`, `send`, `have`, `peel`, `peelMany` | The pieces `gitHttp` uses: store a pushed pack and move refs; build a pack for a fetch. |
 | git transport | `bundle()`, `unbundle(stream)` | Write the whole repository as a git bundle; read one into a repository that has none of its refs. |
 | upkeep | `init({ defaultBranch, readOnly? })`, `migrate()` | Create the tables and settings (safe to call again); bring an older database's tables up to date. |

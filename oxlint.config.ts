@@ -58,6 +58,16 @@ export default defineConfig({
       rules: { "no-restricted-imports": "off" },
     },
     {
+      // grove-releases keeps releases as files and history: it uses the store's root entry alone,
+      // never its git transport (grove-store/git) or another subpath.
+      files: ["packages/releases/src/**"],
+      rules: {
+        "no-restricted-imports": ["error", {
+          patterns: [{ group: ["grove-store/*"], message: "grove-releases uses the file store alone: import it from grove-store." }],
+        }],
+      },
+    },
+    {
       // The repros are standalone scripts of 20 to 50 lines, read top to bottom in one screen.
       files: ["repros/**"],
       rules: { "anti-slop/require-readable-spacing": "off" },

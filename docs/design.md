@@ -3,7 +3,8 @@
 grove is a git server whose repositories live in actors. One repository is one actor with its
 own SQLite database, so forking a repository is the host's copy-on-write fork of that actor: no
 object is copied. `grove-store` is the primitive (git's formats, a `Repository` on a SQL seam,
-git's smart HTTP). `grove-artifacts` adds Cloudflare Artifacts' rules (namespaces, the lifecycle
+and git's smart HTTP in an entry of its own, `grove-store/git`, that a host keeping only files never
+imports; `entries.test.ts` holds each entry's names). `grove-artifacts` adds Cloudflare Artifacts' rules (namespaces, the lifecycle
 of a repository, tokens, names, limits, error codes). Two hosts run them: `grove-rivet` (Rivet
 actors, this repository) and OpenOrange's `env.ARTIFACTS` binding (Durable Objects).
 `grove-releases` keeps the releases of apps made with Rivet's Dynamic Apps on the store alone
@@ -1052,7 +1053,8 @@ or values whose byte count overflows safe integers).
 (`@rivet-dev/dynamic-apps-core` 0.3.2): its `publishRelease`, `loadActiveRelease` and
 `watchActiveRelease` are Dynamic Apps' three hooks, and it adds history, rollback, what changed
 and remix. It uses only the store's direct calls (`commit`, `read`, `log`, `resolve`,
-`updateRefs`, `diff`), and two walks a host runs where the repository is, so that each is one call
+`updateRefs`, `diff`), imported from the store's root entry alone (lint refuses any `grove-store/`
+subpath in its source), and two walks a host runs where the repository is, so that each is one call
 (on Rivet, an app actor action): whether a commit is on a branch (`inHistory`, at most 10,000
 commits back from the tip, `HISTORY_DEPTH`) and a commit's files (`files`). On Rivet each app is
 one `app` actor keyed by its id (grove-rivet `app.ts`), with no git HTTP and nothing of

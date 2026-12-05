@@ -12,17 +12,11 @@ export type { Change, CommitInfo, LogOptions } from "./history.js";
 
 export { type ExportedFile, type PathStat } from "./files.js";
 
-export { type Access, type GitHttpResult, gitHttp } from "./git-http.js";
-
 export type { SealOptions } from "./seal.js";
-
-export type { ReceiveResult } from "./receive.js";
 
 export type { RefChange, RefMove, RefResult } from "./refs.js";
 
 export { validRefName } from "./format/requests.js";
-
-export type { PackStream, SendOptions } from "./send.js";
 
 export type { GcResult } from "./gc.js";
 
@@ -38,4 +32,4 @@ export { type Lent, type Row, type Sql, type SqlValue } from "./sql.js";
 
 export { fullRef } from "./storage.js";
 
-export { MAX_PATH_BYTES as MAX_PATH, NEGOTIATION_BYTES } from "./limits.js";
+export { MAX_PATH_BYTES as MAX_PATH } from "./limits.js";

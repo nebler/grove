@@ -3,8 +3,9 @@ import {
   readFile, readLog, readTree, refMoves,
 } from "grove-artifacts";
 import {
-  type Access, Admission, BusyError, type CommitInput, LimitError, type Limits, type RefMove, Repository, type Sql, gitHttp, worstCase,
+  Admission, BusyError, type CommitInput, LimitError, type Limits, type RefMove, Repository, type Sql, worstCase,
 } from "grove-store";
+import { type Access, gitHttp } from "grove-store/git";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
