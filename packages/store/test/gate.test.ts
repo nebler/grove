@@ -117,13 +117,25 @@ describe("the gate is the only way to SQLite", () => {
     assert.throws(() => compiled(planted), /unresolved\.ts.*Cannot find module '\.\/missing\.js'/s);
   });
 
-  it("a gate holds the host's Sql where nothing outside it can reach it, and has no method but its four kinds of statement and a transaction", () => {
+  it("a gate holds the host's Sql where nothing outside it can reach it, and has no method but its four kinds of statement, a transaction and the lending of a transaction's handle to the host's own code", () => {
     const gate = gateOf(host([]).sql);
 
     assert.deepEqual({ own: Reflect.ownKeys(gate), methods: Object.getOwnPropertyNames(Gate.prototype).sort() }, {
       own: [],
-      methods: ["charged", "constructor", "fixed", "page", "transaction", "write"],
+      methods: ["charged", "constructor", "fixed", "lend", "page", "transaction", "write"],
     });
+  });
+
+  it("a gate outside a transaction lends the host nothing, and a transaction's gate lends the handle of that transaction alone", async () => {
+    const outer = host([]).sql;
+    const inner = host([]).sql;
+    const sql: Sql = { ...outer, transaction: (fn) => fn(inner) };
+    const lent: Sql[] = [];
+    const keep = async (tx: Sql) => void lent.push(tx);
+
+    assert.throws(() => gateOf(sql).lend(keep), /only a transaction's gate/);
+    await gateOf(sql).transaction((gate) => gate.lend(keep));
+    assert.deepEqual(lent.map((tx) => tx === inner), [true]);
   });
 });
 

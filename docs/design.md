@@ -75,6 +75,22 @@ none) and lands only if it is still there, read in the transaction that moves it
 move of a call lands or is refused on its own; deletions go first. *Tests:* "creates, moves and
 deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes race on one branch".
 
+A host that keeps rows of its own beside a repository (an actor's state, an index of what each
+commit holds) can make them land with a commit or not at all: `commit`'s `alongside` is a function
+the store calls with the commit's transaction handle and the commit's id, after the ref has moved
+and before the transaction ends. The host's statements then apply with the objects, their
+publication and the ref move, all or nothing, and the invariants above hold unchanged: the function
+runs only once the ref's compare-and-set and its check have passed (a stale `expect` or a refused
+check never calls it), if it throws the transaction rolls back and no object, quarantine row or ref
+change lands, and it runs under the commit's share of the lock and its admission, so a gc waits for
+it. It is the host's code, trusted, and unmetered; it must run its statements on the handle it is
+given, since a statement outside the open transaction waits for it to end, and call nothing of the
+repository's. The store hands it the handle and runs nothing on it (`Gate.lend`, which a gate
+outside a transaction refuses). A callback is the simplest shape that keeps every rule: the alternative,
+a store that runs inside a transaction the host opened, would have to take its lock and admission
+inside the host's transaction and could not keep a host from moving a ref around `moveRefs`.
+*Tests:* `alongside.test.ts`.
+
 **3. A crash leaves a repository that is correct as it is, or that the next start cleans up.**
 Recovery restarts work; it never resumes it. A push writes its pack's chunks as its bytes arrive and
 its index rows as its objects resolve, all under a pack in quarantine, then moves its refs: a push
@@ -167,7 +183,8 @@ request's `Db` (`db.ts`) carries it. Every statement the store runs is declared 
 its text with the `LIMIT` that bounds it, whether it reads or writes, the rows it may return, the width
 of each column it returns or writes, and, for a read of stored bytes, the charge it makes before it
 runs and what of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and
-runs a statement by its name; it takes no SQL text, so a read of stored bytes cannot be written without
+runs a statement by its name (the one other thing it does with it is lend a transaction's handle to the
+host's own function, a commit's `alongside`, above); it takes no SQL text, so a read of stored bytes cannot be written without
 its declared charge, nor a write that returns rows: each is a type error (`gate-escapes.ts`, which the
 typecheck covers). A test reads the store's source through the TypeScript compiler, under the
 repository's tsconfig, and fails on any diagnostic, the tsconfig's own included, so no unresolved type passes it; it refuses any

@@ -4,7 +4,7 @@ export type { GcOutcome, RepositoryOptions } from "./repository.js";
 
 export type { Metrics, Settings } from "./storage.js";
 
-export type { CommitInput, Person } from "./commit.js";
+export type { CommitInput, CommitOptions, Committed, Person } from "./commit.js";
 
 export type { Change, CommitInfo } from "./history.js";
 
@@ -32,7 +32,7 @@ export { ConflictError, BusyError, InputError, LimitError, NotFoundError, ReadOn
 
 export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 
-export { type Row, type Sql, type SqlValue } from "./sql.js";
+export { type Lent, type Row, type Sql, type SqlValue } from "./sql.js";
 
 export { fullRef } from "./storage.js";
 

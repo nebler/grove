@@ -9,6 +9,7 @@ import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit, isOid } from "./format/objects.js";
 import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
+import type { Lent } from "./sql.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
 import { type Content, DIRECTORY_BYTES, type Staged, type StagedFile, directoriesOf, newStateOf } from "./staged.js";
 import { editTree, objectsMade, writeTree } from "./trees.js";
@@ -24,6 +25,15 @@ export interface CommitInput {
   changes: Record<string, Uint8Array | string | null>;
   message: string;
   author?: Person;
+}
+
+export interface Committed {
+  commit: string;
+  moved: RefChange;
+}
+
+export interface CommitOptions {
+  alongside?: Lent<[Committed]>;
 }
 
 const GROVE: Person = { name: "grove", email: "grove@localhost" };
@@ -135,7 +145,7 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
   return { declared, staging: c.files.length * STAGED_FILE_BYTES, trees, largest: Math.max(largest, commitAtMost(c)), newState };
 }
 
-export type Written = { commit: string; moved: RefChange } | { refused: string };
+export type Written = Committed | { refused: string };
 
 const pathsBytes = (files: StagedFile[]) => files.reduce((n, f) => n + EDITED_ENTRY_BYTES + 3 * Buffer.byteLength(f.path), 0);
 
@@ -190,7 +200,7 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
   return oid;
 }
 
-export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, tier: Tier): Promise<Written> {
+export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, tier: Tier, alongside: Lent<[Committed]> | undefined): Promise<Written> {
   const current = await tx.ref(branch);
 
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
@@ -198,7 +208,13 @@ export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number
   const oid = await stored(tx, current, c, max, maxObjects, tier);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], undefined, rustChecks(checksOf(addon), undefined, tier.edit));
 
-  if (result?.ok) return { commit: oid, moved: result.change };
+  if (result?.ok) {
+    const committed = { commit: oid, moved: result.change };
+
+    if (alongside) await tx.sql.lend(alongside, committed);
+
+    return committed;
+  }
 
   await markGcNeeded(tx);
 

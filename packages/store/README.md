@@ -38,6 +38,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 | Group | Call | What it does |
 |---|---|---|
 | files | `commit({ branch?, expect?, changes, message, author? })` | Writes `changes` (path to text, bytes, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` it lands only if the branch's tip is still that commit id (`null`: only if the branch does not exist yet); otherwise it throws `ConflictError`. Without `expect` it lands on whatever the tip is when its transaction runs, so it can build on, and overwrite, a commit its caller never saw. Returns the commit id and the ref change. |
+| files | `commit(input, { alongside })` | The same commit, with the host's own statements in its transaction: `alongside(sql, { commit, moved })` runs after the ref moved and before the transaction ends, on that transaction's `Sql`. If it throws, nothing of the commit lands; if the commit is refused, it never runs. It must use the `sql` it is given and call nothing of the repository's. |
 | files | `read(ref, path)` | The file's bytes, or `null` if there is no file there. |
 | files | `stat(ref, path)` | `{ mode, oid, size }` of a file or directory, or `null`. |
 | files | `list(ref, path)` | The entries of a directory (`""` is the root); `[]` if it is not one. |

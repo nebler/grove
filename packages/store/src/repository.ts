@@ -1,6 +1,6 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
 import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
-import { type CommitInput, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
@@ -82,8 +82,6 @@ function branchRef(branch: string): string {
 
   return ref;
 }
-
-type Committed = { commit: string; moved: RefChange };
 
 interface Again {
   tier: "one" | "two";
@@ -251,33 +249,33 @@ export class Repository {
     return this.#request(callMeter(), (d) => filePaths(d, ref, dir));
   }
 
-  async commit(input: CommitInput): Promise<Committed> {
+  async commit(input: CommitInput, opts: CommitOptions = {}): Promise<Committed> {
     const listing = listed(input);
-    const first = await this.#attempt(listing, this.admission ? listedReservation(listing, this.limits) : 0, undefined);
+    const first = await this.#attempt(listing, opts, this.admission ? listedReservation(listing, this.limits) : 0, undefined);
 
     if ("commit" in first) return first;
 
-    const second = await this.#attempt(listing, first.reserve, first.tier);
+    const second = await this.#attempt(listing, opts, first.reserve, first.tier);
 
     if (!("commit" in second)) throw new Error("a commit's second attempt asked for a third");
 
     return second;
   }
 
-  async #attempt(listing: Listing, reserve: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
+  async #attempt(listing: Listing, opts: CommitOptions, reserve: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
     const admission = this.admission;
     const admitted = admission?.tryEnter(reserve) ?? (admission ? await admission.enter(reserve, admission.requestWaitMs) : undefined);
 
     if (admitted === null) throw new BusyError(again ? `the commit's trees and contents need ${reserve} bytes of the memory budget: try again` : undefined);
 
     try {
-      return await this.#underReservation(listing, reserve, again);
+      return await this.#underReservation(listing, opts, reserve, again);
     } finally {
       admitted?.();
     }
   }
 
-  async #underReservation(listing: Listing, reserved: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
+  async #underReservation(listing: Listing, opts: CommitOptions, reserved: number, again: Again["tier"] | undefined): Promise<Committed | Again> {
     const c = staged(listing);
 
     if (c.branch !== undefined) checkRef(c.branch);
@@ -291,7 +289,7 @@ export class Repository {
     if (again !== undefined && !fits) throw changed;
 
     try {
-      return await this.#committed(c, { ...tier, writes: fits });
+      return await this.#committed(c, opts, { ...tier, writes: fits });
     } catch (e) {
       if (again !== undefined && (e instanceof FitsTierOne || e instanceof OverTierOne)) throw changed;
 
@@ -303,7 +301,7 @@ export class Repository {
     }
   }
 
-  async #committed(c: Staged, tier: Tier): Promise<Committed> {
+  async #committed(c: Staged, opts: CommitOptions, tier: Tier): Promise<Committed> {
     return this.#request(callMeter(), async (d) => {
       const { defaultBranch } = await checkWritable(d);
 
@@ -313,7 +311,7 @@ export class Repository {
 
       const branch = branchRef(c.branch ?? defaultBranch);
 
-      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, tier));
+      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, tier, opts.alongside));
 
       if ("refused" in written) throw new InputError(written.refused);
 

@@ -20,6 +20,8 @@ type ArgsOf<N extends Name> = Parameters<Catalogue[N]["params"]>;
 
 export type RowOf<N extends Name> = Catalogue[N] extends { readonly row?: infer R } ? R : never;
 
+export type Lent<A extends unknown[]> = (sql: Sql, ...args: A) => Promise<void>;
+
 
 interface Compiled {
   declared: Declared;
@@ -86,9 +88,11 @@ export const gateOf = (sql: Sql) => new Gate(sql);
 
 export class Gate {
   readonly #sql: Sql;
+  readonly #inTransaction: boolean;
 
-  constructor(sql: Sql) {
+  constructor(sql: Sql, inTransaction = false) {
     this.#sql = sql;
+    this.#inTransaction = inTransaction;
   }
 
   fixed<N extends Of<"fixed">>(name: N, ...args: ArgsOf<N>): Promise<RowOf<N>[]> {
@@ -155,7 +159,13 @@ export class Gate {
   }
 
   transaction<T>(fn: (gate: Gate) => Promise<T>): Promise<T> {
-    return this.#sql.transaction((tx) => fn(new Gate(tx)));
+    return this.#sql.transaction((tx) => fn(new Gate(tx, true)));
+  }
+
+  lend<A extends unknown[]>(part: Lent<A>, ...args: A): Promise<void> {
+    if (!this.#inTransaction) throw new Error("only a transaction's gate lends the host its own handle");
+
+    return part(this.#sql, ...args);
   }
 
   #most(name: string, args: unknown[]): number {
