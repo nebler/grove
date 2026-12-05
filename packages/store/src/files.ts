@@ -152,18 +152,16 @@ async function entryReachableByDecodedName(d: Db, tree: string, entry: RawEntry,
   return decodedKey.equals(entry.name) ? entry : entryNamed(d, tree, decodedKey);
 }
 
-export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {
-  const out: string[] = [];
+async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
   const root = await entryAt(d, ref, dir);
 
-  async function visit(tree: string, prefix: string): Promise<void> {
+  async function* visit(tree: string, prefix: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
     for await (const entry of treeEntries(d, tree)) {
       const name = entry.name.toString("utf8");
       const path = prefix ? `${prefix}/${name}` : name;
 
       if (entry.mode !== TREE_MODE) {
-        d.meter.charge("bytes", Buffer.byteLength(path));
-        out.push(path);
+        yield { path, entry };
         continue;
       }
 
@@ -171,11 +169,81 @@ export async function filePaths(d: Db, ref: string, dir: string): Promise<string
 
       const child = await entryReachableByDecodedName(d, tree, entry, name);
 
-      if (child?.mode === TREE_MODE) await visit(child.oid, path);
+      if (child?.mode === TREE_MODE) yield* visit(child.oid, path);
     }
   }
 
-  if (root?.mode === TREE_MODE) await visit(root.oid, dir);
+  if (root?.mode === TREE_MODE) yield* visit(root.oid, dir);
+}
+
+export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {
+  const out: string[] = [];
+
+  for await (const { path } of filesBelow(d, ref, dir)) {
+    d.meter.charge("bytes", Buffer.byteLength(path));
+    out.push(path);
+  }
+
+  return out;
+}
+
+export interface ExportedFile {
+  path: string;
+  mode: string;
+  bytes: Uint8Array;
+}
+
+export async function* exportedFiles(d: Db, ref: string, dir: string, reader: () => Db): AsyncGenerator<ExportedFile> {
+  for await (const { path, entry } of filesBelow(d, ref, dir)) {
+    if (isFile(entry)) yield { path, mode: entry.mode, bytes: Buffer.from((await mustRead(reader(), entry.oid)).data) };
+  }
+}
+
+type NamedEntries = Map<string, RawEntry>;
+
+async function namedEntries(d: Db, trees: Map<string, NamedEntries>, oid: string): Promise<NamedEntries> {
+  const known = trees.get(oid);
+
+  if (known) return known;
+
+  const named: NamedEntries = new Map();
+
+  for await (const e of treeEntries(d, oid)) {
+    const key = e.name.toString("latin1");
+
+    if (!named.has(key)) named.set(key, e);
+  }
+
+  trees.set(oid, named);
+
+  return named;
+}
+
+async function entryIn(d: Db, trees: Map<string, NamedEntries>, root: string, path: string): Promise<RawEntry | null> {
+  let entry: RawEntry | undefined = { mode: TREE_MODE, name: Buffer.alloc(0), oid: root };
+
+  for (const part of path.split("/").filter(Boolean)) {
+    if (entry.mode !== TREE_MODE) return null;
+
+    entry = (await namedEntries(d, trees, entry.oid)).get(Buffer.from(part, "utf8").toString("latin1"));
+
+    if (entry === undefined) return null;
+  }
+
+  return entry;
+}
+
+export async function readFiles(d: Db, ref: string, paths: string[]): Promise<(Buffer | null)[]> {
+  const oid = await resolve(d, ref);
+  const commit = oid === null ? null : await readCommitObject(d, oid);
+  const trees = new Map<string, NamedEntries>();
+  const out: (Buffer | null)[] = [];
+
+  for (const path of paths) {
+    const e = commit === null ? null : await entryIn(d, trees, commit.tree, path);
+
+    out.push(e && isFile(e) ? (await mustRead(d, e.oid)).data : null);
+  }
 
   return out;
 }

@@ -58,7 +58,7 @@ export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => vo
   return stream;
 }
 
-export function releaseOnStreamEndOrIdle(chunks: AsyncGenerator<Buffer>, release: Release, idleMs: number): AsyncGenerator<Buffer> {
+export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: Release, idleMs: number, abandoned = `the pack was not read for ${idleMs / 1000} s; the fetch was aborted`): AsyncGenerator<T> {
   let idle = false;
   let freed: Promise<void> | undefined;
 
@@ -86,7 +86,7 @@ export function releaseOnStreamEndOrIdle(chunks: AsyncGenerator<Buffer>, release
     for (;;) {
       clearTimeout(timer);
 
-      if (idle) throw new Error(`the pack was not read for ${idleMs / 1000} s; the fetch was aborted`);
+      if (idle) throw new Error(abandoned);
 
       const r = await chunks.next();
 

@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { LimitError } from "../src/errors.js";
+import type { ExportedFile } from "../src/files.js";
+import { Repository } from "../src/repository.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
+import { copiedIntoGit, newRepo, text } from "./repos.js";
+import { gated, memorySql } from "./sqlite.js";
+
+const LIMITS = { maxPushBytes: 128 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+
+const CHANGES = {
+  "README.md": "read me\n",
+  "src/a.ts": "a\n",
+  "src/deep/b.ts": "b\n",
+  "bin/run": { mode: "100755" as const, content: "#!/bin/sh\n" },
+  "bin/link": { mode: "120000" as const, content: "run" },
+};
+
+async function exported(files: AsyncGenerator<ExportedFile>): Promise<[string, string, string][]> {
+  const out: [string, string, string][] = [];
+
+  for await (const f of files) out.push([f.path, f.mode, Buffer.from(f.bytes).toString()]);
+
+  return out;
+}
+
+describe("readMany", () => {
+  it("reads each path as read does, in the order asked: a missing path, a directory and a path below a file are null", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: CHANGES, message: "m" });
+
+    const paths = ["src/deep/b.ts", "README.md", "missing", "src", "README.md/x", "bin/link", "src//a.ts"];
+
+    assert.deepEqual((await repo.readMany("main", paths)).map(text), ["b\n", "read me\n", null, null, null, "run", "a\n"]);
+  });
+
+  it("reads every path at the one commit the ref named when it began, though a commit lands while it reads", async () => {
+    const sql = memorySql();
+    const first = await (await newRepo(sql)).commit({ changes: { "a.txt": "a1\n", "b.txt": "b1\n" }, message: "one" });
+    const blobOfB = (await (await newRepo(sql)).stat(first.commit, "b.txt"))?.oid ?? "";
+    const paused = gated(sql, (_, params) => params.some((p: SqlValue) => String(p).includes(blobOfB)));
+    const repo = new Repository(paused.sql, { limits: LIMITS });
+
+    const reading = repo.readMany("main", ["a.txt", "b.txt"]);
+
+    await paused.reached;
+    await repo.commit({ expect: first.commit, changes: { "a.txt": "a2\n", "b.txt": "b2\n" }, message: "two" });
+    paused.release();
+
+    assert.deepEqual({ read: (await reading).map(text), now: (await repo.readMany("main", ["a.txt", "b.txt"])).map(text) }, { read: ["a1\n", "b1\n"], now: ["a2\n", "b2\n"] });
+  });
+
+  it("reads each tree on the paths once: 50 files in one directory four deep read each of its four trees once", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const names = Array.from({ length: 50 }, (_, i) => `a/b/c/d/f${i}`);
+
+    await repo.commit({ changes: Object.fromEntries(names.map((n) => [n, `${n}\n`])), message: "m" });
+
+    const trees = await Promise.all(["a", "a/b", "a/b/c", "a/b/c/d"].map(async (p) => (await repo.stat("main", p))?.oid ?? ""));
+    const reads = new Map<string, number>();
+
+    const asked: Sql = {
+      execute: <R extends Row>(q: string, ...params: SqlValue[]) => {
+        for (const t of trees) if (params.some((p) => String(p).includes(t))) reads.set(t, (reads.get(t) ?? 0) + 1);
+
+        return sql.execute<R>(q, ...params);
+      },
+      transaction: (fn) => sql.transaction(fn),
+    };
+
+    const counting = new Repository(asked, { limits: LIMITS });
+
+    const bodies = await counting.readMany("main", names);
+
+    assert.deepEqual({ files: bodies.map(text), reads: trees.map((t) => reads.get(t) ?? 0) }, { files: names.map((n) => `${n}\n`), reads: [1, 1, 1, 1] });
+  });
+
+  it("is charged as one read: three files of 30 MiB read one at a time, but not together, past read's 64 MiB", async () => {
+    const repo = new Repository(memorySql(), { limits: LIMITS });
+    const big = (n: number) => Buffer.alloc(30 << 20, n);
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit({ changes: { x: big(1), y: big(2), z: big(3) }, message: "big" });
+
+    const one = await repo.readMany("main", ["x"]);
+
+    await assert.rejects(repo.readMany("main", ["x", "y", "z"]), LimitError);
+    assert.deepEqual(one.map((b) => b?.length), [30 << 20]);
+  });
+});
+
+describe("exportFiles", () => {
+  it("yields every file under a directory with its mode and bytes, as git ls-tree and cat-file have them, and no directory", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: CHANGES, message: "m" });
+
+    const git = await copiedIntoGit(repo);
+
+    try {
+      const fromGit = git.run("ls-tree", "-r", "--format=%(objectmode) %(path)", "main").split("\n").map((line): [string, string, string] => {
+        const [mode = "", path = ""] = line.split(" ");
+
+        return [path, mode, git.run("cat-file", "blob", `main:${path}`)];
+      });
+
+      assert.deepEqual(new Set(await exported(await repo.exportFiles("main"))), new Set(fromGit.map(([p, m, b]) => [p, m, p === "bin/link" ? b : `${b}\n`])));
+      assert.deepEqual(await exported(await repo.exportFiles("main", "src")), [["src/a.ts", "100644", "a\n"], ["src/deep/b.ts", "100644", "b\n"]]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("charges each file as a read of its own: three files of 30 MiB export together", async () => {
+    const repo = new Repository(memorySql(), { limits: LIMITS });
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit({ changes: { x: Buffer.alloc(30 << 20, 1), y: Buffer.alloc(30 << 20, 2), z: Buffer.alloc(30 << 20, 3) }, message: "big" });
+
+    const sizes: [string, number][] = [];
+
+    for await (const f of await repo.exportFiles("main")) sizes.push([f.path, f.bytes.length]);
+
+    assert.deepEqual(sizes, [["x", 30 << 20], ["y", 30 << 20], ["z", 30 << 20]]);
+  });
+
+  it("holds its share of the lock until read to the end, closed, or left unread past the idle limit: a gc defers until then", async () => {
+    const repo = new Repository(memorySql(), { limits: LIMITS, streamIdleMs: 50 });
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit({ changes: CHANGES, message: "m" });
+
+    const gcOutcome = async () => ("deferred" in (await repo.gc(10)) ? "deferred" : "ran");
+    const read = await repo.exportFiles("main");
+    const open = [await gcOutcome()];
+
+    await exported(read);
+    open.push(await gcOutcome());
+
+    const closed = await repo.exportFiles("main");
+
+    await closed.next();
+    open.push(await gcOutcome());
+    await closed.return(undefined);
+    open.push(await gcOutcome());
+
+    const left = await repo.exportFiles("main");
+
+    open.push(await gcOutcome());
+    await new Promise((r) => setTimeout(r, 120));
+    open.push(await gcOutcome());
+    await assert.rejects(left.next(), /the files were not read for 0.05 s; the export was aborted/);
+
+    assert.deepEqual(open, ["deferred", "ran", "deferred", "ran", "deferred", "ran"]);
+  });
+});

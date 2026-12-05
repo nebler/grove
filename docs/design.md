@@ -133,7 +133,7 @@ dead and gc copies its live entries into a new pack (step 7), so a secret pushed
 stays on disk inside its pack until then. `Repository`
 holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
 method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
-goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
+goes unread for 30 s, and so does a file API export (`exportFiles`) until its files are. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
 nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
 
 Each public method acquires the lock once. If a method holding a share tried to acquire another
@@ -168,6 +168,8 @@ then collects the branch" (`reads.test.ts`).
 "gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed"
 and "a fetch whose pack nobody reads is aborted after its idle limit and frees its share"
 (`gc.test.ts`).
+"holds its share of the lock until read to the end, closed, or left unread past the idle limit"
+(`exportFiles`, `bulk-reads.test.ts`).
 For well-formed trees, gc keeps what `git rev-list --objects --all` lists and deletes what
 `git fsck --unreachable` finds. For legacy gitlinks, GC and the file API's `read` skip the
 exact mode `160000`. GC keeps blobs that `read` serves under other spellings, including

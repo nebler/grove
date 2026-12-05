@@ -10,7 +10,7 @@ export type { FileMode } from "./staged.js";
 
 export type { Change, CommitInfo } from "./history.js";
 
-export { type PathStat } from "./files.js";
+export { type ExportedFile, type PathStat } from "./files.js";
 
 export { type Access, type GitHttpResult, gitHttp } from "./git-http.js";
 

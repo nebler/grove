@@ -4,7 +4,7 @@ import { type CommitInput, type CommitOptions, type Committed, FitsTierOne, Over
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
-import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
+import { type ExportedFile, type PathStat, exportedFiles, filePaths, listDir, peel, peelMany, readFile, readFiles, resolve, statPath } from "./files.js";
 import { type ObjectType, type TreeEntry, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
@@ -226,6 +226,36 @@ export class Repository {
     checkPath(path);
 
     return copied(await this.#request(readMeter(), (d) => readFile(d, ref, path)));
+  }
+
+  async readMany(ref: string, paths: string[]): Promise<(Uint8Array | null)[]> {
+    checkRef(ref);
+
+    const meter = readMeter();
+
+    for (const path of paths) {
+      meter.charge("items", 1);
+      checkPath(path);
+    }
+
+    return (await this.#request(meter, (d) => readFiles(d, ref, paths))).map(copied);
+  }
+
+  async exportFiles(ref: string, dir = ""): Promise<AsyncGenerator<ExportedFile>> {
+    checkRef(ref);
+    checkPath(dir);
+
+    const release = await this.#lock.share();
+
+    try {
+      const walk = new Db(this.#sql, callMeter(), this.#cache);
+      const files = exportedFiles(walk, ref, dir, () => walk.metered(readMeter()));
+
+      return releaseOnStreamEndOrIdle(files, release, this.#idleMs, `the files were not read for ${this.#idleMs / 1000} s; the export was aborted`);
+    } catch (e) {
+      release();
+      throw e;
+    }
   }
 
   async stat(ref: string, path: string): Promise<PathStat | null> {
