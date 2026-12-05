@@ -3,7 +3,7 @@ import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmis
 import { type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
-import { BusyError, InputError, ReadOnlyError } from "./errors.js";
+import { BusyError, ConflictError, InputError, ReadOnlyError } from "./errors.js";
 import { type ExportedFile, type PathStat, exportedFiles, filePaths, listDir, peel, peelMany, readFile, readFiles, resolve, statPath } from "./files.js";
 import { type ObjectType, type TreeEntry, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
@@ -75,10 +75,12 @@ function wholeNumber(n: number, what: string, min: number, max: number): number 
   return n;
 }
 
+const HEADS = "refs/heads/";
+
 function branchRef(branch: string): string {
   const ref = fullRef(branch);
 
-  if (!ref.startsWith("refs/heads/") || !validRefName(ref)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
+  if (!ref.startsWith(HEADS) || !validRefName(ref)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
 
   return ref;
 }
@@ -205,6 +207,33 @@ export class Repository {
     } finally {
       admit?.();
     }
+  }
+
+  async branches(): Promise<Map<string, string>> {
+    const heads = [...(await this.refs())].filter(([name]) => name.startsWith(HEADS));
+
+    return new Map(heads.map(([name, oid]) => [name.slice(HEADS.length), oid]));
+  }
+
+  createBranch(name: string, at: string): Promise<RefChange> {
+    return this.#moveBranch(name, null, at);
+  }
+
+  deleteBranch(name: string, expect: string): Promise<RefChange> {
+    return this.#moveBranch(name, expect, null);
+  }
+
+  async #moveBranch(name: string, expect: string | null, to: string | null): Promise<RefChange> {
+    const ref = branchRef(name);
+    const [result] = (await this.updateRefs([{ name: ref, expect, to }])).results;
+
+    if (result?.ok) return result.change;
+
+    const current = (await this.refs()).get(ref) ?? null;
+
+    if (current !== expect) throw new ConflictError(ref, expect, current);
+
+    throw new InputError(`${ref}: ${result?.reason ?? "not applied"}`);
   }
 
   async seal(opts: SealOptions): Promise<void> {

@@ -48,6 +48,8 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 | files | `readBlob(oid)`, `readTree(oid)`, `typeOf(oid)` | Objects by id. |
 | refs | `refs()` | Every ref and the id it points at. |
 | refs | `resolve(ref)` | The id a ref names, through any annotated tags, or `null`: a commit for a branch, any object for a tag. Given an id, it returns it only if it is a commit. |
+| refs | `branches()` | Every branch by its short name (`main`, not `refs/heads/main`) and the commit it points at. |
+| refs | `createBranch(name, at)`, `deleteBranch(name, expect)` | Create a branch at a commit id where there is none, or delete one whose tip is still `expect`; each returns its ref change. A branch that is not where the call expects it throws `ConflictError`; anything else `updateRefs` would refuse throws `InputError` with its reason. A name is short (`main`) or a full `refs/heads/` ref, as `commit`'s `branch` is. |
 | refs | `updateRefs(moves)` | Creates, moves and deletes refs. Each move names where the ref must be now (`expect`) and lands or is refused on its own. |
 | refs | `validRefName`, `fullRef` | Functions: is a name a valid ref; `main` to `refs/heads/main`. |
 | history | `log(ref, { limit?, offset? })` | Commits along first parents, newest first: 20 by default, at most 1,000. |
@@ -88,7 +90,7 @@ Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved)
 - **Each call's default budget** ([`src/meter.ts`](src/meter.ts); every figure and its reason in [`src/limits.ts`](src/limits.ts) and [docs/design.md](../../docs/design.md#limits)). `refs`, `peel`, `have`, `send` and `receive` take a caller's meter in its place, and `peelMany` requires one.
   - `read`, `readMany`, `readBlob`, `readTree` and `readCommit`: 64 MiB read and inflated, and 262,144 items. `read` charges the commit and every tree on the path as well as the file, so the most a file can be is 64 MiB less what that commit and those trees take; a larger file can be committed but not read back. `readMany` charges its whole call so (each path an item, each tree once, each file), so it reads at most 64 MiB of files together.
   - `exportFiles`: its walk of the trees 1 GiB and 262,144 items (tree entries), and each file a read of its own of 64 MiB, so an export has no total of its own and holds one file at a time.
-  - `commit`, `updateRefs`, `refs`, `resolve`, `stat`, `list`, `filePaths`, `log`, `hasFirstParent`, `diff`, `typeOf` and `peel`: 1 GiB and 262,144 items (tree entries, commits, ids). `log` returns at most 1,000 commits whose text comes to at most 64 MiB of characters.
+  - `commit`, `updateRefs`, `branches`, `createBranch`, `deleteBranch`, `refs`, `resolve`, `stat`, `list`, `filePaths`, `log`, `hasFirstParent`, `diff`, `typeOf` and `peel`: 1 GiB and 262,144 items (tree entries, commits, ids). `log` returns at most 1,000 commits whose text comes to at most 64 MiB of characters.
   - Every ref move (`commit`, `updateRefs`, `receive`, `unbundle`) checks what it points at with at most 64 MiB of walk state.
   - A push (`receive`, `unbundle`): 1 GiB and 262,144 items, and at most 256 MiB of delta bases held at once.
   - A fetch (`send`, `have`, `bundle`): 4 GiB, 1,048,576 items, 256 MiB of commits and tags searched, 64 MiB of walk state and 256 MiB for choosing what to send. A negotiation through `gitHttp` is at most 8 MiB, and `have` looks at its first 256 distinct ids.

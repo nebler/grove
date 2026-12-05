@@ -72,8 +72,11 @@ whole commit whose parent is that refused one: refused too".
 
 **2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
 none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). Each
-move of a call lands or is refused on its own; deletions go first. *Tests:* "creates, moves and
-deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes race on one branch".
+move of a call lands or is refused on its own; deletions go first. `createBranch` and `deleteBranch`
+are one move each through `updateRefs`. *Tests:* "creates, moves and deletes branches by
+compare-and-set" (`repository.test.ts`); "are compare-and-set: a create where the branch is, or a
+delete whose expected tip moved, is a conflict" (`branches.test.ts`); e2e "two pushes race on one
+branch".
 
 A host that keeps rows of its own beside a repository (an actor's state, an index of what each
 commit holds) can make them land with a commit or not at all: `commit`'s `alongside` is a function
