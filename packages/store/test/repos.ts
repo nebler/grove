@@ -208,3 +208,14 @@ export async function smallPushes(git: Git, repo: Repository, count: number) {
     had = tip;
   }
 }
+
+export async function copiedIntoGit(repo: Repository): Promise<Git> {
+  const refs = await repo.refs();
+  const { pack } = await fetchInto(repo, [...new Set(refs.values())]);
+  const git = new Git();
+
+  git.bytes(pack, "index-pack", "--strict", "--stdin");
+  git.bytes(Buffer.from([...refs].map(([name, oid]) => `update ${name} ${oid}\n`).join("")), "update-ref", "--stdin");
+
+  return git;
+}

@@ -11,12 +11,17 @@ import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
 import type { Lent } from "./sql.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
-import { type Content, DIRECTORY_BYTES, type Staged, type StagedFile, directoriesOf, newStateOf } from "./staged.js";
+import { type Content, DIRECTORY_BYTES, type Staged, type StagedFile, type StagedTime, directoriesOf, newStateOf } from "./staged.js";
 import { editTree, objectsMade, writeTree } from "./trees.js";
 
 export interface Person {
   name: string;
   email: string;
+}
+
+export interface CommitTime {
+  seconds: number;
+  offset?: number;
 }
 
 export interface CommitInput {
@@ -25,6 +30,8 @@ export interface CommitInput {
   changes: Record<string, Uint8Array | string | null>;
   message: string;
   author?: Person;
+  committer?: Person;
+  time?: CommitTime;
 }
 
 export interface Committed {
@@ -38,16 +45,28 @@ export interface CommitOptions {
 
 const GROVE: Person = { name: "grove", email: "grove@localhost" };
 
-function signature(who: Person, at: Date): string {
-  return `${who.name} <${who.email}> ${Math.floor(at.getTime() / 1000)} +0000`;
+const MAX_OFFSET_MINUTES = 99 * 60 + 59;
+
+const twoDigits = (n: number) => String(n).padStart(2, "0");
+
+function zone(offset: number): string {
+  const minutes = Math.abs(offset);
+
+  return `${offset < 0 ? "-" : "+"}${twoDigits(Math.floor(minutes / 60))}${twoDigits(minutes % 60)}`;
 }
+
+function signature(who: Person, at: StagedTime): string {
+  return `${who.name} <${who.email}> ${at.seconds} ${zone(at.offset)}`;
+}
+
+const now = (): StagedTime => ({ seconds: Math.floor(Date.now() / 1000), offset: 0 });
 
 const plain = (s: string) => !/[<>\n\0]/.test(s);
 
 const bytesOf = (s: string | Uint8Array, max: number) => (s instanceof Uint8Array || s.length > max ? s.length : Buffer.byteLength(s));
 
-function chargeAuthorAndCommitter(author: Person, charge: (value: string) => void): void {
-  for (const signer of [author, author]) {
+function chargeAuthorAndCommitter(author: Person, committer: Person, charge: (value: string) => void): void {
+  for (const signer of [author, committer]) {
     charge(signer.name);
     charge(signer.email);
   }
@@ -92,10 +111,28 @@ export interface CommitSize {
 const SIGNATURE_BYTES = 26;
 const COMMIT_LINES_BYTES = 115;
 
-function commitAtMost(c: Staged): number {
-  const who = c.author ?? GROVE;
+const signerOf = (c: Staged) => ({ author: c.author ?? GROVE, committer: c.committer ?? c.author ?? GROVE });
 
-  return COMMIT_LINES_BYTES + 2 * (Buffer.byteLength(who.name) + Buffer.byteLength(who.email) + SIGNATURE_BYTES) + Buffer.byteLength(c.message);
+const signatureAtMost = (who: Person) => Buffer.byteLength(who.name) + Buffer.byteLength(who.email) + SIGNATURE_BYTES;
+
+function commitAtMost(c: Staged): number {
+  const { author, committer } = signerOf(c);
+
+  return COMMIT_LINES_BYTES + signatureAtMost(author) + signatureAtMost(committer) + Buffer.byteLength(c.message);
+}
+
+function checkPerson(who: Person | undefined, what: string): void {
+  if (who && !(plain(who.name) && plain(who.email))) throw new InputError(`${what}'s name and email can't hold <, >, a newline or NUL`);
+}
+
+function checkTime(at: StagedTime | undefined): void {
+  if (at === undefined) return;
+
+  if (!Number.isSafeInteger(at.seconds) || at.seconds < 0) throw new InputError("a commit's time is a whole number of seconds since 1970, from 0 to 2^53 - 1");
+
+  if (!Number.isSafeInteger(at.offset) || Math.abs(at.offset) > MAX_OFFSET_MINUTES) {
+    throw new InputError(`a commit's time zone offset is a whole number of minutes from -${MAX_OFFSET_MINUTES} to ${MAX_OFFSET_MINUTES}, four digits of hours and minutes`);
+  }
 }
 
 const sizeOf = (content: Content | null, max: number) => (content === null ? 0 : "text" in content ? bytesOf(content.text, max) : content.length);
@@ -117,11 +154,12 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
 
   const holdText = (s: string) => hold(bytesOf(s, limits.maxPushBytes - declared));
 
-  if (c.author) chargeAuthorAndCommitter(c.author, holdText);
+  if (c.author || c.committer) chargeAuthorAndCommitter(signerOf(c).author, signerOf(c).committer, holdText);
 
   holdText(c.message);
-
-  if (c.author && !(plain(c.author.name) && plain(c.author.email))) throw new InputError("an author's name and email can't hold <, >, a newline or NUL");
+  checkPerson(c.author, "an author");
+  checkPerson(c.committer, "a committer");
+  checkTime(c.time);
 
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
@@ -172,14 +210,14 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
 
   if (made.size + 1 > maxObjects) throw new LimitError(`the commit makes ${made.size + 1} objects, over the limit of ${maxObjects} objects of a push`);
 
-  const who = c.author ?? GROVE;
-  const at = new Date();
+  const { author, committer } = signerOf(c);
+  const at = c.time ?? now();
 
   const commit: Commit = {
     tree,
     parents: current ? [current] : [],
-    author: signature(who, at),
-    committer: signature(who, at),
+    author: signature(author, at),
+    committer: signature(committer, at),
     message: c.message.endsWith("\n") ? c.message : `${c.message}\n`,
   };
 

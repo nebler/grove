@@ -37,7 +37,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 
 | Group | Call | What it does |
 |---|---|---|
-| files | `commit({ branch?, expect?, changes, message, author? })` | Writes `changes` (path to text, bytes, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` it lands only if the branch's tip is still that commit id (`null`: only if the branch does not exist yet); otherwise it throws `ConflictError`. Without `expect` it lands on whatever the tip is when its transaction runs, so it can build on, and overwrite, a commit its caller never saw. Returns the commit id and the ref change. |
+| files | `commit({ branch?, expect?, changes, message, author?, committer?, time? })` | Writes `changes` (path to text, bytes, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` it lands only if the branch's tip is still that commit id (`null`: only if the branch does not exist yet); otherwise it throws `ConflictError`. Without `expect` it lands on whatever the tip is when its transaction runs, so it can build on, and overwrite, a commit its caller never saw. Returns the commit id and the ref change. |
 | files | `commit(input, { alongside })` | The same commit, with the host's own statements in its transaction: `alongside(sql, { commit, moved })` runs after the ref moved and before the transaction ends, on that transaction's `Sql`. If it throws, nothing of the commit lands; if the commit is refused, it never runs. It must use the `sql` it is given and call nothing of the repository's. |
 | files | `read(ref, path)` | The file's bytes, or `null` if there is no file there. |
 | files | `stat(ref, path)` | `{ mode, oid, size }` of a file or directory, or `null`. |
@@ -91,7 +91,7 @@ Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved)
   - A fetch (`send`, `have`, `bundle`): 4 GiB, 1,048,576 items, 256 MiB of commits and tags searched, 64 MiB of walk state and 256 MiB for choosing what to send. A negotiation through `gitHttp` is at most 8 MiB, and `have` looks at its first 256 distinct ids.
   - `gc` and `seal` hold at most 256 MiB of walk state and 256 MiB of pending changes. `init`, `migrate`, `settings`, `needsGc`, `metrics` and `clear` are not metered.
 - **Paths and names.** A path and a ref name are at most 4,096 bytes. A path that `commit` writes has no empty, `.` or `..` part, no NUL, and no part git would take for `.git`. A read splits its path at `/`, ignores empty parts, and looks each part up by name, so `a//b` reads `a/b`.
-- A commit's author is also its committer, its time is the time of the call in whole seconds, UTC, and the default author is `grove <grove@localhost>`.
+- A commit's committer is its author unless `committer` is given, and the default author is `grove <grove@localhost>`. A name or an email cannot hold `<`, `>`, a newline or NUL. Its time, for both, is the time of the call in whole seconds, UTC, unless `time: { seconds, offset? }` is given: whole seconds from 0 to 2^53 − 1 since 1970 and whole minutes east of UTC from −5999 to 5999 (`+9959`), so the same input on the same tip makes the same commit id.
 - gc frees pages inside the database; the file does not shrink until the host runs SQLite's `VACUUM`.
 - Every limit and its reason: [docs/design.md](../../docs/design.md#limits). Measurements of the store used as a workspace: [docs/perf.md](../../docs/perf.md).
 

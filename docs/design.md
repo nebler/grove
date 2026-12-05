@@ -620,8 +620,13 @@ It refuses lone UTF-16 surrogates in lookup keys because SQLite would replace th
 and could match a different name. A diff charges every visit to a tree, even when it reuses
 cached entries. The same subtree can appear at many paths.
 
-A file API commit uses its author as committer too, so validation charges the supplied identity
-twice. To detect overlapping changes regardless of property order, validation sorts with path
+A file API commit's committer is its author unless the caller names one, and validation charges
+both identities, the author's twice when it is both. Its time is the call's, in UTC, unless the caller
+sets one: seconds from 0 to 2^53 − 1 (git fsck refuses a negative date) and an offset in whole minutes
+of at most 99:59 either way, the most four digits of hours and minutes hold (fsck refuses a zone of
+other than four). A name or an email with `<`, `>`, a newline or NUL is refused, as fsck refuses the
+ident it would make; one time serves author and committer, so the same input makes the same commit id
+in any repository with the same tip. To detect overlapping changes regardless of property order, validation sorts with path
 separators treated as NUL. The bytes for `-` and `.` otherwise sort before `/` and can separate
 parents from their children. JavaScript enumerates integer-like keys first. A write below a deletion would make the result
 depend on the order of the changes.

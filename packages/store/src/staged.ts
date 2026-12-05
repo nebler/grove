@@ -10,11 +10,18 @@ export interface StagedFile {
   content: Content | null;
 }
 
+export interface StagedTime {
+  seconds: number;
+  offset: number;
+}
+
 export interface Staged {
   branch: string | undefined;
   expect: string | null | undefined;
   message: string;
   author: Person | undefined;
+  committer: Person | undefined;
+  time: StagedTime | undefined;
   files: StagedFile[];
 }
 
@@ -64,14 +71,30 @@ function optionalText(value: unknown, what: string): string | undefined {
 
 const field = (o: object, name: string): unknown => Reflect.get(o, name);
 
-function stagedPerson(who: unknown): Person | undefined {
+function stagedPerson(who: unknown, what: string): Person | undefined {
   if (who === undefined) return undefined;
 
-  if (typeof who !== "object" || who === null) throw new InputError("an author has a name and an email");
+  if (typeof who !== "object" || who === null) throw new InputError(`${what} has a name and an email`);
 
   const [name, email] = [field(who, "name"), field(who, "email")];
 
-  return { name: text(name, "an author's name"), email: text(email, "an author's email") };
+  return { name: text(name, `${what}'s name`), email: text(email, `${what}'s email`) };
+}
+
+function numberOf(value: unknown, what: string): number {
+  if (typeof value !== "number") throw new InputError(`${what} is a number`);
+
+  return value;
+}
+
+function stagedTime(time: unknown): StagedTime | undefined {
+  if (time === undefined) return undefined;
+
+  if (typeof time !== "object" || time === null) throw new InputError("a commit's time has seconds and an offset");
+
+  const [seconds, offset] = [field(time, "seconds"), field(time, "offset")];
+
+  return { seconds: numberOf(seconds, "a commit's seconds"), offset: offset === undefined ? 0 : numberOf(offset, "a commit's time zone offset") };
 }
 
 function stagedExpect(expect: unknown): string | null | undefined {
@@ -147,13 +170,15 @@ function ownValue(changes: object, path: string): unknown {
 
 export function staged(listing: Listing): Staged {
   const { input, changes } = listing;
-  const [branch, expect, message, author] = ["branch", "expect", "message", "author"].map((name) => field(input, name));
+  const [branch, expect, message, author, committer, time] = ["branch", "expect", "message", "author", "committer", "time"].map((name) => field(input, name));
 
   return {
     branch: optionalText(branch, "a branch"),
     expect: stagedExpect(expect),
     message: text(message, "a commit's message"),
-    author: stagedPerson(author),
+    author: stagedPerson(author, "an author"),
+    committer: stagedPerson(committer, "a committer"),
+    time: stagedTime(time),
     files: listing.keys.map((path) => ({ path, content: stagedContent(path, ownValue(changes, path)) })),
   };
 }
