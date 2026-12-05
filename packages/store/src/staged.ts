@@ -5,9 +5,12 @@ import { InputError } from "./errors.js";
 
 export type Content = { text: string } | { bytes: Uint8Array; length: number };
 
+export type FileMode = "100644" | "100755" | "120000";
+
 export interface StagedFile {
   path: string;
   content: Content | null;
+  mode: FileMode | undefined;
 }
 
 export interface StagedTime {
@@ -57,6 +60,24 @@ function stagedContent(path: string, value: unknown): Content | null {
   const length = byteLengthOf(value);
 
   return { bytes: new OwnUint8Array(buffer, byteOffsetOf(value), length), length };
+}
+
+function stagedMode(path: string, mode: unknown): FileMode {
+  if (mode === "100644" || mode === "100755" || mode === "120000") return mode;
+
+  throw new InputError(`${named(path)}: a file's mode is "100644" (a file), "100755" (an executable) or "120000" (a symbolic link)`);
+}
+
+const withMode = (value: unknown): value is object => typeof value === "object" && value !== null && !ArrayBuffer.isView(value);
+
+function stagedFile(path: string, value: unknown): StagedFile {
+  if (!withMode(value)) return { path, content: stagedContent(path, value), mode: undefined };
+
+  const [mode, content] = [field(value, "mode"), field(value, "content")];
+
+  if (content === null) throw new InputError(`${named(path)}: a file with a mode has content; null deletes a path`);
+
+  return { path, mode: stagedMode(path, mode), content: stagedContent(path, content) };
 }
 
 function text(value: unknown, what: string): string {
@@ -179,6 +200,6 @@ export function staged(listing: Listing): Staged {
     author: stagedPerson(author, "an author"),
     committer: stagedPerson(committer, "a committer"),
     time: stagedTime(time),
-    files: listing.keys.map((path) => ({ path, content: stagedContent(path, ownValue(changes, path)) })),
+    files: listing.keys.map((path) => stagedFile(path, ownValue(changes, path))),
   };
 }

@@ -11,7 +11,7 @@ import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
 import type { Lent } from "./sql.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
-import { type Content, DIRECTORY_BYTES, type Staged, type StagedFile, type StagedTime, directoriesOf, newStateOf } from "./staged.js";
+import { type Content, DIRECTORY_BYTES, type FileMode, type Staged, type StagedFile, type StagedTime, directoriesOf, newStateOf } from "./staged.js";
 import { editTree, objectsMade, writeTree } from "./trees.js";
 
 export interface Person {
@@ -24,10 +24,15 @@ export interface CommitTime {
   offset?: number;
 }
 
+export interface FileChange {
+  mode: FileMode;
+  content: Uint8Array | string;
+}
+
 export interface CommitInput {
   branch?: string;
   expect?: string | null;
-  changes: Record<string, Uint8Array | string | null>;
+  changes: Record<string, Uint8Array | string | FileChange | null>;
   message: string;
   author?: Person;
   committer?: Person;
@@ -204,7 +209,7 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
   edit.charge("bytes", pathsBytes(c.files));
   checkWritesDoNotOverlapChanges(c.files);
 
-  const changes = c.files.map(({ path, content }): [PathKey, Content | null] => [keyOf(path), content]);
+  const changes = c.files.map(({ path, content, mode }): [PathKey, Content | null, FileMode | undefined] => [keyOf(path), content, mode]);
   const edited = await editTree(reads, root, changes, edit);
   const { tree, made } = objectsMade(edited, max, edit);
 

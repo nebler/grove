@@ -1,4 +1,4 @@
-import { type Change, type CommitInfo, type CommitInput, ConflictError, LimitError, type RefChange, type RefMove, type RefResult } from "grove-store";
+import { type Change, type CommitInfo, type CommitInput, ConflictError, type FileMode, LimitError, type RefChange, type RefMove, type RefResult } from "grove-store";
 import type { Host, ReleaseRepository, Watch } from "grove-releases";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
@@ -67,16 +67,25 @@ async function unwrapStoreError<T>(pendingAction: Promise<T>): Promise<T> {
   }
 }
 
-function encodeWireCommit(commit: CommitInput): WireCommit {
+export function encodeWireCommit(commit: CommitInput): WireCommit {
   const textEntries: [string, string | null][] = [];
   const base64Entries: [string, string][] = [];
+  const modeEntries: [string, FileMode][] = [];
 
-  for (const [path, content] of Object.entries(commit.changes)) {
+  const put = (path: string, content: string | Uint8Array | null) => {
     if (content instanceof Uint8Array) base64Entries.push([path, Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString("base64")]);
     else textEntries.push([path, content]);
+  };
+
+  for (const [path, change] of Object.entries(commit.changes)) {
+    if (change instanceof Uint8Array || !(change instanceof Object)) put(path, change);
+    else {
+      modeEntries.push([path, change.mode]);
+      put(path, change.content);
+    }
   }
 
-  return { ...commit, changes: Object.fromEntries(textEntries), bytes: Object.fromEntries(base64Entries) };
+  return { ...commit, changes: Object.fromEntries(textEntries), bytes: Object.fromEntries(base64Entries), modes: Object.fromEntries(modeEntries) };
 }
 
 function actorReleaseRepository(handle: AppHandle): ReleaseRepository {

@@ -37,7 +37,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 
 | Group | Call | What it does |
 |---|---|---|
-| files | `commit({ branch?, expect?, changes, message, author?, committer?, time? })` | Writes `changes` (path to text, bytes, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` it lands only if the branch's tip is still that commit id (`null`: only if the branch does not exist yet); otherwise it throws `ConflictError`. Without `expect` it lands on whatever the tip is when its transaction runs, so it can build on, and overwrite, a commit its caller never saw. Returns the commit id and the ref change. |
+| files | `commit({ branch?, expect?, changes, message, author?, committer?, time? })` | Writes `changes` (path to text, bytes, `{ mode, content }`, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` it lands only if the branch's tip is still that commit id (`null`: only if the branch does not exist yet); otherwise it throws `ConflictError`. Without `expect` it lands on whatever the tip is when its transaction runs, so it can build on, and overwrite, a commit its caller never saw. Returns the commit id and the ref change. |
 | files | `commit(input, { alongside })` | The same commit, with the host's own statements in its transaction: `alongside(sql, { commit, moved })` runs after the ref moved and before the transaction ends, on that transaction's `Sql`. If it throws, nothing of the commit lands; if the commit is refused, it never runs. It must use the `sql` it is given and call nothing of the repository's. |
 | files | `read(ref, path)` | The file's bytes, or `null` if there is no file there. |
 | files | `stat(ref, path)` | `{ mode, oid, size }` of a file or directory, or `null`. |
@@ -100,4 +100,5 @@ Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved)
 - No merge. A branch moves only to a commit made on top of where it is, or to a commit a caller names.
 - No import from a remote URL. Data comes in by a push, a bundle or `commit`.
 - No shallow clone or fetch.
+- No submodules from `commit`: a change's `mode` is `100644` (a file), `100755` (an executable) or `120000` (a symbolic link, whose content is its target). A change without one keeps an executable executable and writes anything else, a link among them, as `100644`. The store does not look at where a link points; a link named as git takes `.gitmodules` or `.gitattributes` is refused, as a push of one is.
 - No line-by-line diff, and no deltas of its own: a fetch sends again the deltas a push brought, and sends everything else whole.

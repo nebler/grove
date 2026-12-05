@@ -620,6 +620,12 @@ It refuses lone UTF-16 surrogates in lookup keys because SQLite would replace th
 and could match a different name. A diff charges every visit to a tree, even when it reuses
 cached entries. The same subtree can appear at many paths.
 
+A file API change may set its file's mode: `100644`, `100755` or `120000`, a symbolic link whose
+content is its target; one without keeps an executable executable and writes anything else as
+`100644`, so writing text over a link makes a file. The check every ref move runs (invariant 1)
+judges a link as it judges one pushed: one named as git takes `.gitmodules` is refused as git fsck
+--strict refuses it, and one named as `.gitattributes` too, where git only notes it (Known limits).
+
 A file API commit's committer is its author unless the caller names one, and validation charges
 both identities, the author's twice when it is both. Its time is the call's, in UTC, unless the caller
 sets one: seconds from 0 to 2^53 − 1 (git fsck refuses a negative date) and an offset in whole minutes

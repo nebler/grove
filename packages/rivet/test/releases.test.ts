@@ -3,8 +3,8 @@ import { describe, it } from "node:test";
 import { LocalWatch, Releases } from "grove-releases";
 import { BusyError, ConflictError } from "grove-store";
 import { RivetError, UserError } from "rivetkit";
-import { runStoreAction } from "../src/app.js";
-import { type AppActors, RivetHost, RivetWatch } from "../src/releases.js";
+import { decodeWireCommit, runStoreAction } from "../src/app.js";
+import { type AppActors, RivetHost, RivetWatch, encodeWireCommit } from "../src/releases.js";
 import type { BranchMoved } from "../src/upkeep.js";
 
 type Status = "idle" | "connecting" | "connected" | "disconnected";
@@ -284,6 +284,18 @@ describe("RivetWatch", () => {
 });
 
 describe("app actor store error boundary", () => {
+  it("a commit's text, bytes, modes and deletions cross the app actor's wire as they were given", () => {
+    const changes = {
+      "a.txt": "a\n",
+      "b.bin": Buffer.from([1, 2]),
+      "run.sh": { mode: "100755" as const, content: "#!/bin/sh\n" },
+      link: { mode: "120000" as const, content: Buffer.from("a.txt") },
+      gone: null,
+    };
+
+    assert.deepEqual(decodeWireCommit(JSON.parse(JSON.stringify(encodeWireCommit({ message: "m", changes })))), { message: "m", changes });
+  });
+
   it("a BusyError crosses the actor boundary as busy, not limit, and unwraps back to BusyError", async () => {
     await assert.rejects(
       runStoreAction(async () => {

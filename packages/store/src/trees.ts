@@ -7,7 +7,7 @@ import { KeptMap, meterBudget } from "./kept.js";
 import type { Meter } from "./meter.js";
 import { type PathKey, treeEntries } from "./files.js";
 import type { ObjectBatch } from "./storage.js";
-import { type Content, byteLengthOf } from "./staged.js";
+import { type Content, type FileMode, byteLengthOf } from "./staged.js";
 
 const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 4 * name.length;
 
@@ -65,7 +65,7 @@ function bytesOf(c: Content): Uint8Array {
   return c.bytes;
 }
 
-async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, edit: Meter) {
+async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, given: FileMode | undefined, edit: Meter) {
   const parts = path.split("/");
   const name = parts.pop() ?? path;
   let dir = root;
@@ -86,16 +86,16 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
   }
 
   const was = dir.entries.get(name);
-  const mode = !isDir(was) && was?.mode === "100755" ? "100755" : "100644";
+  const mode = given ?? (!isDir(was) && was?.mode === "100755" ? "100755" : "100644");
 
   if (content === null) dir.entries.drop(name);
   else place(dir, name, { mode, name: Buffer.from(name, "latin1"), oid: hashObject("blob", bytesOf(content)), content });
 }
 
-export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], edit: Meter): Promise<Dir> {
+export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null, FileMode | undefined][], edit: Meter): Promise<Dir> {
   const dir = await openDir(d, root, edit);
 
-  for (const [path, content] of changes) await applyChange(d, dir, path, content, edit);
+  for (const [path, content, mode] of changes) await applyChange(d, dir, path, content, mode, edit);
 
   return dir;
 }

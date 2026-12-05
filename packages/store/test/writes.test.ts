@@ -436,7 +436,7 @@ describe("writes", () => {
     const statements: string[] = [];
     const d = dbOf(spied(sql, (q) => void statements.push(q)));
 
-    await assert.rejects(editTree(d, root, [["d/y", { text: "new" }]], meterOf({ bytes: 0 })), LimitError);
+    await assert.rejects(editTree(d, root, [["d/y", { text: "new" }, undefined]], meterOf({ bytes: 0 })), LimitError);
     assert.deepEqual(statements, []);
   });
 

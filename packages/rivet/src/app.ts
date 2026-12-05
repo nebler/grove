@@ -1,5 +1,5 @@
 import {
-  type Admission, BusyError, type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
+  type Admission, BusyError, type CommitInput, type FileMode, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
 } from "grove-store";
 import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
@@ -33,13 +33,21 @@ export async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
 export interface WireCommit extends Omit<CommitInput, "changes"> {
   changes: Record<string, string | null>;
   bytes: Record<string, string>;
+  modes?: Record<string, FileMode>;
 }
 
-function decodeWireCommit(wire: WireCommit): CommitInput {
-  const { bytes, ...commit } = wire;
+export function decodeWireCommit(wire: WireCommit): CommitInput {
+  const { bytes, modes, ...commit } = wire;
   const binaryEntries = Object.entries(bytes).map(([path, base64]): [string, Uint8Array] => [path, Buffer.from(base64, "base64")]);
+  const contents: [string, string | Uint8Array | null][] = [...Object.entries(wire.changes), ...binaryEntries];
 
-  return { ...commit, changes: Object.fromEntries([...Object.entries(wire.changes), ...binaryEntries]) };
+  const withModes = contents.map(([path, content]) => {
+    const mode = modes === undefined || !Object.hasOwn(modes, path) ? undefined : modes[path];
+
+    return [path, mode === undefined || content === null ? content : { mode, content }];
+  });
+
+  return { ...commit, changes: Object.fromEntries(withModes) };
 }
 
 interface Vars {

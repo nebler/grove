@@ -4,7 +4,9 @@ export type { GcOutcome, RepositoryOptions } from "./repository.js";
 
 export type { Metrics, Settings } from "./storage.js";
 
-export type { CommitInput, CommitOptions, Committed, Person } from "./commit.js";
+export type { CommitInput, CommitOptions, CommitTime, Committed, FileChange, Person } from "./commit.js";
+
+export type { FileMode } from "./staged.js";
 
 export type { Change, CommitInfo } from "./history.js";
 

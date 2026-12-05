@@ -11,7 +11,7 @@ import { Git } from "./oracle.js";
 import { memorySql, spied } from "./sqlite.js";
 import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
 
-const filesOf = (changes: Record<string, string | null>): StagedFile[] => Object.entries(changes).map(([path, text]) => ({ path, content: text === null ? null : { text } }));
+const filesOf = (changes: Record<string, string | null>): StagedFile[] => Object.entries(changes).map(([path, text]) => ({ path, content: text === null ? null : { text }, mode: undefined }));
 
 describe("Repository: files", () => {
   it("accepts branch names and refuses other full refs for init and commit", async () => {
