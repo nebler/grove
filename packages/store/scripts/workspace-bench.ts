@@ -10,8 +10,8 @@ import { Repository } from "../src/repository.js";
 import { fetchMeter } from "../src/meter.js";
 import type { Limits } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
+import { FILES, below, firstTree, pathOf, smallChange, smallFile } from "./workspace-data.js";
 
-const FILES = 10_000;
 const COMMITS = 1_000;
 const FIRST_TREE_RUNS = 3;
 const SAMPLES = 50;
@@ -27,53 +27,6 @@ const started = performance.now();
 const rows: string[][] = [];
 const open: SqliteFile[] = [];
 let changedPaths = 0;
-let seed = 1;
-
-function random(): number {
-  seed = (seed + 0x6d2b79f5) | 0;
-
-  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-
-  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
-}
-
-const below = (n: number) => Math.floor(random() * n);
-const WORDS = ["const", "return", "value", "items", "await", "function", "string", "length", "index", "export", "import", "result", "error", "count", "path", "=", "(", ")", "{", "}", ";", "if", "for", "of"];
-const POOL = Array.from({ length: 20_000 }, (_, i) => (i % 12 === 11 ? "\n" : `${WORDS[below(WORDS.length)]} `)).join("");
-
-function content(bytes: number, tag: string): string {
-  const head = `// ${tag} ${random()}\n`;
-  let body = "";
-
-  while (body.length < bytes) body += POOL.slice(below(POOL.length / 2));
-
-  return head + body.slice(0, Math.max(0, bytes - head.length));
-}
-
-const pathOf = (i: number) => `src/pkg${i % 50}/mod${Math.floor(i / 50) % 10}/file${i}.ts`;
-const sizeOf = (i: number) => (i === 0 ? 4 << 20 : i === 1 ? 3 << 20 : i % 33 === 0 ? 100 << 10 : 1024 + below(7 * 1024));
-const smallFile = () => pathOf(2 + below(FILES - 2));
-
-function firstTree() {
-  const changes: Record<string, string> = {};
-
-  for (let i = 0; i < FILES; i++) changes[pathOf(i)] = content(sizeOf(i), `file ${i}`);
-
-  return changes;
-}
-
-function smallChange(n: number) {
-  const changes: Record<string, string> = {};
-  const count = 1 + below(5);
-
-  for (let k = 0; k < count; k++) changes[smallFile()] = content(1024 + below(7 * 1024), `change ${n}`);
-
-  changedPaths += Object.keys(changes).length;
-
-  return changes;
-}
 
 async function ms<T>(fn: () => Promise<T>): Promise<number> {
   const t = performance.now();
@@ -222,6 +175,8 @@ async function bench() {
 
   for (let n = 1; n <= COMMITS; n++) {
     const changes = smallChange(n);
+
+    changedPaths += Object.keys(changes).length;
     const expect = tips.at(-1) ?? null;
 
     commitTimes.push(await ms(async () => tips.push((await repo.commit({ expect, message: `change ${n}`, changes })).commit)));
