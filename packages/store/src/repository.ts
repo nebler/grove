@@ -15,7 +15,7 @@ import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, bytesOf, receive, receiveBundle } from "./receive.js";
-import { type Change, type CommitInfo, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
+import { type Change, type CommitInfo, type LogOptions, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs, overBytes } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { commonCommits } from "./select.js";
@@ -378,13 +378,16 @@ export class Repository {
     });
   }
 
-  async log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
+  async log(ref: string, opts: LogOptions = {}): Promise<CommitInfo[]> {
     checkRef(ref);
 
     const limit = wholeNumber(opts.limit ?? 20, "limit", 1, MAX_LOG_COMMITS);
     const skip = wholeNumber(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
+    const after = opts.after;
 
-    return this.#request(callMeter(), (d) => log(d, ref, limit, skip));
+    if (after !== undefined) checkOid(after);
+
+    return this.#request(callMeter(), (d) => log(d, ref, limit, skip, after));
   }
 
   hasFirstParent(ref: string, oid: string, limit: number): Promise<boolean> {

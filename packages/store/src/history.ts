@@ -1,6 +1,6 @@
 import { READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
 import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
-import { LimitError } from "./errors.js";
+import { LimitError, NotFoundError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
 import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
@@ -12,6 +12,12 @@ export interface CommitInfo {
   author: string;
   committer: string;
   message: string;
+}
+
+export interface LogOptions {
+  limit?: number;
+  offset?: number;
+  after?: string;
 }
 
 export interface Change {
@@ -43,9 +49,17 @@ async function skipped(d: Db, from: string, most: number): Promise<{ at: string 
   return { at: c?.parents[0] ?? null, skipped: 1 };
 }
 
-export async function log(d: Db, ref: string, limit: number, skip: number): Promise<CommitInfo[]> {
+async function firstParentOf(d: Db, oid: string): Promise<string | null> {
+  const c = (await resolve(d, oid)) === oid ? await readCommitObject(d, oid) : null;
+
+  if (c === null) throw new NotFoundError(`no commit ${oid} to log after`);
+
+  return c.parents[0] ?? null;
+}
+
+export async function log(d: Db, ref: string, limit: number, skip: number, after?: string): Promise<CommitInfo[]> {
   const out: CommitInfo[] = [];
-  let at = await resolve(d, ref);
+  let at = after === undefined ? await resolve(d, ref) : await firstParentOf(d, after);
   let returnedCodeUnits = 0;
 
   for (let left = skip; at && left > 0; ) {

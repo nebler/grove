@@ -8,7 +8,7 @@ export type { CommitInput, CommitOptions, CommitTime, Committed, FileChange, Per
 
 export type { FileMode } from "./staged.js";
 
-export type { Change, CommitInfo } from "./history.js";
+export type { Change, CommitInfo, LogOptions } from "./history.js";
 
 export { type ExportedFile, type PathStat } from "./files.js";
 

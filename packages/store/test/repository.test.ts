@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { checkWritesDoNotOverlapChanges } from "../src/commit.js";
 import type { StagedFile } from "../src/staged.js";
-import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
+import { ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
@@ -437,6 +437,54 @@ describe("Repository: log", () => {
       assert.deepEqual(await logged(), expected);
       await sql.execute("DELETE FROM parents");
       assert.deepEqual(await logged(), expected);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("pages through after a cursor as git log --first-parent does, across merges and an octopus, and a commit that lands between pages shifts none of them", async () => {
+    const git = fastImported(40, 4);
+    const repo = await newRepo();
+
+    try {
+      await push(git, repo, ["main"]);
+
+      const pages: string[][] = [(await repo.log("main", { limit: 7 })).map((c) => c.oid)];
+      const tip = git.run("rev-parse", "main");
+
+      await repo.commit({ expect: tip, changes: { g: "landed between pages" }, message: "between" });
+
+      for (let after = pages.at(-1)?.at(-1); after !== undefined; after = pages.at(-1)?.at(-1)) {
+        const page = (await repo.log("main", { limit: 7, after })).map((c) => c.oid);
+
+        if (page.length === 0) break;
+
+        pages.push(page);
+      }
+
+      assert.deepEqual(pages.flat(), git.run("log", "--first-parent", "--format=%H", "main").split("\n"));
+      assert.deepEqual(pages.map((p) => p.length), [7, 7, 7, 7, 7, 5]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("an offset after a cursor skips from the cursor's first parent; a cursor that is no stored commit is not found, one that is no id is refused", async () => {
+    const git = fastImported(20, 4);
+    const repo = await newRepo();
+
+    try {
+      await push(git, repo, ["main"]);
+
+      const after = git.run("rev-parse", "main~5");
+      const tree = git.run("rev-parse", "main^{tree}");
+      const logged = (await repo.log("main", { after, offset: 2, limit: 3 })).map((c) => c.oid);
+
+      assert.deepEqual(logged, git.run("log", "--first-parent", "--skip=2", "-n", "3", "--format=%H", "main~6").split("\n"));
+      await assert.rejects(repo.log("main", { after: tree }), NotFoundError);
+      await assert.rejects(repo.log("main", { after: "f".repeat(40) }), NotFoundError);
+      await assert.rejects(repo.log("main", { after: "main" }), InputError);
+      assert.deepEqual(await repo.log("main", { after: git.run("rev-list", "--max-parents=0", "main") }), []);
     } finally {
       git.remove();
     }

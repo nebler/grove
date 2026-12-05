@@ -52,7 +52,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 | refs | `createBranch(name, at)`, `deleteBranch(name, expect)` | Create a branch at a commit id where there is none, or delete one whose tip is still `expect`; each returns its ref change. A branch that is not where the call expects it throws `ConflictError`; anything else `updateRefs` would refuse throws `InputError` with its reason. A name is short (`main`) or a full `refs/heads/` ref, as `commit`'s `branch` is. |
 | refs | `updateRefs(moves)` | Creates, moves and deletes refs. Each move names where the ref must be now (`expect`) and lands or is refused on its own. |
 | refs | `validRefName`, `fullRef` | Functions: is a name a valid ref; `main` to `refs/heads/main`. |
-| history | `log(ref, { limit?, offset? })` | Commits along first parents, newest first: 20 by default, at most 1,000. |
+| history | `log(ref, { limit?, offset?, after? })` | Commits along first parents, newest first: 20 by default, at most 1,000. `after`, a commit id from an earlier page, starts the page at that commit's first parent, so a commit that lands between pages shifts none of them; `ref` is then not read, and an `after` that is no stored commit throws `NotFoundError`. `offset` skips from wherever the page starts. |
 | history | `diff(from, to)` | Which paths were added, deleted or modified between two commits. It names paths; it does not compare lines. |
 | history | `readCommit(oid)`, `hasFirstParent(ref, oid, limit)` | A commit by id; whether a commit is on a ref's first-parent line within `limit` steps. |
 | git transport | `gitHttp(repo, request, access)` | Function: answers a git smart HTTP `Request` (clone, fetch, push) with `{ response, push? }`, the `Response` and, for a push, its result. |
@@ -64,7 +64,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 | upkeep | `metrics()`, `clear()` | Count objects and bytes; empty the repository for good. |
 | upkeep | `Admission`, `minBudget`, `worstCase` | A class and two functions: a memory budget shared by the repositories of one process. |
 
-Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved), `InputError` (a bad argument), `LimitError` and `BusyError` (over a limit, or the budget is full), `NotFoundError` (no commit at a ref `diff` was given), `ReadOnlyError`.
+Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved), `InputError` (a bad argument), `LimitError` and `BusyError` (over a limit, or the budget is full), `NotFoundError` (no commit at a ref `diff` was given, or at a `log` cursor), `ReadOnlyError`.
 
 ## What it guarantees
 
