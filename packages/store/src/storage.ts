@@ -57,12 +57,14 @@ export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type:
 export class ObjectBatch {
   readonly #tx: Tx;
   readonly #staged: PushedObjects | undefined;
+  readonly #storedAlready: ReadonlySet<string>;
   #rows: NewObject[] = [];
   #bytes = 0;
 
-  constructor(tx: Tx, staged?: PushedObjects) {
+  constructor(tx: Tx, staged?: PushedObjects, storedAlready: ReadonlySet<string> = new Set()) {
     this.#tx = tx;
     this.#staged = staged;
+    this.#storedAlready = storedAlready;
   }
 
   async put(type: ObjectType, data: Uint8Array, expected?: string): Promise<string> {
@@ -71,7 +73,7 @@ export class ObjectBatch {
 
     if (expected !== undefined && oid !== expected) throw new InputError(`a ${type}'s bytes changed while it was committed: the commit is refused`);
 
-    this.#staged?.add(oid, type, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    if (!this.#storedAlready.has(oid)) this.#staged?.add(oid, type, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
 
     if (this.#rows.length === OBJECT_INSERT_ROWS || (this.#rows.length && this.#bytes + z.length > PUSH_BATCH_BYTES)) await this.flush();
 

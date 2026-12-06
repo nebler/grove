@@ -58,7 +58,12 @@ so the walk reads none of them back and looks up in SQLite only the ids it inher
 the unchanged entries of the trees it wrote), each of which must still be stored with the type its
 entry names, and is walked into if it is still in quarantine (`test/committed.test.ts`: a commit over
 an inherited blob or tree that is missing, or of another type, or under a tree still in quarantine
-whose blob is missing, is refused, and one over a published tree whose blob is missing lands, as before). Every ref move goes through `moveRefs` (`refs.ts`):
+whose blob is missing, is refused, and one over a published tree whose blob is missing lands, as before).
+It hands over only the objects whose rows it inserted: since the insert skips an id already stored, the
+row SQLite keeps for such an id is not the commit's copy, so the commit asks, in one statement before it
+writes (`storedAlready`), which of its ids are stored loose or in a live pack, and the check looks those
+up like inherited ones (a stored row of another type, or a tree in quarantine whose blob is missing,
+under an id the commit makes refuses the commit). Every ref move goes through `moveRefs` (`refs.ts`):
 pushes, `updateRefs`, the file API's `commit`, a clone's refs and a seal. Reads by id see only
 objects out of quarantine. A fetch refuses a want that is in quarantine and sends what the want
 reaches; after a gc that crashed, that can include an object still in quarantine (Known limits).

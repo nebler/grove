@@ -566,6 +566,11 @@ export const STATEMENTS = {
   }),
   meta: fixed<{ v: string }, [k: string]>({ text: "SELECT v FROM meta WHERE k = ? LIMIT 2", limit: 2, params: (k) => [k], most: one, columns: { v: META_VALUE } }),
   putParents: write({ text: "INSERT OR IGNORE INTO parents (oid, parent) SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j", params: (rows: [string, string][]) => [rowsOf(rows, [ID, ID])] }),
+  storedAlready: fixed<{ oid: string }, [oids: string[]]>({
+    text: `SELECT j.value AS oid FROM json_each(?) j
+        WHERE EXISTS (SELECT 1 FROM objects o INDEXED BY objects_type WHERE o.oid = j.value) OR EXISTS (${IN_LIVE_PACK("j.value")}) LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (oids) => [ids(oids)], most: (oids) => oids.length, columns: { oid: ID },
+  }),
   quarantineNew: write({
     text: `INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)
         WHERE value NOT IN (SELECT oid FROM objects) AND NOT EXISTS (${IN_LIVE_PACK("value")})`,
