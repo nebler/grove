@@ -9,6 +9,90 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## The write path, made faster (2026-12-06, `16a43da`–`9ec966a`)
+
+Each figure is the median of one full `workspace-actor-bench.ts --warm-only` run (Rivet, then
+`--sqlite`), with minimum and maximum in parentheses, on the Hetzner VM and container setup of the
+section below (a fresh `scripts/dev.sh build`, container and data volume for each commit; every run
+held `/root/grove-bench.flock` and began below 0.5 one-minute load). `[n]` is the SQLite statement
+count of the `node:sqlite` run. First tree n=3, small commits n=1000, first commit on a fork n=5.
+Where a commit was run three times (A/B below), each run's median is listed.
+
+| Commit | First tree, Rivet / `node:sqlite` ms | Small commit, Rivet / `node:sqlite` ms | First commit on fork, Rivet / `node:sqlite` ms |
+|---|---|---|---|
+| `4e3c45b` before | 1,881 / 968 [173] | 33.1 (21.5–62.2) / 17.0 (10.5–30.2) [34] | 545 (499–679) / 19.3 [34] |
+| `16a43da` statement cache in the `node:sqlite` adapters | 1,789 / 965 [173] | 33.3 / 13.5 (8.2–22.7) [34] | 516 / 14.9 [34] |
+| `266c8dd` the edit reads its trees a level at a time | 1,915 / 983 [173] | 29.0 (20.4–53.4) / 13.0 [22] | 608 / 15.9 [22] |
+| `51682de` the check gets what the commit stored | 1,723 / 920 [142] | 25.2 (18.1–67.8) / 12.5 [17] | 499 / 15.2 [17] |
+| `b1a3a7b` covering `objects_type` lookup | 1,760 / 906 [142] | 26.9 / 13.3 [17] | 550 / 16.2 [17] |
+| `e890057` four statements fewer (3 runs) | 1,810, 1,731, 1,809 / 952, 966, 939 [138] | 25.0, 25.1, 24.6 / 13.9, 13.3, 13.2 [13] | 527, 399, 511 / 17.7, 17.3, 15.8 [13] |
+| `9ec966a` `needsGc` in one statement (2 runs) | 1,733, 1,787 / 936, 970 [138] | 25.0 (16.9–50.5), 24.6 (16.4–51.1) / 12.7, 12.8 [13] | 401 (362–572), 439 (395–541) / 17.4, 17.8 [13] |
+
+From before to `9ec966a`: a small commit is 25% faster on Rivet (33.1 to 24.8 ms) and on
+`node:sqlite` (17.0 to 12.8 ms, 34 statements to 13); the first commit on a fork is 23% faster on
+Rivet (545 to about 420 ms) and 9% on `node:sqlite`; a first tree is 6% faster on Rivet (1,881 to
+about 1,760 ms) and 2–3% on `node:sqlite`.
+
+- The statement cache matters only where a statement is prepared on each call: `node:sqlite` small
+  commits fell from 17.0 to 13.5 ms; RivetKit prepares its own statements, and its figures did not move.
+- Reading the edit's trees a level at a time took a five-file commit from 24 statements of tree reads
+  to 4, and Rivet's small commit from 33.3 to 29.0 ms.
+- Handing the check what the commit stored took a small commit's check from six lookups to one (its
+  parent and inherited entries), and the first tree's from 31 lookups to none, whose bodies it no
+  longer read back: Rivet 29.0 to 25.2 ms and 1,915 to 1,723 ms.
+- The covering index is a trade. A/B over three runs each of `e890057` against the same commit without
+  `b1a3a7b` (`240f73c`, not kept): the first commit on a fork took 527, 399 and 511 ms with the index
+  against 659, 489 and 658 without (about 22% less); a small commit took 25.0, 25.1 and 24.6 against
+  24.3, 24.0 and 24.3 ms on Rivet and 13.9, 13.3 and 13.2 against 12.5, 12.6 and 12.7 on `node:sqlite`
+  (0.7 and 0.9 ms more, for the second index each new object updates); a first tree 1,810, 1,731 and
+  1,809 against 1,741, 1,712 and 1,745 ms on Rivet. The index stays, since the fork's first write was
+  the case to fix; dropping `b1a3a7b` undoes the trade.
+- Four statements fewer in each commit took Rivet's small commit from 26.9 to about 24.9 ms.
+  `needsGc`, which Rivet runs after every write, went from five statements to one; its effect on the
+  small commit's median (24.9 to 24.8 ms) is inside the half millisecond the medians move from run to run.
+
+The unscaled `grove-store` benchmark (`pnpm --filter grove-store bench:workspace`, Node 24.22.0 on
+the host, one run each of `4e3c45b` and `9ec966a`): its 79.2 MiB first tree took 1,774 ms
+(1,665–1,979) and 1,758 ms (1,652–2,065), a commit of 1 to 5 files 7.90 ms (4.83–44) and 4.58 ms
+(2.46–15), the first commit on a file clone 11 ms (10–16) and 7.32 ms (5.41–9.44). Peak RSS after the
+first trees was 454 and 434 MiB. The database file at the end was 38.6 and 39.9 MiB, the index's
+3.4%. Its reads got faster too (a small file at the tip 1.00 to 0.77 ms), since its `sqliteFile` keeps
+prepared statements.
+
+**Where a fork's first commit goes.** A build that timed every statement in the actor (not kept)
+showed, before the index, the check's one lookup taking 436 ms of a 581 ms transaction: about 150
+inherited ids (the 50 entries of `src`, ten of each `pkg`, twenty of each `mod` on the changed paths,
+less what changed), each a cold page or two that RivetKit fetches from the parent, at 1.5 to 3.5 ms a
+page. Its first index made no difference, because the lookup's packed half asked the primary-key index
+whether each id was loose, touching as many cold pages again; with both halves on `objects_type` the
+lookup took 160–280 ms, while the object insert, which now updates a second index on cold pages, went
+from 36 to 50–100 ms. What remains is one page fetch for each inherited entry, which the check must
+look up (`test/committed.test.ts`), and the pages each new object's two index entries land on.
+
+**Tried and dropped.** Compressing through the core (the addon calling `grove-format`'s
+`zlib::deflate`, flate2's pure-Rust backend at level 2, `4ddc7bf`, not kept). On Hetzner, 10,000
+objects of the first tree took 307–363 ms through Node's `deflateSync` at level 1, 281 ms through a
+fresh miniz compressor per object at level 2 (259 ms reused; level 1: 202–224 ms fresh, 183 ms
+reused, output 7% larger) and 689–837 ms through Node's asynchronous `deflate` 64 at a time on its
+thread pool. In the store the first tree got slower with it: 1,832 ms on Rivet and 1,003 ms on
+`node:sqlite` against 1,760 and 906 for the commit before. On this Mac the addon took 280 ms where
+`deflateSync` took 245 ms over the same objects, whether it returned an external buffer or a copy. A
+compressor kept across calls would save the 22 ms a fresh one costs, not the difference.
+
+The profile's 32% for "zlib's synchronous wrapper" in the first tree is mostly deflate's own work: in
+the first-tree windows of `actor.cpuprofile`, compression was 1,447 ms inclusive across three trees,
+1,096 ms of it native (`writeSync`), about 480 ms a tree, of which roughly 120 ms is the wrapper's
+per-call cost for 10,000 small objects.
+
+**What RivetKit would have to change for more.** A fork's cold page costs 1.5–3.5 ms and engine CPU
+(5.9 CPU seconds for five fork-and-commit pairs in the earlier profile); fetching a fork's pages in
+batches, or prefetching an index's leaves, would cut the first commit on a fork, which SQLite cannot
+do through a VFS that reads one page at a time. On warm pages a statement costs 0.3 ms or more through
+the native bridge: in the timed build (`4ddc7bf`, 22 statements in a commit action, before the last
+two commits removed eight of them) statements took a median 11.4 ms of each action and the
+transaction 18.6 ms, of the client's 25 ms; a batch of statements in one call would save the bridge's
+per-statement cost.
+
 ## The store as an agent's workspace on Rivet (2026-12-06, `d06c93c`)
 
 `pnpm --filter grove-rivet bench:workspace` calls the repository and namespace actors through
