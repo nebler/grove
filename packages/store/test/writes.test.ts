@@ -14,7 +14,7 @@ import { OBJECT_INSERT_ROWS } from "../src/limits.js";
 import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
 import { ObjectBatch } from "../src/storage.js";
-import { editTree } from "../src/trees.js";
+import { type Dir, editTree } from "../src/trees.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -24,6 +24,11 @@ import { clonesWhole, dbOf, meterOf, newRepo, push, source, stored, text } from 
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
+
+interface Listed {
+  dir?: Dir;
+  name?: string;
+}
 
 function adler32(data: Buffer): Buffer {
   let [a, b] = [1, 0];
@@ -612,6 +617,41 @@ describe("writes", () => {
       const { commit } = await repo.commit({ changes: { a: "new", "a/file00000": null }, message: "replace" });
 
       assert.equal((await repo.readCommit(commit))?.tree, expected);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a commit over 128 directories sharing one tree id places each without comparing it with the others, and lands with git's tree", async () => {
+    const git = new Git();
+
+    try {
+      const made = (input: string, ...args: string[]) => git.bytes(Buffer.from(input), ...args).toString().trim();
+      const names = Array.from({ length: 128 }, (_, i) => `d${String(i).padStart(3, "0")}`);
+      const subOf = (content: string) => made(`100644 blob ${made(content, "hash-object", "-w", "--stdin")}\tf\n`, "mktree");
+      const rootOf = (sub: string) => made(names.map((name) => `040000 tree ${sub}\t${name}\n`).join(""), "mktree");
+      const tip = git.run("commit-tree", rootOf(subOf("before")), "-m", "before");
+      const repo = await newRepo();
+
+      assert.deepEqual((await repo.receive(git.pack([tip]), [{ name: "refs/heads/main", expect: null, to: tip }])).results.map((r) => r.ok), [true]);
+
+      let compared = 0;
+      const some = Array.prototype.some;
+
+      Array.prototype.some = function counted(this: Listed[], test: (value: Listed, index: number, array: Listed[]) => boolean) {
+        const places = this.length > 0 && Object.hasOwn(Object(this[0]), "dir") && Object.hasOwn(Object(this[0]), "name");
+
+        return some.call(this, (value: Listed, index: number, array: Listed[]) => {
+          compared += Number(places);
+
+          return test(value, index, array);
+        });
+      };
+
+      const committed = repo.commit({ changes: Object.fromEntries(names.map((name) => [`${name}/f`, "after"])), message: "after" });
+      const { commit } = await committed.finally(() => void (Array.prototype.some = some));
+
+      assert.deepEqual([compared, (await repo.readCommit(commit))?.tree], [0, rootOf(subOf("after"))]);
     } finally {
       git.remove();
     }

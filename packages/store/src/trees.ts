@@ -110,18 +110,21 @@ interface Walk {
 
 function unopenedOn(walks: Walk[]): Map<string, Unopened[]> {
   const unopened = new Map<string, Unopened[]>();
+  const placed = new Map<Dir, Set<PathKey>>();
 
   for (const { dir, names, depth } of walks) {
     const name = names[depth] ?? "";
     const e = dir.entries.get(name);
+    const seen = placed.get(dir) ?? new Set<PathKey>();
 
-    if (isDir(e) || e?.mode !== TREE_MODE) continue;
+    if (isDir(e) || e?.mode !== TREE_MODE || seen.has(name)) continue;
 
     const at = unopened.get(e.oid) ?? [];
 
-    if (!at.some((u) => u.dir === dir && u.name === name)) at.push({ dir, name });
-
+    at.push({ dir, name });
     unopened.set(e.oid, at);
+    seen.add(name);
+    placed.set(dir, seen);
   }
 
   return unopened;
