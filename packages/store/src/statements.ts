@@ -584,6 +584,11 @@ export const STATEMENTS = {
     params: (rows) => rows.flat(),
   }),
 
+  writable: fixed<{ k: string; v: string }, []>({
+    text: "SELECT k, v FROM meta WHERE k IN ('emptied', 'defaultBranch', 'readOnly') LIMIT 4",
+    limit: 4, params: none, most: () => 3, columns: { k: META_VALUE, v: META_VALUE },
+  }),
+
   checkCandidates: charged<CheckCandidateRow, [ids: string[], maxInline: number, own: number | null]>({
     text: `${CHECK_CANDIDATES} LIMIT ${READ_BATCH_IDS + 1}`,
     limit: READ_BATCH_IDS + 1, params: (ids, maxInline, own) => [Number(maxInline > 0), maxInline, JSON.stringify(ids), JSON.stringify(ids), own],

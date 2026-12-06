@@ -107,4 +107,16 @@ describe("a commit's check", () => {
 
     assert.deepEqual([indexes, opcodes.some((r) => r.opcode === "DeferredSeek")], [["objects_type", "sqlite_autoindex_quarantine_1", "objects_type", "located_oid", "sqlite_autoindex_quarantine_1"], true]);
   });
+
+  it("a commit of one file one directory down runs eleven statements: one for the settings, one for the branch, three to read its tip and trees, two to store, one to check, three to publish and move", async () => {
+    const { sql } = await based({ a: "1", "d/x": "2" });
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    const runs = (q: string, text: string) => (text.includes("{values}") ? flat(q).startsWith(flat(text.split("{values}")[0] ?? "")) : flat(q) === flat(text));
+    const nameOf = (q: string) => Object.entries(STATEMENTS).flatMap(([name, d]) => (runs(q, d.text) ? [name] : [])).join(" or ");
+    const ran: string[] = [];
+
+    await new Repository(spied(sql, (q) => void ran.push(nameOf(q)))).commit({ changes: { "d/y": "3" }, message: "one more" });
+
+    assert.deepEqual(ran, ["writable", "refByName", "commitPrefix", "candidates", "candidates", "quarantineNew", "putObjects", "checkCandidates", "putParents", "forgetQuarantine or publishIds", "setRef"]);
+  });
 });

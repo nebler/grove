@@ -267,7 +267,7 @@ export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const { oid, staged, kept } = await stored(tx, current, c, max, maxObjects, tier);
-  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], staged, rustChecks(checksOf(addon), undefined, tier.edit - kept));
+  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], staged, rustChecks(checksOf(addon), undefined, tier.edit - kept), new Map([[branch, current]]));
 
   if (result?.ok) {
     const committed = { commit: oid, moved: result.change };

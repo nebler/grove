@@ -118,7 +118,9 @@ export async function forgetClean(d: Tx) {
 }
 
 export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<number>) {
-  await d.sql.write("settleClean", orphaned, [...livened]);
+  const packs = [...livened];
+
+  if (orphaned || packs.length) await d.sql.write("settleClean", orphaned, packs);
 }
 
 export async function markCleanIfSo(d: Tx) {
@@ -170,6 +172,12 @@ export async function initSettings(d: Db, s: Settings) {
 
 export async function readSettings(d: Db): Promise<Settings> {
   return { defaultBranch: (await d.meta("defaultBranch")) ?? "main", readOnly: (await d.meta("readOnly")) === "1" };
+}
+
+export async function readWritable(d: Db): Promise<{ deleted: boolean; settings: Settings }> {
+  const rows = new Map((await d.sql.fixed("writable")).map((r) => [r.k, r.v]));
+
+  return { deleted: rows.has("emptied"), settings: { defaultBranch: rows.get("defaultBranch") ?? "main", readOnly: rows.get("readOnly") === "1" } };
 }
 
 export async function writeSettings(d: Tx, s: Partial<Settings>) {

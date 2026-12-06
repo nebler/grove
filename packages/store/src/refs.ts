@@ -55,7 +55,7 @@ async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: Pus
   return graph.check(storeOf(tx, pushed, unpublished), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
 }
 
-export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks): Promise<RefResult[]> {
+export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks, readInThisTransaction: ReadonlyMap<string, string | null> = new Map()): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
   const graph = newChecks();
   const checked: string[] = [];
@@ -64,7 +64,8 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
 
   await withHandle(() => graph.close(), async () => {
     for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
-      const current = await tx.ref(m.name);
+      const known = readInThisTransaction.get(m.name);
+      const current = known === undefined ? await tx.ref(m.name) : known;
       const r = await checkMove(tx, m, current, pushed, graph, unpublished);
 
       if (!r.ok) {

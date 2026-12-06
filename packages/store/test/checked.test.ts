@@ -200,7 +200,7 @@ describe("a push's check", () => {
 
       assert.deepEqual(told(r), ["refs/heads/main ok", "refs/tags/v1 ok"]);
       assert.deepEqual(r.quarantine, []);
-      assert.equal(r.reads.length, 14);
+      assert.equal(r.reads.length, 13);
       assert.ok(work > o.all.size, String(work));
     } finally {
       git.remove();
@@ -216,7 +216,7 @@ describe("a push's check", () => {
 
     const { r } = await checked(o, [branch("main", tip, old)]);
 
-    assert.deepEqual([told(r), r.quarantine, r.reads.length], [["refs/heads/main ok"], [], 5]);
+    assert.deepEqual([told(r), r.quarantine, r.reads.length], [["refs/heads/main ok"], [], 4]);
   });
 
   it("a missing object at each depth: a tree, a parent, a blob, a subtree two below, a tag's object", async () => {
@@ -234,7 +234,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/tree missing tree <id>", "refs/heads/parent missing commit <id>", "refs/heads/blob missing blob <id>", "refs/heads/deep missing blob <id>", "refs/tags/t missing commit <id>"]);
-    assert.equal(r.reads.length, 16);
+    assert.equal(r.reads.length, 15);
   });
 
   it("a wrong type, and an object git's fsck refuses", async () => {
@@ -244,7 +244,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/dir <id> is a blob, not a tree", "refs/heads/mode tree <id>: bad mode", "refs/heads/twice tree <id>: duplicate entry"]);
-    assert.equal(r.reads.length, 7);
+    assert.equal(r.reads.length, 6);
   });
 
   it("refuses non-blob special files for their type and caches no verdict", async () => {
@@ -257,9 +257,9 @@ describe("a push's check", () => {
   });
 
   for (const { order, reads } of [
-    { order: ["good", "bad", "good2"], reads: 12 },
-    { order: ["bad", "good", "good2"], reads: 12 },
-    { order: ["good2", "bad", "good"], reads: 11 },
+    { order: ["good", "bad", "good2"], reads: 11 },
+    { order: ["bad", "good", "good2"], reads: 11 },
+    { order: ["good2", "bad", "good"], reads: 10 },
   ]) {
     it(`several moves in one push, ${order.join(" then ")}: each judged on its own, on one graph`, async () => {
       const o = new Objects();
@@ -305,7 +305,7 @@ describe("a push's check", () => {
 
     assert.deepEqual(r.keeps, kept.map((row) => ["INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", ...row]));
     assert.deepEqual(r.special, [...kept, ...o.kept].toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))));
-    assert.equal(r.reads.length, 27);
+    assert.equal(r.reads.length, 26);
   });
 
   it("a push in two steps, its tree first and its .gitmodules after: nothing kept on the missing blob, and the second push reads it", async () => {
@@ -323,7 +323,7 @@ describe("a push's check", () => {
 
     const asks = first.reads.filter((s) => s[0].includes("FROM special") || s[0].startsWith("SELECT type, size") || modeStatements(first).includes(s));
 
-    assert.deepEqual([first.reads.length, asks.length], [4, 0]);
+    assert.deepEqual([first.reads.length, asks.length], [3, 0]);
 
     const pushed = new PushedObjects(Infinity);
 
@@ -333,7 +333,7 @@ describe("a push's check", () => {
     const second = await runOn(sql, pushed, moves, rustOf(work));
     const recorded = second.reads.filter(([q]) => q === FORGET || q === SET_META);
 
-    assert.equal(second.reads.length, 10);
+    assert.equal(second.reads.length, 9);
     assert.deepEqual(recorded, [[FORGET], [SET_META, BY, "rust"]]);
     assert.deepEqual(told(second), ["refs/heads/main blob <id>: disallowed submodule name"]);
   });
@@ -347,7 +347,7 @@ describe("a push's check", () => {
     const spent = `refs/heads/main the request inflates to over ${4000 / 2 ** 20} MiB`;
 
     assert.deepEqual(r.left, { bytes: 812, items: Infinity, reach: Infinity });
-    assert.equal(r.reads.length, 9);
+    assert.equal(r.reads.length, 8);
     assert.deepEqual([told(r), r.special], [[spent], []]);
   });
 
@@ -367,7 +367,7 @@ describe("a push's check", () => {
     const { r: whole } = await checked(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 9600 } });
 
     assert.deepEqual([r.left, partial.left, whole.left], [2, 125, 2675].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
-    assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [5, 7, 9]);
+    assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [4, 6, 8]);
     assert.deepEqual(told(whole), ["refs/heads/a ok", "refs/heads/b ok"]);
   });
 
@@ -380,7 +380,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", tip)], { most: 2000 });
 
     assert.deepEqual(told(r), ["refs/heads/main ok"]);
-    assert.equal(r.reads.length, 24);
+    assert.equal(r.reads.length, 23);
     assert.ok(r.reads.some(([q]) => q.includes("AS quarantined, 0 AS rank")), "some bodies were read back");
   });
 
@@ -390,7 +390,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", o.commit(o.tree(entries)))]);
 
     assert.deepEqual(told(r), ["refs/heads/main missing blob <id>"]);
-    assert.equal(r.reads.length, 6);
+    assert.equal(r.reads.length, 5);
     assert.equal(r.reads.filter(([q]) => q.includes("AS quarantined, 0 AS rank")).length, 3);
   });
 });
