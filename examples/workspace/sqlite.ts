@@ -9,6 +9,8 @@ export interface SqliteFile {
 const STATEMENTS_KEPT = 128;
 const KEPT_BOUND_BYTES = 16 << 10;
 
+const changesSchema = (query: string) => /^\s*(CREATE|ALTER|DROP)\b/i.test(query);
+
 const boundBytes = (params: SqlValue[]) => params.reduce((n: number, v) => n + (v instanceof Uint8Array ? v.length : String(v).length), 0);
 
 export function sqliteFile(path: string): SqliteFile {
@@ -31,8 +33,14 @@ export function sqliteFile(path: string): SqliteFile {
     return statement;
   };
 
-  // SAFETY: the store names the columns it selects, and node:sqlite returns values a Row holds.
-  const run = <R extends Row>(query: string, params: SqlValue[]) => prepared(query, params).all(...params) as R[];
+  const run = <R extends Row>(query: string, params: SqlValue[]) => {
+    // SAFETY: the store names the columns it selects, and node:sqlite returns values a Row holds.
+    const rows = prepared(query, params).all(...params) as R[];
+
+    if (changesSchema(query)) kept.clear();
+
+    return rows;
+  };
 
   const inTransaction: Sql = {
     execute: async (query, ...params) => run(query, params),
@@ -40,6 +48,8 @@ export function sqliteFile(path: string): SqliteFile {
   };
 
   const rollBack = () => {
+    kept.clear();
+
     try {
       db.exec("ROLLBACK");
     } catch (e) {

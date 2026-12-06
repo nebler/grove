@@ -77,6 +77,37 @@ async function blobBytesKeptAfterCommits(sql: Sql): Promise<number> {
   return kept.reduce((n, [, hex]) => n + (hex?.length ?? 0) / 2, 0);
 }
 
+async function preparedAroundSchemaChanges(sql: Sql): Promise<{ prepared: string[]; columns: string[][] }> {
+  const columns: string[][] = [];
+  const selectAll = async (s: Sql) => void columns.push(Object.keys((await s.execute("SELECT * FROM shape"))[0] ?? {}));
+
+  const prepared = await preparedWhile(async () => {
+    await sql.execute("CREATE TABLE shape (a INTEGER)");
+    await sql.execute("INSERT INTO shape VALUES (1)");
+    await selectAll(sql);
+    await sql.execute("ALTER TABLE shape ADD COLUMN b INTEGER DEFAULT 2");
+    await selectAll(sql);
+    await selectAll(sql);
+    await assert.rejects(sql.transaction(async (tx) => {
+      await tx.execute("ALTER TABLE shape ADD COLUMN c INTEGER DEFAULT 3");
+      await selectAll(tx);
+      throw new Error("undone");
+    }), /undone/);
+    await selectAll(sql);
+  });
+
+  return { prepared, columns };
+}
+
+const preparedAfterSchemaChanges = {
+  prepared: [
+    "CREATE TABLE shape (a INTEGER)", "INSERT INTO shape VALUES (1)", "SELECT * FROM shape",
+    "ALTER TABLE shape ADD COLUMN b INTEGER DEFAULT 2", "SELECT * FROM shape",
+    "ALTER TABLE shape ADD COLUMN c INTEGER DEFAULT 3", "SELECT * FROM shape", "SELECT * FROM shape",
+  ],
+  columns: [["a"], ["a", "b"], ["a", "b"], ["a", "b", "c"], ["a", "b"]],
+};
+
 const preparedOnce = ["SELECT 0 AS n", ...Array.from({ length: STATEMENTS_KEPT }, (_, i) => `SELECT ${i + 1} AS n`), "SELECT 0 AS n"];
 
 describe("the tests' SQLite", () => {
@@ -104,6 +135,10 @@ describe("the tests' SQLite", () => {
   it("keeps no statement that bound a file's bytes: after four commits of 1 to 4 files of 1 MiB and a collection, the statements it holds keep no blob", async () => {
     assert.equal(await blobBytesKeptAfterCommits(memorySql()), 0);
   });
+
+  it("prepares every statement again after one that changes the schema, and after a rollback, which can undo one: SELECT * sees the columns ALTER TABLE added and the rollback dropped", async () => {
+    assert.deepEqual(await preparedAroundSchemaChanges(memorySql()), preparedAfterSchemaChanges);
+  });
 });
 
 describe("the workspace example's SQLite file", () => {
@@ -124,6 +159,16 @@ describe("the workspace example's SQLite file", () => {
 
     try {
       assert.equal(await blobBytesKeptAfterCommits(file.sql), 0);
+    } finally {
+      file.close();
+    }
+  });
+
+  it("prepares every statement again after one that changes the schema, and after a rollback, which can undo one: SELECT * sees the columns ALTER TABLE added and the rollback dropped", async () => {
+    const file = sqliteFile(":memory:");
+
+    try {
+      assert.deepEqual(await preparedAroundSchemaChanges(file.sql), preparedAfterSchemaChanges);
     } finally {
       file.close();
     }
