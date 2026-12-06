@@ -1,4 +1,5 @@
 import { LimitError } from "../errors.js";
+import { MAX_REF_NAME_BYTES } from "../limits.js";
 import type { Meter } from "../meter.js";
 import { type Addon, addon, asBuffer, bytesLimit, rustCall, translated } from "./addon.js";
 import { ZERO } from "./objects.js";
@@ -159,7 +160,7 @@ export function readFetchV1(body: Buffer, meter: Meter): FetchV1 {
 }
 
 export function validRefName(name: string, deleting = false): boolean {
-  if (!name.isWellFormed()) return false;
+  if (name.length > MAX_REF_NAME_BYTES || !name.isWellFormed() || Buffer.byteLength(name) > MAX_REF_NAME_BYTES) return false;
 
   return rustCall(() => addon.validRefName(Buffer.from(name), deleting));
 }

@@ -90,6 +90,8 @@ function wholeNumber(n: number, what: string, min: number, max: number): number 
 const HEADS = "refs/heads/";
 
 function branchRef(branch: string): string {
+  checkRef(branch);
+
   const ref = fullRef(branch);
 
   if (!ref.startsWith(HEADS) || !validRefName(ref)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);

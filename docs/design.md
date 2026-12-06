@@ -772,7 +772,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | File API whole-object read (`READ_BYTES`) | 64 MiB, twice the largest file a commit writes (`MAX_FILE_BYTES`, 32 MiB, below the host's `maxFileBytes` if that is larger: a commit refuses a larger file, since it could not be read back), so that the trees on its path and its commit fit beside it while they come to under 32 MiB together |
 | Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation; the rest are ignored, which costs only a larger pack) |
 | Annotated tag chain depth (`MAX_TAG_CHAIN_DEPTH`) | 100 |
-| Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files) |
+| Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files), checked on a name's length and then its UTF-8 length before any of it is converted, and for a branch on its short name and again with `refs/heads/` before it ("refuse a name over 4,096 bytes", `branches.test.ts`) |
 | Fetch reach walk state (`WALK_BYTES`) | 64 MiB |
 | Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
 | Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |

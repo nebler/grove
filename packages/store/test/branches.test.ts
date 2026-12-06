@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { ConflictError, InputError } from "../src/errors.js";
 import { Repository } from "../src/repository.js";
 import { newRepo } from "./repos.js";
@@ -52,6 +52,25 @@ describe("branches by their short names", () => {
     paused.release();
 
     assert.deepEqual({ created: await creating, branches: await repo.branches() }, { created: `ConflictError: refs/heads/main moved: expected none, is ${a}`, branches: new Map() });
+  });
+
+  it("refuse a name over 4,096 bytes, and one that refs/heads/ takes over, before any of it is converted to UTF-8, and change nothing", async () => {
+    const repo = await newRepo();
+    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" });
+    const [x, y, z] = ["x".repeat(1 << 20), "y".repeat(4090), `refs/heads/${"z".repeat(1 << 20)}`];
+    const names: unknown[] = [x, `refs/heads/${x}`, y, `refs/heads/${y}`, z];
+    const from = mock.method(Buffer, "from");
+    const refused = [await kind(repo.createBranch(x, a)), await kind(repo.deleteBranch(y, a))];
+    const { results } = await repo.updateRefs([{ name: z, expect: null, to: a }]);
+    const converted = from.mock.calls.filter((c) => names.includes(c.arguments[0])).length;
+
+    from.mock.restore();
+    assert.deepEqual({ refused, moved: results.map((r) => (r.ok ? "moved" : r.reason)), converted, branches: await repo.branches() }, {
+      refused: [`InputError: ${"x".repeat(100)}…: a ref is at most 4096 bytes`, `InputError: not a branch name: ${"y".repeat(100)}`],
+      moved: ["invalid ref name"],
+      converted: 0,
+      branches: new Map([["main", a]]),
+    });
   });
 
   it("refuse what is no branch name, a target that is no commit, and a name that clashes with a branch as a directory, and change nothing", async () => {
