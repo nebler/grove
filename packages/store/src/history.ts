@@ -137,5 +137,5 @@ export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> 
 }
 
 export async function blobById(d: Db, oid: string): Promise<Buffer | null> {
-  return (await d.publishedObjectOfType(oid, "blob"))?.data ?? null;
+  return d.fileBytes(oid, true);
 }

@@ -156,10 +156,14 @@ async function entryAt(d: Db, ref: string, path: string): Promise<RawEntry | nul
 
 const isFile = (e: RawEntry) => e.mode !== TREE_MODE && e.mode !== SUBMODULE_MODE;
 
+async function fileBytes(d: Db, oid: string): Promise<Buffer> {
+  return (await d.fileBytes(oid, false)) ?? missing(oid);
+}
+
 export async function readFile(d: Db, ref: string, path: string): Promise<Uint8Array | null> {
   const e = await entryAt(d, ref, path);
 
-  return e && isFile(e) ? (await mustRead(d, e.oid)).data : null;
+  return e && isFile(e) ? fileBytes(d, e.oid) : null;
 }
 
 export async function statPath(d: Db, ref: string, path: string): Promise<PathStat | null> {
@@ -225,7 +229,7 @@ export interface ExportedFile {
 
 export async function* exportedFiles(d: Db, ref: string, dir: string, reader: () => Db): AsyncGenerator<ExportedFile> {
   for await (const { path, entry } of filesBelow(d, ref, dir)) {
-    if (isFile(entry)) yield { path, mode: entry.mode, bytes: Buffer.from((await mustRead(reader(), entry.oid)).data) };
+    if (isFile(entry)) yield { path, mode: entry.mode, bytes: await fileBytes(reader(), entry.oid) };
   }
 }
 
@@ -287,7 +291,7 @@ export async function readFiles(d: Db, ref: string, paths: string[]): Promise<(B
   for (const path of paths) {
     const e = found === null ? null : await entryIn(d, trees, found.commit.tree, path);
 
-    out.push(e && isFile(e) ? (await mustRead(d, e.oid)).data : null);
+    out.push(e && isFile(e) ? await fileBytes(d, e.oid) : null);
   }
 
   return out;

@@ -90,6 +90,18 @@ describe("readMany", () => {
     await assert.rejects(repo.readMany("main", ["x", "y", "z"]), LimitError);
     assert.deepEqual(one.map((b) => b?.length), [30 << 20]);
   });
+
+  it("returns independently editable bytes even for two paths to the same loose blob", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { a: Uint8Array.of(0, 128, 255), b: Uint8Array.of(0, 128, 255) }, message: "binary" });
+
+    const [a, b] = await repo.readMany("main", ["a", "b"]);
+
+    a?.fill(1);
+
+    assert.deepEqual([a, b, await repo.read("main", "a")], [Buffer.from([1, 1, 1]), Buffer.from([0, 128, 255]), Buffer.from([0, 128, 255])]);
+  });
 });
 
 describe("exportFiles", () => {

@@ -140,7 +140,7 @@ export class Db {
     }));
   }
 
-  async #body(oid: string, visible: Visible, published: boolean, type?: ObjectType): Promise<GitObject | null> {
+  async #body(oid: string, visible: Visible, published: boolean, type?: ObjectType, callerOwnsBytes = false): Promise<GitObject | null> {
     const most = this.#sqlBytes();
 
     const [loose] = type === undefined ? await this.sql.charged(this.meter, published ? "publishedLooseObject" : "looseObject", oid, most)
@@ -149,7 +149,9 @@ export class Db {
     if (loose) {
       if (loose.compressedHex === null) this.meter.charge("bytes", inflatedCost(loose));
 
-      return { type: loose.type, data: decompress(Buffer.from(loose.compressedHex ?? "", "hex"), loose.size) };
+      const chunkSize = callerOwnsBytes ? Math.max(64, loose.size + 1) : undefined;
+
+      return { type: loose.type, data: decompress(Buffer.from(loose.compressedHex ?? "", "hex"), loose.size, chunkSize) };
     }
 
     const [found] = await this.#candidates([oid], visible);
@@ -159,7 +161,7 @@ export class Db {
 
     const [data] = await this.#packs.resolve([{ packed, size: found.size }]);
 
-    return data ? { type: found.type, data } : null;
+    return data ? { type: found.type, data: callerOwnsBytes ? Buffer.from(data) : data } : null;
   }
 
   object(oid: string): Promise<GitObject | null> {
@@ -623,6 +625,12 @@ export class Db {
 
   publishedObjectOfType(oid: string, type: ObjectType): Promise<GitObject | null> {
     return this.#body(oid, "stored", true, type);
+  }
+
+  async fileBytes(oid: string, published: boolean): Promise<Buffer | null> {
+    const object = await this.#body(oid, "stored", published, published ? "blob" : undefined, true);
+
+    return object?.data ?? null;
   }
 }
 
