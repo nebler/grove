@@ -273,6 +273,13 @@ memory, refused before it is trusted".
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy`, `clean` (the clean clone, below), `forkedAt` (the highest pack id a fork inherited, gc step 7) |
 
+`objects` has a second index, `objects_type` on (oid, type), so the check finds an object it
+inherits, and its type, in an index page alone: its lookup (`checkCandidates`) reads the table's
+row, where the compressed body begins, only for an object in quarantine, whose body it walks
+(SQLite seeks the row lazily, `DeferredSeek`), and its packed half asks the same index whether an
+id is loose, so a loose id costs the pages of one index (`test/committed.test.ts`). On a fork every page is
+fetched from its parent the first time it is touched, so a page saved this way is a fetch saved.
+
 Queries return stored bodies and chunks as `hex(z)`. RivetKit 3.1.1 returns a BLOB as a
 JavaScript array of numbers: 32 MiB took 5.9 s that way and 0.22 s as hex (step 0 of the storage
 redesign, on the VPS).

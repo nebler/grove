@@ -57,7 +57,7 @@ describe("every statement the store runs is declared in statements.ts", () => {
     const sized = reads.flatMap(([name, d]) => (d.kind === "charged" && Object.keys(d.sized).length > 0 ? [name] : [])).sort();
 
     assert.deepEqual(sized, [
-      "candidates", "chunkSlices", "chunksBetween", "chunksBySeq", "commitPrefix", "looseBodies", "looseObject", "looseObjects", "looseToSend",
+      "candidates", "checkCandidates", "chunkSlices", "chunksBetween", "chunksBySeq", "commitPrefix", "looseBodies", "looseObject", "looseObjects", "looseToSend",
       "publishedLooseObject", "publishedTagPrefixes", "readBackChunks", "tagPrefixes",
     ]);
   });

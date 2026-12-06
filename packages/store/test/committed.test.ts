@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Repository } from "../src/repository.js";
+import { STATEMENTS } from "../src/statements.js";
 import type { Sql } from "../src/sql.js";
 import { newRepo } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
@@ -91,5 +92,19 @@ describe("a commit's check", () => {
     await sql.execute("DELETE FROM objects WHERE oid = ?", await oidOf(repo, "a", "x"));
 
     assert.equal(await refusal(sql, { c: "3" }), "landed");
+  });
+
+  it("finds an object's type in the objects_type index alone, and seeks its row only when it is in quarantine", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+
+    const nulls = Array<null>(5).fill(null);
+    const plan = await sql.execute<{ detail: string }>(`EXPLAIN QUERY PLAN ${STATEMENTS.checkCandidates.text}`, ...nulls);
+    const opcodes = await sql.execute<{ opcode: string }>(`EXPLAIN ${STATEMENTS.checkCandidates.text}`, ...nulls);
+
+    const indexes = plan.flatMap((r) => /USING (?:COVERING )?INDEX (\w+)/.exec(r.detail)?.slice(1) ?? []);
+
+    assert.deepEqual([indexes, opcodes.some((r) => r.opcode === "DeferredSeek")], [["objects_type", "sqlite_autoindex_quarantine_1", "objects_type", "located_oid", "sqlite_autoindex_quarantine_1"], true]);
   });
 });

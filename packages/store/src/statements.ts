@@ -117,6 +117,33 @@ const candidates = (types: string, inline: string) => `SELECT j.value AS oid, o.
       AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)${types.replace("type", "l.type")}
     GROUP BY j.value`;
 
+export type CheckCandidateRow = Omit<CandidateRow, "size" | "stored"> & { size: number | null; stored: number | null };
+
+const QUARANTINED_LOOSE = "q.oid IS NOT NULL";
+
+const CHECK_CANDIDATES = `SELECT j.value AS oid, o.type, CASE WHEN ${QUARANTINED_LOOSE} THEN o.size END AS size,
+    CASE WHEN ${QUARANTINED_LOOSE} THEN length(o.z) END AS stored, ${QUARANTINED_LOOSE} AS quarantined, 0 AS rank,
+    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base,
+    CASE WHEN ${QUARANTINED_LOOSE} AND ? AND o.type <> 'blob' AND length(o.z) <= ${INLINE_OBJECT_BYTES} AND max(length(o.z), o.size) <= ? THEN hex(o.z) END AS compressedHex,
+    NULL AS pick
+    FROM json_each(?) j JOIN objects o INDEXED BY objects_type ON o.oid = j.value LEFT JOIN quarantine q ON q.oid = j.value
+  UNION ALL
+  SELECT j.value, l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN j.value IN (SELECT oid FROM quarantine) ELSE 1 END,
+    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL,
+    ${OLDEST_LIVE_FIRST}
+    FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack
+    WHERE (p.state = 'live' OR p.state = 'dead' OR p.id = ?)
+      AND NOT EXISTS (SELECT 1 FROM objects o INDEXED BY objects_type WHERE o.oid = j.value)
+    GROUP BY j.value`;
+
+function inlineCheckCost(rows: CheckCandidateRow[]): number {
+  let n = 0;
+
+  for (const r of rows) if (r.compressedHex !== null) n += Math.max(r.stored ?? 0, r.size ?? 0);
+
+  return n;
+}
+
 const SMALL_WALK_BODY = `? AND o.type <> 'blob' AND length(o.z) <= ${INLINE_OBJECT_BYTES} AND max(length(o.z), o.size) <= ? AND (NOT ? OR j.value IN (SELECT oid FROM quarantine))`;
 
 const IN_LIVE_PACK = (oid: string) => `SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(${oid})`;
@@ -173,6 +200,8 @@ const SCHEMA = {
   locatedTable: `CREATE TABLE IF NOT EXISTS located (pack INTEGER NOT NULL, at INTEGER NOT NULL, oid BLOB NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL,
     len INTEGER NOT NULL, base_at INTEGER, base BLOB, PRIMARY KEY (pack, at)) WITHOUT ROWID`,
   locatedIndex: "CREATE INDEX IF NOT EXISTS located_oid ON located (oid)",
+
+  objectsTypeIndex: "CREATE INDEX IF NOT EXISTS objects_type ON objects (oid, type)",
 } as const;
 
 // SAFETY: Object.keys of a literal object lists exactly its keys.
@@ -553,6 +582,14 @@ export const STATEMENTS = {
         WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`,
     values: { tuple: "(?, ?, ?, ?)", widths: [ID, TYPE, NUMBER, Number.POSITIVE_INFINITY], most: OBJECT_INSERT_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
+  }),
+
+  checkCandidates: charged<CheckCandidateRow, [ids: string[], maxInline: number, own: number | null]>({
+    text: `${CHECK_CANDIDATES} LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (ids, maxInline, own) => [Number(maxInline > 0), maxInline, JSON.stringify(ids), JSON.stringify(ids), own],
+    most: (ids) => ids.length, columns: CANDIDATE_COLUMNS, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (ids, maxInline) => ({ bytes: maxInline * ids.length }),
+    used: inlineCheckCost,
   }),
 };
 
