@@ -285,22 +285,38 @@ export async function* exportedFiles(d: Db, tree: string, dir: string, reader: (
 
 type NamedEntries = Map<string, RawEntry>;
 
+export async function readTrees(d: Db, oids: string[], use: (oid: string, tree: Buffer) => void): Promise<void> {
+  for (const part of chunks(oids, READ_BATCH_IDS)) {
+    const found = await d.lookUp(part);
+    const read = new Set<string>();
+
+    for (const s of found) if (s.type !== "tree") throw new Error(`${s.oid} is a ${s.type}, not a tree`);
+
+    d.meter.reserve("bytes", found.reduce((n, s) => n + (s.z ? 0 : s.size), 0)).settle(0);
+
+    for await (const tree of d.bodies(found)) {
+      read.add(tree.oid);
+      use(tree.oid, tree.data);
+    }
+
+    for (const oid of part) if (!read.has(oid)) throw new MissingObject(`missing object ${oid}`);
+  }
+}
+
 export async function readTreeBatch(d: Db, oids: string[]): Promise<Map<string, NamedEntries>> {
   const trees = new Map<string, NamedEntries>();
 
-  for await (const body of d.bodies(await d.lookUp(oids))) {
+  await readTrees(d, oids, (oid, data) => {
     const entries: NamedEntries = new Map();
 
-    for (const e of chargedTreeEntries(d, body.oid, body)) {
+    for (const e of chargedTreeEntries(d, oid, { type: "tree", data })) {
       const name = e.name.toString("latin1");
 
       if (!entries.has(name)) entries.set(name, e);
     }
 
-    trees.set(body.oid, entries);
-  }
-
-  for (const oid of oids) if (!trees.has(oid)) missing(oid);
+    trees.set(oid, entries);
+  });
 
   return trees;
 }

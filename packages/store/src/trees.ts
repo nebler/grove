@@ -1,11 +1,11 @@
 import type { Db } from "./db.js";
-import { InputError, LimitError, MissingObject } from "./errors.js";
+import { InputError, LimitError } from "./errors.js";
 import { hashObject } from "./format/addon.js";
 import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, READ_BATCH_IDS, deflateBound } from "./limits.js";
 import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree, rawEntries } from "./format/objects.js";
 import { KeptMap, meterBudget } from "./kept.js";
 import type { Meter } from "./meter.js";
-import { type PathKey, readTreeBatch, treeEntries } from "./files.js";
+import { type PathKey, readTreeBatch, readTrees, treeEntries } from "./files.js";
 import { chunks } from "./sql.js";
 import type { ObjectBatch } from "./storage.js";
 import { type Content, type FileMode, byteLengthOf } from "./staged.js";
@@ -62,24 +62,6 @@ function chargedDirOf(d: Db, tree: Buffer, edit: Meter): Dir {
 interface Unopened {
   dir: Dir;
   name: PathKey;
-}
-
-async function readTrees(d: Db, oids: string[], use: (oid: string, tree: Buffer) => void): Promise<void> {
-  for (const part of chunks(oids, READ_BATCH_IDS)) {
-    const found = await d.lookUp(part);
-    const read = new Set<string>();
-
-    for (const s of found) if (s.type !== "tree") throw new Error(`${s.oid} is a ${s.type}, not a tree`);
-
-    d.meter.reserve("bytes", found.reduce((n, s) => n + (s.z ? 0 : s.size), 0)).settle(0);
-
-    for await (const tree of d.bodies(found)) {
-      read.add(tree.oid);
-      use(tree.oid, tree.data);
-    }
-
-    for (const oid of part) if (!read.has(oid)) throw new MissingObject(`missing object ${oid}`);
-  }
 }
 
 async function openRoot(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
