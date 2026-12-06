@@ -29,7 +29,7 @@ await ws.log("main");
 await ws.diff(first.commit, second.commit);
 ```
 
-`sqliteFile` is the 49-line adapter in [`examples/workspace/sqlite.ts`](../../examples/workspace/sqlite.ts). A test runs the example and checks its whole output (`test/workspace-example.test.ts`).
+`sqliteFile` is the 73-line adapter in [`examples/workspace/sqlite.ts`](../../examples/workspace/sqlite.ts); it keeps the 128 statements it prepared last, since preparing a statement on every call was a fifth of a small commit's time (docs/perf.md). A test runs the example and checks its whole output (`test/workspace-example.test.ts`).
 
 ## API
 
