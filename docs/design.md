@@ -373,6 +373,17 @@ in groups of up to 400, shares the parsed trees across the call, and returns fil
 `exportFiles` looks up siblings together and keeps Git's depth-first file order. It retains the
 stream's separate meter for each exported file.
 
+`exportFiles` and `filePaths` name each file by a path relative to the root, with `/` between its
+names and the directory asked for in its canonical spelling (empty parts dropped, as a read drops
+them), so no path starts with `/`; a stored tree passed git's checks, so no name is empty, `.`, `..`,
+`.git` or holds a `/`. A name may hold a `\`, which git does not take for a separator and Windows
+does: a host that writes to Windows refuses such a path itself. A name that is not UTF-8, which
+`git fsck --strict` accepts, has no string of its own (the bytes 0x80 and 0x81 both decode to
+U+FFFD), so the walk refuses it with `InputError` when it reaches it rather than yield a path that
+names another file or none; an export has then yielded the files before it. *Tests:* "yields paths
+relative to the directory's canonical spelling" and "refuses a tree holding a name that is not
+UTF-8" (`bulk-reads.test.ts`).
+
 The parents index gives a root commit a row with an empty parent, so an indexed root is
 distinguishable from a commit with no index row. The migration drops the old quarantine
 trigger after it fills the index. A start can check for that trigger in the schema without

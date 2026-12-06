@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { MAX_PATH_BYTES, MAX_TAG_CHAIN_DEPTH, READ_BATCH_IDS } from "./limits.js";
 import type { Db, GitObject, Sized } from "./db.js";
 import { InputError, MissingObject, NotFoundError } from "./errors.js";
@@ -180,12 +181,6 @@ export async function listDir(d: Db, ref: string, path: string): Promise<TreeEnt
   return e?.mode === TREE_MODE ? listTree(d, e.oid) : [];
 }
 
-async function entryReachableByDecodedName(d: Db, tree: string, entry: RawEntry, name: string): Promise<RawEntry | null> {
-  const decodedKey = Buffer.from(name);
-
-  return decodedKey.equals(entry.name) ? entry : entryNamed(d, tree, decodedKey);
-}
-
 function* treeEntryBatches(d: Db, entries: Iterable<RawEntry>): Generator<RawEntry[]> {
   let batch: RawEntry[] = [];
 
@@ -205,15 +200,19 @@ function childPath(prefix: string, name: string): string {
   return prefix ? `${prefix}/${name}` : name;
 }
 
+function nameOf(entry: RawEntry, prefix: string): string {
+  if (!isUtf8(entry.name)) throw new InputError(`${prefix || "the root"} holds a name that is not UTF-8 (hex ${entry.name.toString("hex")}), which no path can name`);
+
+  return entry.name.toString("utf8");
+}
+
+const canonicalDir = (dir: string) => dir.split("/").filter(Boolean).join("/");
+
 async function childTreeRows(d: Db, entries: RawEntry[], prefix: string): Promise<Map<string, Sized>> {
   const ids = new Set<string>();
 
   for (const entry of entries) {
-    if (entry.mode !== TREE_MODE) continue;
-
-    const name = entry.name.toString("utf8");
-
-    if (Buffer.from(name).equals(entry.name) && Buffer.byteLength(childPath(prefix, name)) <= MAX_PATH_BYTES) ids.add(entry.oid);
+    if (entry.mode === TREE_MODE && isUtf8(entry.name) && Buffer.byteLength(childPath(prefix, entry.name.toString("utf8"))) <= MAX_PATH_BYTES) ids.add(entry.oid);
   }
 
   return new Map(ids.size < 2 ? [] : (await d.lookUp([...ids])).map((row) => [row.oid, row]));
@@ -228,7 +227,8 @@ async function treeBody(d: Db, oid: string, row?: Sized): Promise<GitObject> {
 }
 
 async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
-  const root = await entryAt(d, ref, dir);
+  const top = canonicalDir(dir);
+  const root = await entryAt(d, ref, top);
 
   async function* visit(tree: string, prefix: string, row?: Sized): AsyncGenerator<{ path: string; entry: RawEntry }> {
     const entries = chargedTreeEntries(d, tree, await treeBody(d, tree, row));
@@ -237,8 +237,7 @@ async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ pa
       const children = await childTreeRows(d, batch, prefix);
 
       for (const entry of batch) {
-        const name = entry.name.toString("utf8");
-        const path = childPath(prefix, name);
+        const path = childPath(prefix, nameOf(entry, prefix));
 
         if (entry.mode !== TREE_MODE) {
           yield { path, entry };
@@ -247,19 +246,15 @@ async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ pa
 
         if (Buffer.byteLength(path) > MAX_PATH_BYTES) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 
-        const child = await entryReachableByDecodedName(d, tree, entry, name);
+        const prefetched = children.get(entry.oid);
 
-        if (child?.mode !== TREE_MODE) continue;
-
-        const prefetched = children.get(child.oid);
-
-        children.delete(child.oid);
-        yield* visit(child.oid, path, prefetched);
+        children.delete(entry.oid);
+        yield* visit(entry.oid, path, prefetched);
       }
     }
   }
 
-  if (root?.mode === TREE_MODE) yield* visit(root.oid, dir);
+  if (root?.mode === TREE_MODE) yield* visit(root.oid, top);
 }
 
 export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {

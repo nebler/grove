@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { LimitError } from "../src/errors.js";
+import { InputError, LimitError } from "../src/errors.js";
 import type { ExportedFile } from "../src/files.js";
 import { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
+import { Git } from "./oracle.js";
 import { copiedIntoGit, newRepo, text } from "./repos.js";
 import { gated, memorySql, spied } from "./sqlite.js";
 
@@ -16,6 +17,29 @@ const CHANGES = {
   "bin/run": { mode: "100755" as const, content: "#!/bin/sh\n" },
   "bin/link": { mode: "120000" as const, content: "run" },
 };
+
+async function pushedTree(repo: Repository, entries: [string, Buffer, string][]): Promise<string> {
+  const git = new Git();
+
+  try {
+    const listed = entries.map(([mode, name, content]) => {
+      const oid = git.bytes(Buffer.from(content), "hash-object", "-w", "--stdin").toString().trim();
+
+      return Buffer.concat([Buffer.from(`${mode} blob ${oid}\t`), name, Buffer.of(0)]);
+    });
+
+    const tree = git.bytes(Buffer.concat(listed), "mktree", "-z").toString().trim();
+    const commit = git.run("commit-tree", tree, "-m", "names");
+
+    git.run("update-ref", "refs/heads/main", commit);
+    git.run("fsck", "--full", "--strict", "--no-dangling");
+    await repo.receive(git.pack([commit]), [{ name: "refs/heads/main", expect: null, to: commit }]);
+
+    return commit;
+  } finally {
+    git.remove();
+  }
+}
 
 async function exported(files: AsyncGenerator<ExportedFile>): Promise<[string, string, string][]> {
   const out: [string, string, string][] = [];
@@ -146,6 +170,30 @@ describe("exportFiles", () => {
     } finally {
       git.remove();
     }
+  });
+
+  it("yields paths relative to the directory's canonical spelling: a leading, doubled or trailing slash names the same directory and no path starts with one", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: CHANGES, message: "m" });
+
+    const expected = [["src/a.ts", "100644", "a\n"], ["src/deep/b.ts", "100644", "b\n"]];
+
+    assert.deepEqual(
+      { slash: await exported(await repo.exportFiles("main", "/src")), doubled: await exported(await repo.exportFiles("main", "//src//")), paths: await repo.filePaths("main", "/src/") },
+      { slash: expected, doubled: expected, paths: ["src/a.ts", "src/deep/b.ts"] },
+    );
+  });
+
+  it("refuses a tree holding a name that is not UTF-8, which git fsck --strict accepts, rather than yield two names as one path", async () => {
+    const repo = await newRepo();
+
+    await pushedTree(repo, [["100644", Buffer.from("a"), "a\n"], ["100644", Buffer.of(0x80), "x\n"], ["100644", Buffer.of(0x81), "y\n"]]);
+
+    const refusal = (e: Error) => e instanceof InputError && e.message === "the root holds a name that is not UTF-8 (hex 80), which no path can name";
+
+    await assert.rejects(exported(await repo.exportFiles("main")), refusal);
+    await assert.rejects(repo.filePaths("main"), refusal);
   });
 
   it("charges each file as a read of its own: three files of 30 MiB export together", async () => {

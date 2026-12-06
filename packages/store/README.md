@@ -41,10 +41,10 @@ await ws.diff(first.commit, second.commit);
 | files | `commit(input, { alongside })` | The same commit, with the host's own statements in its transaction: `alongside(sql, { commit, moved })` runs after the ref moved and before the transaction ends, on that transaction's `Sql`. If it throws, nothing of the commit lands; if the commit is refused, it never runs. It must use the `sql` it is given and call nothing of the repository's. |
 | files | `read(ref, path)` | The file's bytes, or `null` if there is no file there. |
 | files | `readMany(ref, paths)` | Each path's bytes or `null`, in the order asked, all at the one commit `ref` names when the call begins; a tree on several paths is read once. |
-| files | `exportFiles(ref, dir?)` | Resolves to an async generator of `{ path, mode, bytes }` for every file under a directory (a gitlink has no bytes and is left out), to write a commit out to a disk. It holds a share of the repository's lock until it is read to the end, closed, or left unread for 30 s, so a gc waits for it. |
+| files | `exportFiles(ref, dir?)` | Resolves to an async generator of `{ path, mode, bytes }` for every file under a directory (a gitlink has no bytes and is left out), to write a commit out to a disk. Each path is relative to the root, with `/` between names and none at its start, whatever slashes `dir` has. A name that is not UTF-8, which git allows, has no path, so the export throws `InputError` when it reaches one, as `filePaths` does. It holds a share of the repository's lock until it is read to the end, closed, or left unread for 30 s, so a gc waits for it. |
 | files | `stat(ref, path)` | `{ mode, oid, size }` of a file or directory, or `null`. |
 | files | `list(ref, path)` | The entries of a directory (`""` is the root); `[]` if it is not one. |
-| files | `filePaths(ref, dir?)` | Every file path under a directory. |
+| files | `filePaths(ref, dir?)` | Every file path under a directory, spelt as `exportFiles` spells it. |
 | files | `readBlob(oid)`, `readTree(oid)`, `typeOf(oid)` | Objects by id. |
 | refs | `refs()` | Every ref and the id it points at. |
 | refs | `resolve(ref)` | The id a ref names, through any annotated tags, or `null`: a commit for a branch, any object for a tag. Given an id, it returns it only if it is a commit. |
