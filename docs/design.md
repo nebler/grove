@@ -905,7 +905,10 @@ tip's meter `P`:
   and itself both charged).
 - `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
   a level at a time on the meter `T`: one lookup for every tree at that depth on any of its paths
-  (a directory a change deletes is not read below), their stored sizes reserved together before any
+  (a directory an earlier change deletes or writes a file over is not read for the changes after it,
+  which find it gone or a file, as they would applied one by one: `test/writes.test.ts`, a file
+  written over a directory of 42,000 entries before a deletion below it lands within a 100 MiB
+  budget), their stored sizes reserved together before any
   body is read, and each directory charged to the edit before its tree is read into the edit's state
   (`test/writes.test.ts`: three files two directories deep take one statement for the root and one a level); then it writes, holding a batch under 8 MiB and the copy SQLite binds
   of it, and the one blob or commit being compressed, `c(o) = o + 2 × deflateBound(o)` (its bytes,

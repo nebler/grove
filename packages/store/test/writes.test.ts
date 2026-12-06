@@ -572,6 +572,51 @@ describe("writes", () => {
     }
   });
 
+  it("a file written over a directory before a change below it replaces the directory unread: with the old directory missing, the commit lands with git's tree", async () => {
+    const git = new Git();
+
+    try {
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const base = await repo.commit({ changes: { "a/b": "old" }, message: "base" });
+
+      await sql.execute("DELETE FROM objects WHERE oid = ?", (await repo.list("main", "")).find((e) => e.name === "a")?.oid ?? "");
+
+      const blob = git.bytes(Buffer.from("new"), "hash-object", "-w", "--stdin").toString().trim();
+      const expected = git.bytes(Buffer.from(`100644 blob ${blob}\ta\n`), "mktree").toString().trim();
+      const { commit } = await repo.commit({ changes: { a: "new", "a/b": null }, message: "replace" });
+
+      const landed = await repo.readCommit(commit);
+
+      assert.deepEqual([landed?.tree, landed?.parents], [expected, [base.commit]]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a file written over a directory of 42,000 entries before a deletion below it lands within a 100 MiB budget, with git's tree", { timeout: 120_000 }, async () => {
+    const git = new Git();
+
+    try {
+      const made = (input: string, ...args: string[]) => git.bytes(Buffer.from(input), ...args).toString().trim();
+      const old = made("old", "hash-object", "-w", "--stdin");
+      const sub = made(Array.from({ length: 42_000 }, (_, i) => `100644 blob ${old}\tfile${String(i).padStart(5, "0")}\n`).join(""), "mktree");
+      const tip = git.run("commit-tree", made(`040000 tree ${sub}\ta\n`, "mktree"), "-m", "seed");
+      const expected = made(`100644 blob ${made("new", "hash-object", "-w", "--stdin")}\ta\n`, "mktree");
+      const limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+      const repo = new Repository(memorySql(), { limits, admission: new Admission(100 << 20, { requestWaitMs: 1 }) });
+
+      await repo.init({ defaultBranch: "main" });
+      assert.deepEqual((await repo.receive(git.pack([tip]), [{ name: "refs/heads/main", expect: null, to: tip }])).results.map((r) => r.ok), [true]);
+
+      const { commit } = await repo.commit({ changes: { a: "new", "a/file00000": null }, message: "replace" });
+
+      assert.equal((await repo.readCommit(commit))?.tree, expected);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("opens an older store and indexes its valid commits even if one published commit has an invalid parent", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
