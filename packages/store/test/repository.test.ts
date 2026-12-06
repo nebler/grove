@@ -420,6 +420,23 @@ function fastImported(commits: number, mergeEvery: number): Git {
   return git;
 }
 
+it("diff batches only differing trees at each depth and reports each changed path", async () => {
+  const treeRows: number[] = [];
+  const sql = spied(memorySql(), (q, rows) => { if (q.includes("o.type <> 'blob'")) treeRows.push(rows.length); });
+  const repo = await newRepo(sql);
+  const first = await repo.commit({ changes: { "a/x": "one", "b/x": "two", "c/x": "same" }, message: "first" });
+  const second = await repo.commit({ changes: { "a/x": "three", "b/y": "four" }, message: "second" });
+
+  treeRows.length = 0;
+
+  const changes = await repo.diff(first.commit, second.commit);
+
+  assert.deepEqual({ changes, treeRows }, {
+    changes: [{ path: "a/x", status: "modified" }, { path: "b/y", status: "added" }],
+    treeRows: [2, 4],
+  });
+});
+
 describe("Repository: log", () => {
   it("an offset skips first parents as git log --first-parent --skip does, across merges and an octopus, with the parents index and without it", async () => {
     const git = fastImported(120, 4);

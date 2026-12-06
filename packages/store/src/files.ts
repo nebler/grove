@@ -1,5 +1,5 @@
 import { MAX_PATH_BYTES, MAX_TAG_CHAIN_DEPTH, READ_BATCH_IDS } from "./limits.js";
-import type { Db } from "./db.js";
+import type { Db, GitObject } from "./db.js";
 import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, isOid, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
@@ -26,11 +26,13 @@ export async function readCommitObject(d: Db, oid: string): Promise<Commit | nul
 }
 
 export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry> {
-  const t = await mustRead(d, oid);
+  yield* chargedTreeEntries(d, oid, await mustRead(d, oid));
+}
 
-  if (t.type !== "tree") throw new Error(`${oid} is a ${t.type}, not a tree`);
+function* chargedTreeEntries(d: Db, oid: string, tree: GitObject): Generator<RawEntry> {
+  if (tree.type !== "tree") throw new Error(`${oid} is a ${tree.type}, not a tree`);
 
-  for (const e of rawEntries(t.data)) {
+  for (const e of rawEntries(tree.data)) {
     d.meter.charge("items", 1);
     yield e;
   }
@@ -200,6 +202,22 @@ export async function* exportedFiles(d: Db, ref: string, dir: string, reader: ()
 }
 
 type NamedEntries = Map<string, RawEntry>;
+
+export async function readTreeBatch(d: Db, oids: string[]): Promise<Map<string, NamedEntries>> {
+  const trees = new Map<string, NamedEntries>();
+
+  for await (const body of d.bodies(await d.lookUp(oids))) {
+    const entries: NamedEntries = new Map();
+
+    for (const e of chargedTreeEntries(d, body.oid, body)) entries.set(e.name.toString("latin1"), e);
+
+    trees.set(body.oid, entries);
+  }
+
+  for (const oid of oids) if (!trees.has(oid)) missing(oid);
+
+  return trees;
+}
 
 async function namedEntries(d: Db, trees: Map<string, NamedEntries>, oid: string): Promise<NamedEntries> {
   const known = trees.get(oid);
