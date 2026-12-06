@@ -1,7 +1,7 @@
 import { EDITED_ENTRY_BYTES, MAX_PATH_BYTES, PACK_INDEX_ENTRY_BYTES, STAGED_FILE_BYTES, fileLimit } from "./limits.js";
 import { type Meter, editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { PushedObjects } from "./connected.js";
-import { addon, checksOf } from "./format/addon.js";
+import { addon, checksOf, hashObject } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
 import type { Tier } from "./admission.js";
 import type { Tx } from "./db.js";
@@ -249,12 +249,14 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
 
   if (!tier.writes) throw new FitsTierOne("the commit's contents need more than its keys' reservation, and its trees fit tier one");
 
+  const encoded = encodeCommit(commit);
   const kept = stagedFor(edit, objects, bytes);
-  const batch = new ObjectBatch(tx, kept.staged);
+  const storedAlready = kept.staged ? await tx.storedAlready([...made, hashObject("commit", encoded)]) : undefined;
+  const batch = new ObjectBatch(tx, kept.staged, storedAlready);
 
   await writeTree(batch, edited, max, edit);
 
-  const oid = await batch.put("commit", encodeCommit(commit));
+  const oid = await batch.put("commit", encoded);
 
   await batch.flush();
 

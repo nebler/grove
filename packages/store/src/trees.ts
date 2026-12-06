@@ -105,33 +105,41 @@ interface Walk {
   dir: Dir;
   names: PathKey[];
   depth: number;
+  change: number;
 }
 
 function unopenedOn(walks: Walk[]): Map<string, Unopened[]> {
   const unopened = new Map<string, Unopened[]>();
+  const placed = new Map<Dir, Set<PathKey>>();
 
   for (const { dir, names, depth } of walks) {
     const name = names[depth] ?? "";
     const e = dir.entries.get(name);
+    const seen = placed.get(dir) ?? new Set<PathKey>();
 
-    if (isDir(e) || e?.mode !== TREE_MODE) continue;
+    if (isDir(e) || e?.mode !== TREE_MODE || seen.has(name)) continue;
 
     const at = unopened.get(e.oid) ?? [];
 
-    if (!at.some((u) => u.dir === dir && u.name === name)) at.push({ dir, name });
-
+    at.push({ dir, name });
     unopened.set(e.oid, at);
+    seen.add(name);
+    placed.set(dir, seen);
   }
 
   return unopened;
 }
 
 async function openAlongPaths(d: Db, root: Dir, changes: [PathKey, Content | null, FileMode | undefined][], edit: Meter): Promise<void> {
-  const deleted = new Set(changes.flatMap(([path, content]) => (content === null ? [path] : [])));
-  const goesOn = (w: Walk) => w.depth < w.names.length && !deleted.has(w.names.slice(0, w.depth + 1).join("/"));
+  const firstChange = new Map<PathKey, number>();
 
-  let walks = changes.flatMap(([path]) => {
-    const w: Walk = { dir: root, names: path.split("/").slice(0, -1), depth: 0 };
+  for (const [change, [path]] of changes.entries()) if (!firstChange.has(path)) firstChange.set(path, change);
+
+  const changedBefore = (w: Walk) => (firstChange.get(w.names.slice(0, w.depth + 1).join("/")) ?? w.change) < w.change;
+  const goesOn = (w: Walk) => w.depth < w.names.length && !changedBefore(w);
+
+  let walks = changes.flatMap(([path], change) => {
+    const w: Walk = { dir: root, names: path.split("/").slice(0, -1), depth: 0, change };
 
     return goesOn(w) ? [w] : [];
   });
@@ -141,7 +149,7 @@ async function openAlongPaths(d: Db, root: Dir, changes: [PathKey, Content | nul
 
     walks = walks.flatMap((w) => {
       const e = w.dir.entries.get(w.names[w.depth] ?? "");
-      const next: Walk | null = isDir(e) ? { dir: e, names: w.names, depth: w.depth + 1 } : null;
+      const next: Walk | null = isDir(e) ? { dir: e, names: w.names, depth: w.depth + 1, change: w.change } : null;
 
       return next && goesOn(next) ? [next] : [];
     });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { InputError, LimitError } from "../src/errors.js";
 import type { ExportedFile } from "../src/files.js";
-import { Repository } from "../src/repository.js";
+import { type GcOutcome, Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { newRepo, push, text } from "./repos.js";
@@ -262,30 +262,39 @@ describe("exportFiles", () => {
   });
 
   it("holds its share of the lock until read to the end, closed, or left unread past the idle limit: a gc defers until then", async () => {
-    const repo = new Repository(memorySql(), { limits: LIMITS, streamIdleMs: 50 });
+    const filled = async (streamIdleMs: number) => {
+      const repo = new Repository(memorySql(), { limits: LIMITS, streamIdleMs });
 
-    await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: CHANGES, message: "m" });
+      await repo.init({ defaultBranch: "main" });
+      await repo.commit({ changes: CHANGES, message: "m" });
 
-    const gcOutcome = async () => ("deferred" in (await repo.gc(10)) ? "deferred" : "ran");
-    const read = await repo.exportFiles("main");
-    const open = [await gcOutcome()];
+      return repo;
+    };
+
+    const outcome = (gc: GcOutcome) => ("deferred" in gc ? "deferred" : "ran");
+    const held = await filled(600_000);
+    const read = await held.exportFiles("main");
+    const open = [outcome(await held.gc(10))];
 
     await exported(read);
-    open.push(await gcOutcome());
+    open.push(outcome(await held.gc(10)));
 
-    const { files: closed } = await repo.exportFiles("main");
+    const { files: closed } = await held.exportFiles("main");
 
     await closed.next();
-    open.push(await gcOutcome());
+    open.push(outcome(await held.gc(10)));
     await closed.return(undefined);
-    open.push(await gcOutcome());
+    open.push(outcome(await held.gc(10)));
 
-    const { files: left } = await repo.exportFiles("main");
+    const { files: unread } = await held.exportFiles("main");
 
-    open.push(await gcOutcome());
-    await new Promise((r) => setTimeout(r, 120));
-    open.push(await gcOutcome());
+    open.push(outcome(await held.gc(10)));
+    await unread.return(undefined);
+
+    const idle = await filled(50);
+    const { files: left } = await idle.exportFiles("main");
+
+    open.push(outcome(await idle.gc(60_000)));
     await assert.rejects(left.next(), /the files were not read for 0.05 s; the export was aborted/);
 
     assert.deepEqual(open, ["deferred", "ran", "deferred", "ran", "deferred", "ran"]);

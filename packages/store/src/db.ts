@@ -662,6 +662,14 @@ export class Tx extends Db {
     return insertParentRows(this.sql, rows);
   }
 
+  async storedAlready(oids: string[]): Promise<Set<string>> {
+    const stored = new Set<string>();
+
+    for (const part of chunks(oids, READ_BATCH_IDS)) for (const r of await this.sql.fixed("storedAlready", part)) stored.add(r.oid);
+
+    return stored;
+  }
+
   async putObjects(rows: NewObject[]): Promise<void> {
     for (const part of chunks(rows, OBJECT_INSERT_ROWS)) {
       await this.sql.write("quarantineNew", part.map((r) => r.o.oid));

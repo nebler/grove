@@ -10,14 +10,24 @@ export interface MemoryOptions {
 }
 
 export const STATEMENTS_KEPT = 128;
+export const KEPT_BOUND_BYTES = 16 << 10;
 
 const plannedWhenRun = (query: string) => /^\s*EXPLAIN\b/i.test(query);
 
-function statementsOf(db: DatabaseSync): (query: string) => StatementSync {
+const boundBytes = (params: SqlValue[]) => params.reduce((n: number, v) => n + (v instanceof Uint8Array ? v.length : String(v).length), 0);
+
+const changesSchema = (query: string) => /^\s*(CREATE|ALTER|DROP)\b/i.test(query);
+
+interface Statements {
+  all(query: string, params: SqlValue[]): Row[];
+  forget(): void;
+}
+
+function statementsOf(db: DatabaseSync): Statements {
   const kept = new Map<string, StatementSync>();
 
-  return (query) => {
-    if (plannedWhenRun(query)) return db.prepare(query);
+  const prepared = (query: string, params: SqlValue[]) => {
+    if (plannedWhenRun(query) || boundBytes(params) > KEPT_BOUND_BYTES) return db.prepare(query);
 
     const statement = kept.get(query) ?? db.prepare(query);
 
@@ -29,6 +39,18 @@ function statementsOf(db: DatabaseSync): (query: string) => StatementSync {
     if (kept.size > STATEMENTS_KEPT && oldest !== undefined) kept.delete(oldest);
 
     return statement;
+  };
+
+  return {
+    all: (query, params) => {
+      // SAFETY: the caller names the SQL columns and node:sqlite returns values covered by Row.
+      const rows = prepared(query, params).all(...params) as Row[];
+
+      if (changesSchema(query)) kept.clear();
+
+      return rows;
+    },
+    forget: () => kept.clear(),
   };
 }
 
@@ -54,17 +76,13 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
     db.exec("DETACH DATABASE f");
   }
 
-  const prepared = statementsOf(db);
+  const statements = statementsOf(db);
   const totalChanges = db.prepare("SELECT total_changes() AS n");
   const changes = () => Number(totalChanges.get()?.n ?? 0);
   let queue: Promise<void> = Promise.resolve();
 
-  const run = <R extends Row>(query: string, params: SqlValue[]) => {
-    const stmt = prepared(query);
-
-    // SAFETY: the caller names the SQL columns and node:sqlite returns values covered by Row.
-    return stmt.all(...params) as R[];
-  };
+  // SAFETY: the caller names the SQL columns and node:sqlite returns values covered by Row.
+  const run = <R extends Row>(query: string, params: SqlValue[]) => statements.all(query, params) as R[];
 
   const tx: Sql = {
     execute: async <R extends Row = Row>(query: string, ...params: SqlValue[]) => run<R>(query, params),
@@ -95,6 +113,7 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
         return result;
       } catch (e) {
         db.exec("ROLLBACK");
+        statements.forget();
         throw e;
       }
     }),

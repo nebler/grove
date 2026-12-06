@@ -14,7 +14,7 @@ import { OBJECT_INSERT_ROWS } from "../src/limits.js";
 import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
 import { ObjectBatch } from "../src/storage.js";
-import { editTree } from "../src/trees.js";
+import { type Dir, editTree } from "../src/trees.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -24,6 +24,11 @@ import { clonesWhole, dbOf, meterOf, newRepo, push, source, stored, text } from 
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
+
+interface Listed {
+  dir?: Dir;
+  name?: string;
+}
 
 function adler32(data: Buffer): Buffer {
   let [a, b] = [1, 0];
@@ -569,6 +574,86 @@ describe("writes", () => {
 
     for (const changes of [{ a: null, "a/c": "y" }, { "a/c": "y", a: null }, { 1: null, "1/c": "y" }]) {
       await assert.rejects(repo.commit({ changes, message: "both" }), /deleted and .* written under it/);
+    }
+  });
+
+  it("a file written over a directory before a change below it replaces the directory unread: with the old directory missing, the commit lands with git's tree", async () => {
+    const git = new Git();
+
+    try {
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const base = await repo.commit({ changes: { "a/b": "old" }, message: "base" });
+
+      await sql.execute("DELETE FROM objects WHERE oid = ?", (await repo.list("main", "")).find((e) => e.name === "a")?.oid ?? "");
+
+      const blob = git.bytes(Buffer.from("new"), "hash-object", "-w", "--stdin").toString().trim();
+      const expected = git.bytes(Buffer.from(`100644 blob ${blob}\ta\n`), "mktree").toString().trim();
+      const { commit } = await repo.commit({ changes: { a: "new", "a/b": null }, message: "replace" });
+
+      const landed = await repo.readCommit(commit);
+
+      assert.deepEqual([landed?.tree, landed?.parents], [expected, [base.commit]]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a file written over a directory of 42,000 entries before a deletion below it lands within a 100 MiB budget, with git's tree", { timeout: 120_000 }, async () => {
+    const git = new Git();
+
+    try {
+      const made = (input: string, ...args: string[]) => git.bytes(Buffer.from(input), ...args).toString().trim();
+      const old = made("old", "hash-object", "-w", "--stdin");
+      const sub = made(Array.from({ length: 42_000 }, (_, i) => `100644 blob ${old}\tfile${String(i).padStart(5, "0")}\n`).join(""), "mktree");
+      const tip = git.run("commit-tree", made(`040000 tree ${sub}\ta\n`, "mktree"), "-m", "seed");
+      const expected = made(`100644 blob ${made("new", "hash-object", "-w", "--stdin")}\ta\n`, "mktree");
+      const limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+      const repo = new Repository(memorySql(), { limits, admission: new Admission(100 << 20, { requestWaitMs: 1 }) });
+
+      await repo.init({ defaultBranch: "main" });
+      assert.deepEqual((await repo.receive(git.pack([tip]), [{ name: "refs/heads/main", expect: null, to: tip }])).results.map((r) => r.ok), [true]);
+
+      const { commit } = await repo.commit({ changes: { a: "new", "a/file00000": null }, message: "replace" });
+
+      assert.equal((await repo.readCommit(commit))?.tree, expected);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a commit over 128 directories sharing one tree id places each without comparing it with the others, and lands with git's tree", async () => {
+    const git = new Git();
+
+    try {
+      const made = (input: string, ...args: string[]) => git.bytes(Buffer.from(input), ...args).toString().trim();
+      const names = Array.from({ length: 128 }, (_, i) => `d${String(i).padStart(3, "0")}`);
+      const subOf = (content: string) => made(`100644 blob ${made(content, "hash-object", "-w", "--stdin")}\tf\n`, "mktree");
+      const rootOf = (sub: string) => made(names.map((name) => `040000 tree ${sub}\t${name}\n`).join(""), "mktree");
+      const tip = git.run("commit-tree", rootOf(subOf("before")), "-m", "before");
+      const repo = await newRepo();
+
+      assert.deepEqual((await repo.receive(git.pack([tip]), [{ name: "refs/heads/main", expect: null, to: tip }])).results.map((r) => r.ok), [true]);
+
+      let compared = 0;
+      const some = Array.prototype.some;
+
+      Array.prototype.some = function counted(this: Listed[], test: (value: Listed, index: number, array: Listed[]) => boolean) {
+        const places = this.length > 0 && Object.hasOwn(Object(this[0]), "dir") && Object.hasOwn(Object(this[0]), "name");
+
+        return some.call(this, (value: Listed, index: number, array: Listed[]) => {
+          compared += Number(places);
+
+          return test(value, index, array);
+        });
+      };
+
+      const committed = repo.commit({ changes: Object.fromEntries(names.map((name) => [`${name}/f`, "after"])), message: "after" });
+      const { commit } = await committed.finally(() => void (Array.prototype.some = some));
+
+      assert.deepEqual([compared, (await repo.readCommit(commit))?.tree], [0, rootOf(subOf("after"))]);
+    } finally {
+      git.remove();
     }
   });
 

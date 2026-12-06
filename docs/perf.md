@@ -159,6 +159,25 @@ first trees was 454 and 434 MiB. The database file at the end was 38.6 and 39.9 
 3.4%. Its reads got faster too (a small file at the tip 1.00 to 0.77 ms), since its `sqliteFile` keeps
 prepared statements.
 
+**After the review (2026-12-06).** A correctness review of these commits found that the check,
+handed the commit's in-memory copies, approved them for ids the commit's `INSERT OR IGNORE` had
+skipped because a row (of another type, or a quarantined tree whose body names a missing blob) was
+already stored, so a branch could move onto a graph SQLite does not hold. The commit now asks, before
+it writes, which of its ids are already stored loose or in a live pack (`storedAlready`, one statement
+for each 400 ids) and hands the check only the rest: a small commit runs 14 statements instead of 13,
+and the first tree 165 instead of 138 (counted on `node:sqlite`). The same review made the edit's
+prefetch skip a directory an earlier change replaced (a file written over a directory of 42,000
+entries had asked for 904 MiB of a 100 MiB budget), dedupe shared tree ids with a set, keep no
+statement in the `node:sqlite` adapters' caches that bound over 16 KiB (they had held about 10 MiB of
+a commit's file bytes after it released them), and drop those caches after DDL or a rollback. The
+unscaled `grove-store` benchmark on this Mac, Node 24.22.0, in the two runs of four (alternating
+`e6284e7` and the fixes) that ran on a quiet machine (the others ran under a load average of 12 to
+24 and were 1.5 to 4 times slower throughout, `cp` included): the first tree took 1,239 ms
+(1,224–1,299) before and 1,247 ms (1,245–1,361) after, a commit of 1 to 5 files 4.81 ms (2.49–8.05) and
+4.88 ms (2.47–9.07), the first commit on a file clone 26 and 23 ms. The gains above survive on
+`node:sqlite`; on Rivet the extra statement costs one more bridge call a commit (about 0.3 ms warm),
+not measured on Hetzner.
+
 **Where a fork's first commit goes.** A build that timed every statement in the actor (not kept)
 showed, before the index, the check's one lookup taking 436 ms of a 581 ms transaction: about 150
 inherited ids (the 50 entries of `src`, ten of each `pkg`, twenty of each `mod` on the changed paths,

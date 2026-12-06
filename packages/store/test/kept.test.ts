@@ -11,6 +11,7 @@ const ALLOWED = {
   "lock.ts#queue": "one waiter for each caller waiting for the repository's lock, not data",
   "packs.ts#blocks": "at most HELD_BLOCKS blocks of a push, a constant, inside PUSH_HELD_BYTES that admission reserves",
   "storage.ts#rows": "an ObjectBatch's rows, flushed at OBJECT_INSERT_ROWS rows or PUSH_BATCH_BYTES",
+  "storage.ts#storedAlready": "the ids of a commit's objects the store held before the commit wrote them, which the edit meter reserved as staged ids (PACK_INDEX_ENTRY_BYTES each) and the staged objects then do not hold",
   "git-http.ts#NEEDS_MORE": "two error codes, a constant",
   "http-body.ts#cancel": "one AbortController, whose signal's reason the standard library types as any: it holds the one reason it is aborted with",
   "sql.ts#COMPILED": "one entry for each declared statement, a constant",
