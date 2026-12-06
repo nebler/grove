@@ -52,7 +52,13 @@ verdict. Only then are the checked objects published (`publish`, `publishPacks`)
 rows go, and a pack in quarantine or dead that holds one of them becomes live, after a quarantine
 row is put for each of its objects that no landed move checked and that is not already stored
 elsewhere. A push none of whose moves landed marks its pack dead. An object out of quarantine was
-found whole before, so the walk stops there. Every ref move goes through `moveRefs` (`refs.ts`):
+found whole before, so the walk stops there. A file-API commit hands its check the objects it has
+just stored, as a push hands its own: their ids and types, and the bodies of its trees and commit,
+so the walk reads none of them back and looks up in SQLite only the ids it inherits (its parent and
+the unchanged entries of the trees it wrote), each of which must still be stored with the type its
+entry names, and is walked into if it is still in quarantine (`test/committed.test.ts`: a commit over
+an inherited blob or tree that is missing, or of another type, or under a tree still in quarantine
+whose blob is missing, is refused, and one over a published tree whose blob is missing lands, as before). Every ref move goes through `moveRefs` (`refs.ts`):
 pushes, `updateRefs`, the file API's `commit`, a clone's refs and a seal. Reads by id see only
 objects out of quarantine. A fetch refuses a want that is in quarantine and sends what the want
 reaches; after a gc that crashed, that can include an object still in quarantine (Known limits).
@@ -878,9 +884,13 @@ tip's meter `P`:
   zlib's pieces and their join; trees are compressed within `E`, and the room writing needs is
   checked before a row is written). The quarantine statement's JSON of at most 200 ids is a few KiB.
 - `checked = E + 6 × max(8 MiB, o, min(E / 4, the largest file a commit writes))`. The ref move's
-  check walks within `E`, and reads the commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or
-  one larger object: a special file up to `o`, or a tree, which encodes to at most a quarter of what
-  its entries were charged and to no more than a commit writes).
+  check walks within `E`, and reads in runs of at most 8 MiB (`RUN_BYTES`, or one larger object: a
+  special file up to `o`, or a tree, which encodes to at most a quarter of what its entries were
+  charged and to no more than a commit writes). The commit keeps what it wrote for the check (each
+  tree's encoding, its commit, and 136 bytes an id) only if, once writing's room is checked, the edit
+  has room for all of it besides; it charges that to the edit, so the edit's state and what it keeps
+  fit `E` together while it writes, and the walk then gets `E` less what is kept. With no such room it
+  keeps nothing, and the check reads the new objects back as it did before.
 
 Tier one is the small one: `E = min(64 MiB, 2 × (n + 8 MiB))` (8 MiB, `EXISTING_TREE_BYTES`, for
 the entries of the trees on its paths that are already stored, and twice the whole because each

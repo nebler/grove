@@ -257,6 +257,8 @@ function* below(dir: Dir): Generator<Dir> {
 export interface Made {
   tree: string;
   made: Set<string>;
+  writing: number;
+  encoded: number;
 }
 
 function held<T>(edit: Meter, bytes: number, use: () => T): T {
@@ -294,9 +296,19 @@ export function objectsMade(root: Dir, max: number, edit: Meter): Made {
     for (const e of dir.entries.values()) if (!isDir(e) && isNew(e)) add(e.oid);
   }
 
-  edit.reserve("bytes", writingBytes(root, made.size)).settle(0);
+  const writing = writingBytes(root, made.size);
 
-  return { tree: ids.get(root) ?? "", made };
+  edit.reserve("bytes", writing).settle(0);
+
+  return { tree: ids.get(root) ?? "", made, writing, encoded: encodedTrees(root) };
+}
+
+function encodedTrees(root: Dir): number {
+  let bytes = 0;
+
+  for (const dir of below(root)) bytes += encodedAtMost(dir);
+
+  return bytes;
 }
 
 function writingBytes(root: Dir, made: number): number {

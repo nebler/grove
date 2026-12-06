@@ -6,6 +6,7 @@ import type { StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress } from "./format/zlib.js";
 import { SCHEMA_STATEMENTS, TABLES } from "./statements.js";
+import type { PushedObjects } from "./connected.js";
 
 export async function migrate(d: Db) {
   for (const statement of SCHEMA_STATEMENTS) await d.sql.write(statement);
@@ -55,11 +56,13 @@ export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type:
 
 export class ObjectBatch {
   readonly #tx: Tx;
+  readonly #staged: PushedObjects | undefined;
   #rows: NewObject[] = [];
   #bytes = 0;
 
-  constructor(tx: Tx) {
+  constructor(tx: Tx, staged?: PushedObjects) {
     this.#tx = tx;
+    this.#staged = staged;
   }
 
   async put(type: ObjectType, data: Uint8Array, expected?: string): Promise<string> {
@@ -67,6 +70,8 @@ export class ObjectBatch {
     const z = compress(data);
 
     if (expected !== undefined && oid !== expected) throw new InputError(`a ${type}'s bytes changed while it was committed: the commit is refused`);
+
+    this.#staged?.add(oid, type, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
 
     if (this.#rows.length === OBJECT_INSERT_ROWS || (this.#rows.length && this.#bytes + z.length > PUSH_BATCH_BYTES)) await this.flush();
 
