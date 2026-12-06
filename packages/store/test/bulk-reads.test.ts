@@ -5,7 +5,7 @@ import type { ExportedFile } from "../src/files.js";
 import { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { copiedIntoGit, newRepo, text } from "./repos.js";
-import { gated, memorySql } from "./sqlite.js";
+import { gated, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 128 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 
@@ -24,6 +24,28 @@ async function exported(files: AsyncGenerator<ExportedFile>): Promise<[string, s
 
   return out;
 }
+
+it("bulk reads batch sibling trees and keep each operation's file order", async () => {
+  const treeBatches: number[] = [];
+
+  const repo = await newRepo(spied(memorySql(), (q, rows) => {
+    if (q.includes("o.type <> 'blob'") && rows.every((r) => r.type === "tree")) treeBatches.push(rows.length);
+  }));
+
+  await repo.commit({ changes: { "a/x": "one", "b/x": "two", "c/x": "three", "z": "four" }, message: "files" });
+
+  treeBatches.length = 0;
+
+  const read = (await repo.readMany("main", ["c/x", "b/x", "a/x", "none"])).map(text);
+  const readBatches = treeBatches.splice(0);
+  const files = await exported(await repo.exportFiles("main"));
+
+  assert.deepEqual({ read, readBatches, files, exportBatches: treeBatches }, {
+    read: ["three", "two", "one", null], readBatches: [1, 3],
+    files: [["a/x", "100644", "one"], ["b/x", "100644", "two"], ["c/x", "100644", "three"], ["z", "100644", "four"]],
+    exportBatches: [3],
+  });
+});
 
 describe("readMany", () => {
   it("reads each path as read does, in the order asked: a missing path, a directory and a path below a file are null", async () => {

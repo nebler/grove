@@ -133,7 +133,7 @@ it("walks release history and nested files with one read of each body", async ()
 
   objects = 0;
   assert.deepEqual(await releases.files(first.commit), ["a/b/c/file"]);
-  assert.deepEqual([historyReads, objects], [6, 6]);
+  assert.deepEqual([historyReads, objects], [6, 5]);
 });
 
 describe("releases", () => {

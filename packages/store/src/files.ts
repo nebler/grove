@@ -1,5 +1,5 @@
 import { MAX_PATH_BYTES, MAX_TAG_CHAIN_DEPTH, READ_BATCH_IDS } from "./limits.js";
-import type { Db, GitObject } from "./db.js";
+import type { Db, GitObject, Sized } from "./db.js";
 import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, isOid, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
@@ -186,24 +186,76 @@ async function entryReachableByDecodedName(d: Db, tree: string, entry: RawEntry,
   return decodedKey.equals(entry.name) ? entry : entryNamed(d, tree, decodedKey);
 }
 
+function* treeEntryBatches(d: Db, entries: Iterable<RawEntry>): Generator<RawEntry[]> {
+  let batch: RawEntry[] = [];
+
+  for (const entry of entries) {
+    batch.push(entry);
+
+    if (batch.length === READ_BATCH_IDS || d.meter.left("items") === 0) {
+      yield batch;
+      batch = [];
+    }
+  }
+
+  if (batch.length) yield batch;
+}
+
+function childPath(prefix: string, name: string): string {
+  return prefix ? `${prefix}/${name}` : name;
+}
+
+async function childTreeRows(d: Db, entries: RawEntry[], prefix: string): Promise<Map<string, Sized>> {
+  const ids = new Set<string>();
+
+  for (const entry of entries) {
+    if (entry.mode !== TREE_MODE) continue;
+
+    const name = entry.name.toString("utf8");
+
+    if (Buffer.from(name).equals(entry.name) && Buffer.byteLength(childPath(prefix, name)) <= MAX_PATH_BYTES) ids.add(entry.oid);
+  }
+
+  return new Map(ids.size < 2 ? [] : (await d.lookUp([...ids])).map((row) => [row.oid, row]));
+}
+
+async function treeBody(d: Db, oid: string, row?: Sized): Promise<GitObject> {
+  if (row === undefined) return mustRead(d, oid);
+
+  for await (const body of d.bodies([row])) return body;
+
+  return missing(oid);
+}
+
 async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
   const root = await entryAt(d, ref, dir);
 
-  async function* visit(tree: string, prefix: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
-    for await (const entry of treeEntries(d, tree)) {
-      const name = entry.name.toString("utf8");
-      const path = prefix ? `${prefix}/${name}` : name;
+  async function* visit(tree: string, prefix: string, row?: Sized): AsyncGenerator<{ path: string; entry: RawEntry }> {
+    const entries = chargedTreeEntries(d, tree, await treeBody(d, tree, row));
 
-      if (entry.mode !== TREE_MODE) {
-        yield { path, entry };
-        continue;
+    for (const batch of treeEntryBatches(d, entries)) {
+      const children = await childTreeRows(d, batch, prefix);
+
+      for (const entry of batch) {
+        const name = entry.name.toString("utf8");
+        const path = childPath(prefix, name);
+
+        if (entry.mode !== TREE_MODE) {
+          yield { path, entry };
+          continue;
+        }
+
+        if (Buffer.byteLength(path) > MAX_PATH_BYTES) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
+
+        const child = await entryReachableByDecodedName(d, tree, entry, name);
+
+        if (child?.mode !== TREE_MODE) continue;
+
+        const prefetched = children.get(child.oid);
+
+        children.delete(child.oid);
+        yield* visit(child.oid, path, prefetched);
       }
-
-      if (Buffer.byteLength(path) > MAX_PATH_BYTES) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
-
-      const child = await entryReachableByDecodedName(d, tree, entry, name);
-
-      if (child?.mode === TREE_MODE) yield* visit(child.oid, path);
     }
   }
 
@@ -251,47 +303,90 @@ export async function readTreeBatch(d: Db, oids: string[]): Promise<Map<string, 
   return trees;
 }
 
-async function namedEntries(d: Db, trees: Map<string, NamedEntries>, oid: string): Promise<NamedEntries> {
-  const known = trees.get(oid);
-
-  if (known) return known;
-
-  const named: NamedEntries = new Map();
-
-  for await (const e of treeEntries(d, oid)) {
-    const key = e.name.toString("latin1");
-
-    if (!named.has(key)) named.set(key, e);
-  }
-
-  trees.set(oid, named);
-
-  return named;
+interface PathLookup {
+  parts: string[];
+  entry: RawEntry | null;
 }
 
-async function entryIn(d: Db, trees: Map<string, NamedEntries>, root: string, path: string): Promise<RawEntry | null> {
-  let entry: RawEntry | undefined = { mode: TREE_MODE, name: Buffer.alloc(0), oid: root };
+async function lookUpPaths(d: Db, trees: Map<string, NamedEntries>, paths: string[], root: RawEntry): Promise<PathLookup[]> {
+  const lookups: PathLookup[] = paths.map((path) => ({ parts: path.split("/").filter(Boolean), entry: root }));
+  let pending = lookups;
 
-  for (const part of path.split("/").filter(Boolean)) {
-    if (entry.mode !== TREE_MODE) return null;
+  for (let depth = 0; pending.length; depth++) {
+    const needed = new Set<string>();
+    const steps: { lookup: PathLookup; tree: string; part: string }[] = [];
 
-    entry = (await namedEntries(d, trees, entry.oid)).get(Buffer.from(part, "utf8").toString("latin1"));
+    for (const lookup of pending) {
+      const part = lookup.parts[depth];
 
-    if (entry === undefined) return null;
+      if (part === undefined) continue;
+
+      if (lookup.entry?.mode === TREE_MODE) {
+        const tree = lookup.entry.oid;
+
+        if (!trees.has(tree)) needed.add(tree);
+
+        steps.push({ lookup, tree, part });
+      } else lookup.entry = null;
+    }
+
+    for (const [oid, entries] of await readTreeBatch(d, [...needed])) trees.set(oid, entries);
+
+    for (const { lookup, tree, part } of steps) lookup.entry = trees.get(tree)?.get(keyOf(part)) ?? null;
+
+    pending = steps.map(({ lookup }) => lookup);
   }
 
-  return entry;
+  return lookups;
+}
+
+async function fileBatch(d: Db, lookups: PathLookup[]): Promise<(Buffer | null)[]> {
+  const oids: string[] = [];
+  const positions: number[] = [];
+  const out: (Buffer | null)[] = lookups.map(() => null);
+
+  for (const [i, { entry }] of lookups.entries()) {
+    if (entry && isFile(entry)) {
+      positions.push(i);
+      oids.push(entry.oid);
+    }
+  }
+
+  if (oids.length === 1) {
+    const [oid] = oids;
+    const [position] = positions;
+
+    if (oid !== undefined && position !== undefined) out[position] = await fileBytes(d, oid);
+
+    return out;
+  }
+
+  let next = 0;
+
+  for await (const [oid, body] of d.bodiesInOrder(oids)) {
+    const position = positions[next++];
+
+    if (position === undefined) throw new Error(`unexpected file ${oid} in a read batch`);
+
+    out[position] = Buffer.from((body ?? missing(oid)).data);
+  }
+
+  return out;
 }
 
 export async function readFiles(d: Db, ref: string, paths: string[]): Promise<(Buffer | null)[]> {
   const found = await readCommitAt(d, ref);
+
+  if (found === null) return paths.map(() => null);
+
+  const root = { mode: TREE_MODE, name: Buffer.alloc(0), oid: found.commit.tree };
   const trees = new Map<string, NamedEntries>();
   const out: (Buffer | null)[] = [];
 
-  for (const path of paths) {
-    const e = found === null ? null : await entryIn(d, trees, found.commit.tree, path);
+  for (const pathsBatch of chunks(paths, READ_BATCH_IDS)) {
+    const lookups = await lookUpPaths(d, trees, pathsBatch, root);
 
-    out.push(e && isFile(e) ? await fileBytes(d, e.oid) : null);
+    out.push(...await fileBatch(d, lookups));
   }
 
   return out;
