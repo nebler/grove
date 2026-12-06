@@ -57,12 +57,16 @@ async function firstParentOf(d: Db, oid: string): Promise<string | null> {
   return found.commit.parents[0] ?? null;
 }
 
-async function* commitPage(d: Db, from: string, limit: number): AsyncGenerator<CommitInfo> {
+interface Paging {
+  unindexed: boolean;
+}
+
+async function* commitPage(d: Db, from: string, limit: number, paging: Paging): AsyncGenerator<CommitInfo> {
   const most = Math.min(limit, READ_BATCH_IDS, d.meter.left("items"));
 
   if (most === 0) d.meter.refuse("items");
 
-  if (most === 1 || !isOid(from)) {
+  if (paging.unindexed || most === 1 || !isOid(from)) {
     d.meter.charge("items", 1);
 
     const commit = await readCommitObject(d, from);
@@ -73,6 +77,17 @@ async function* commitPage(d: Db, from: string, limit: number): AsyncGenerator<C
   }
 
   const ids = await d.firstParentPage(from, most);
+
+  if (ids.length === 1) {
+    const commit = await readCommitObject(d, from);
+
+    if (commit === null) return;
+
+    paging.unindexed = commit.parents.length === 1;
+    yield commitInfo(from, commit);
+
+    return;
+  }
 
   for await (const [id, body] of d.bodiesInOrder(ids)) {
     if (body === undefined) throw new MissingObject(`missing object ${id}`);
@@ -87,6 +102,7 @@ export async function log(d: Db, ref: string, limit: number, skip: number, after
   const out: CommitInfo[] = [];
   let at = after === undefined ? await resolve(d, ref) : await firstParentOf(d, after);
   let returnedCodeUnits = 0;
+  const paging: Paging = { unindexed: false };
 
   for (let left = skip; at && left > 0; ) {
     const step = await skipped(d, at, left);
@@ -96,7 +112,7 @@ export async function log(d: Db, ref: string, limit: number, skip: number, after
   }
 
   while (at && out.length < limit) {
-    const page = commitPage(d, at, limit - out.length);
+    const page = commitPage(d, at, limit - out.length, paging);
 
     at = null;
 

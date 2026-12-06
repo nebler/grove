@@ -1061,7 +1061,8 @@ or values whose byte count overflows safe integers).
   after the wake) is checked only down to the first object still out of quarantine, so some objects
   below can stay in quarantine: whole and fetchable, but unreadable by id until that gc.
 - **Repositories made before the parents index and its migrate fill** (they have no quarantine
-  trigger to mark them) walk their history a level a query on a clone, as before the index.
+  trigger to mark them) walk their history a level a query on a clone, as before the index, and a
+  `log` there reads one commit a statement once a page shows a commit with no index row.
 - **A rare 502 on the first request to a just-created repository.** Seen once, on the first push to a
   repository made 119 ms earlier, in one of 7,200 git operations of a benchmark's sessions part; not
   reproduced in 16 further runs of that part (8 on the branch, 8 on main, 57,600 operations each), so

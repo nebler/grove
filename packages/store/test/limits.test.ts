@@ -329,6 +329,20 @@ describe("limits charged where bytes are read", () => {
     ]);
   });
 
+  it("a log's page charges the commits it may select before its query runs, and refuses the page after the meter runs out", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 8; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    const meter = meterOf({ items: 5 });
+    const leftAsItRan: number[] = [];
+    const watched = spied(sql, (q) => void (q.includes("WITH RECURSIVE page") && leftAsItRan.push(meter.left("items"))));
+    const logged = await log(dbOf(watched, meter), "main", 10, 0).then((c) => c.length, (e: Error) => e.message);
+
+    assert.deepEqual({ leftAsItRan, logged }, { leftAsItRan: [0], logged: "over 5 pkt-lines, refs, tree entries or commits" });
+  });
+
   it("a log's walk, skipped commits too, is charged as items", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);

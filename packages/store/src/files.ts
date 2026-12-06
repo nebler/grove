@@ -291,7 +291,11 @@ export async function readTreeBatch(d: Db, oids: string[]): Promise<Map<string, 
   for await (const body of d.bodies(await d.lookUp(oids))) {
     const entries: NamedEntries = new Map();
 
-    for (const e of chargedTreeEntries(d, body.oid, body)) entries.set(e.name.toString("latin1"), e);
+    for (const e of chargedTreeEntries(d, body.oid, body)) {
+      const name = e.name.toString("latin1");
+
+      if (!entries.has(name)) entries.set(name, e);
+    }
 
     trees.set(body.oid, entries);
   }
