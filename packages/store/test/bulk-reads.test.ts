@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { chmodSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { InputError, LimitError } from "../src/errors.js";
 import type { ExportedFile } from "../src/files.js";
 import { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { copiedIntoGit, newRepo, text } from "./repos.js";
+import { newRepo, push, text } from "./repos.js";
 import { gated, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 128 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -182,22 +184,41 @@ describe("readMany", () => {
 });
 
 describe("exportFiles", () => {
-  it("yields every file under a directory with its mode and bytes, as git ls-tree and cat-file have them, and no directory", async () => {
+  it("yields every file under a directory with its mode and bytes as git ls-tree -z and cat-file print them, in git's order, and no directory or gitlink", async () => {
     const repo = await newRepo();
-
-    await repo.commit({ changes: CHANGES, message: "m" });
-
-    const git = await copiedIntoGit(repo);
+    const git = new Git();
 
     try {
-      const fromGit = git.run("ls-tree", "-r", "--format=%(objectmode) %(path)", "main").split("\n").map((line): [string, string, string] => {
-        const [mode = "", path = ""] = line.split(" ");
+      for (const name of ["naïve café.txt", "tab\there", "new\nline", "back\\slash", "quote\"d", "日本/語.md", "日本/deep/空", "z no newline"]) git.write(name, name.startsWith("z") ? "end" : `${name}\n`);
 
-        return [path, mode, git.run("cat-file", "blob", `main:${path}`)];
+      git.write("bin/run", "#!/bin/sh\n");
+      chmodSync(join(git.dir, "bin/run"), 0o755);
+      symlinkSync("run", join(git.dir, "bin/link"));
+      git.run("add", "-A");
+      git.run("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},vendor/lib`);
+      git.run("commit", "-q", "-m", "names");
+      await push(git, repo, ["main"]);
+
+      const listed = git.bytes(Buffer.alloc(0), "ls-tree", "-r", "-z", "main").toString("latin1").split("\0").filter(Boolean).map((line) => {
+        const tab = line.indexOf("\t");
+        const [mode = "", type = "", oid = ""] = line.slice(0, tab).split(" ");
+
+        return { mode, type, oid, path: Buffer.from(line.slice(tab + 1), "latin1") };
       });
 
-      assert.deepEqual(new Set(await exported(await repo.exportFiles("main"))), new Set(fromGit.map(([p, m, b]) => [p, m, p === "bin/link" ? b : `${b}\n`])));
-      assert.deepEqual(await exported(await repo.exportFiles("main", "src")), [["src/a.ts", "100644", "a\n"], ["src/deep/b.ts", "100644", "b\n"]]);
+      const fromGit = listed.filter((e) => e.type === "blob").map((e): [Buffer, string, Buffer] => [e.path, e.mode, git.bytes(Buffer.alloc(0), "cat-file", "blob", e.oid)]);
+      const inDir = fromGit.filter(([path]) => path.toString().startsWith("日本/"));
+
+      const raw = async (dir: string) => {
+        const out: [Buffer, string, Buffer][] = [];
+
+        for await (const f of (await repo.exportFiles("main", dir)).files) out.push([Buffer.from(f.path), f.mode, Buffer.from(f.bytes)]);
+
+        return out;
+      };
+
+      assert.deepEqual(listed.filter((e) => e.type === "commit").map((e) => [e.path.toString(), e.mode]), [["vendor/lib", "160000"]]);
+      assert.deepEqual({ all: await raw(""), inDir: await raw("日本") }, { all: fromGit, inDir });
     } finally {
       git.remove();
     }
