@@ -225,10 +225,14 @@ export class Repository {
     }
   }
 
-  async branches(): Promise<Map<string, string>> {
-    const heads = [...(await this.refs())].filter(([name]) => name.startsWith(HEADS));
+  branches(): Promise<Map<string, { ref: string; oid: string }>> {
+    return this.#request(callMeter(), async (d) => {
+      const heads = new Map<string, { ref: string; oid: string }>();
 
-    return new Map(heads.map(([name, oid]) => [name.slice(HEADS.length), oid]));
+      for await (const page of d.refPages(HEADS)) for (const { name, oid } of page) heads.set(name.slice(HEADS.length), { ref: name, oid });
+
+      return heads;
+    });
   }
 
   createBranch(name: string, at: string): Promise<RefChange> {

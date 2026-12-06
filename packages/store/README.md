@@ -48,7 +48,7 @@ await ws.diff(first.commit, second.commit);
 | files | `readBlob(oid)`, `readTree(oid)`, `typeOf(oid)` | Objects by id. |
 | refs | `refs()` | Every ref and the id it points at. |
 | refs | `resolve(ref)` | The id a ref names, through any annotated tags, or `null`: a commit for a branch, any object for a tag. Given an id, it returns it only if it is a commit. |
-| refs | `branches()` | Every branch by its short name (`main`, not `refs/heads/main`) and the commit it points at. |
+| refs | `branches()` | Every branch by its short name (`main`, not `refs/heads/main`), with its full ref and the commit it points at (`{ ref, oid }`). Pass the full ref to the calls that take a `ref`: a short name can mean something else there (`refs/nested` for `refs/heads/refs/nested`, `HEAD`, or 40 hex digits read as a commit id). It reads `refs/heads/` alone, so tags do not count toward its budget. |
 | refs | `createBranch(name, at)`, `deleteBranch(name, expect)` | Create a branch at a commit id where there is none, or delete one whose tip is still `expect`; each returns its ref change. A branch that is not where the call expects it, as the call's own transaction found it, throws `ConflictError`; anything else `updateRefs` would refuse throws `InputError` with its reason. A name is short (`main`) or a full `refs/heads/` ref, as `commit`'s `branch` is. |
 | refs | `updateRefs(moves)` | Creates, moves and deletes refs. Each move names where the ref must be now (`expect`) and lands or is refused on its own. |
 | refs | `validRefName`, `fullRef` | Functions: is a name a valid ref; `main` to `refs/heads/main`. |

@@ -20,10 +20,41 @@ describe("branches by their short names", () => {
 
     assert.deepEqual({ created, listed, deleted, after: await repo.branches() }, {
       created: { name: "refs/heads/feature/x", from: null, to: a },
-      listed: new Map([["feature/x", a], ["main", a]]),
+      listed: new Map([["feature/x", { ref: "refs/heads/feature/x", oid: a }], ["main", { ref: "refs/heads/main", oid: a }]]),
       deleted: { name: "refs/heads/feature/x", from: a, to: null },
-      after: new Map([["main", a]]),
+      after: new Map([["main", { ref: "refs/heads/main", oid: a }]]),
     });
+  });
+
+  it("list each branch with its full ref, which resolve reads as that branch where its short name means something else: refs/nested, HEAD and a commit's id", async () => {
+    const repo = await newRepo();
+    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" });
+    const { commit: b } = await repo.commit({ changes: { f: "2" }, message: "2" });
+
+    await repo.updateRefs(["refs/heads/refs/nested", "refs/heads/HEAD", `refs/heads/${b}`].map((name) => ({ name, expect: null, to: a })));
+
+    const listed = await repo.branches();
+    const resolved = await Promise.all([...listed.values()].map(async ({ ref }): Promise<[string, string | null]> => [ref, await repo.resolve(ref)]));
+
+    assert.deepEqual({ listed, resolved: new Map(resolved) }, {
+      listed: new Map([
+        ["HEAD", { ref: "refs/heads/HEAD", oid: a }],
+        [b, { ref: `refs/heads/${b}`, oid: a }],
+        ["main", { ref: "refs/heads/main", oid: b }],
+        ["refs/nested", { ref: "refs/heads/refs/nested", oid: a }],
+      ]),
+      resolved: new Map([["refs/heads/HEAD", a], [`refs/heads/${b}`, a], ["refs/heads/main", b], ["refs/heads/refs/nested", a]]),
+    });
+  });
+
+  it("list the branches alone, so tags past the listing's 262,144 items do not refuse it", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" });
+
+    await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 262145) INSERT INTO refs (name, oid) SELECT 'refs/tags/t' || i, ? FROM n", a);
+
+    assert.deepEqual(await repo.branches(), new Map([["main", { ref: "refs/heads/main", oid: a }]]));
   });
 
   it("are compare-and-set: a create where the branch is, or a delete whose expected tip moved, is a conflict that names where it is, and changes nothing", async () => {
@@ -36,7 +67,7 @@ describe("branches by their short names", () => {
       `ConflictError: refs/heads/main moved: expected ${a}, is ${b}`,
       `ConflictError: refs/heads/gone moved: expected ${a}, is none`,
     ]);
-    assert.deepEqual(await repo.branches(), new Map([["main", b]]));
+    assert.deepEqual(await repo.branches(), new Map([["main", { ref: "refs/heads/main", oid: b }]]));
   });
 
   it("tell a conflict by the tip their own transaction saw: a create refused where main was is a conflict though main is deleted before the call returns", async () => {
@@ -69,7 +100,7 @@ describe("branches by their short names", () => {
       refused: [`InputError: ${"x".repeat(100)}…: a ref is at most 4096 bytes`, `InputError: not a branch name: ${"y".repeat(100)}`],
       moved: ["invalid ref name"],
       converted: 0,
-      branches: new Map([["main", a]]),
+      branches: new Map([["main", { ref: "refs/heads/main", oid: a }]]),
     });
   });
 
@@ -95,6 +126,6 @@ describe("branches by their short names", () => {
       "InputError: refs/heads/main/x: conflicts with refs/heads/main",
       "landed",
     ]);
-    assert.deepEqual(await repo.branches(), new Map([["full", a], ["main", a]]));
+    assert.deepEqual(await repo.branches(), new Map([["full", { ref: "refs/heads/full", oid: a }], ["main", { ref: "refs/heads/main", oid: a }]]));
   });
 });
