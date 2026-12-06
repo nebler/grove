@@ -58,7 +58,7 @@ describe("every statement the store runs is declared in statements.ts", () => {
 
     assert.deepEqual(sized, [
       "candidates", "chunkSlices", "chunksBetween", "chunksBySeq", "commitPrefix", "looseBodies", "looseObject", "looseObjects", "looseToSend",
-      "publishedLooseObject", "publishedTagPrefixes", "readBackChunks", "tagPrefixes",
+      "namedReadRef", "publishedLooseObject", "publishedTagPrefixes", "publishedTypedLooseObject", "readBackChunks", "tagPrefixes",
     ]);
   });
 });

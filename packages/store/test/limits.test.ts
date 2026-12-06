@@ -399,7 +399,7 @@ describe("limits charged where bytes are read", () => {
 
     const sql = spied(memorySql(), (q, rows) => {
       refScans += q.includes("SELECT name, oid FROM refs") ? 1 : 0;
-      bodies += rows.filter((r) => q.includes("hex(z)") && r.compressedHex !== null).length;
+      bodies += rows.filter((r) => q.includes("AS compressedHex") && r.compressedHex !== null).length;
     });
 
     const repo = await newRepo(sql);

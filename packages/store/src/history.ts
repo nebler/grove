@@ -1,7 +1,7 @@
 import { READ_BATCH_IDS, READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
 import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
 import { LimitError, MissingObject, NotFoundError } from "./errors.js";
-import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
+import { commitAt, listTree, pathOf, readCommitAt, readCommitObject, resolve } from "./files.js";
 import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
 
@@ -50,11 +50,11 @@ async function skipped(d: Db, from: string, most: number): Promise<{ at: string 
 }
 
 async function firstParentOf(d: Db, oid: string): Promise<string | null> {
-  const c = (await resolve(d, oid)) === oid ? await readCommitObject(d, oid) : null;
+  const found = await readCommitAt(d, oid);
 
-  if (c === null) throw new NotFoundError(`no commit ${oid} to log after`);
+  if (found === null) throw new NotFoundError(`no commit ${oid} to log after`);
 
-  return c.parents[0] ?? null;
+  return found.commit.parents[0] ?? null;
 }
 
 async function* commitPage(d: Db, from: string, limit: number): AsyncGenerator<CommitInfo> {
@@ -127,9 +127,9 @@ export async function diff(d: Db, from: string, to: string): Promise<Change[]> {
 }
 
 export async function commitById(d: Db, oid: string): Promise<CommitInfo | null> {
-  const c = (await resolve(d, oid)) === oid ? await readCommitObject(d, oid) : null;
+  const found = await readCommitAt(d, oid);
 
-  return c ? commitInfo(oid, c) : null;
+  return found === null ? null : commitInfo(oid, found.commit);
 }
 
 export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> {
@@ -137,5 +137,5 @@ export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> 
 }
 
 export async function blobById(d: Db, oid: string): Promise<Buffer | null> {
-  return (await d.publishedType(oid)) === "blob" ? ((await d.publishedObject(oid))?.data ?? null) : null;
+  return (await d.publishedObjectOfType(oid, "blob"))?.data ?? null;
 }

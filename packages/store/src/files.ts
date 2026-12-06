@@ -73,24 +73,53 @@ export async function peel(d: Db, oid: string): Promise<string | null> {
   return (await peelMany(d, [oid])).get(oid) ?? null;
 }
 
+async function namedRef(d: Db, ref: string, withCommit: boolean) {
+  const name = ref === "HEAD" ? fullRef((await d.meta("defaultBranch")) ?? "main") : ref;
+
+  return d.namedReadRef(fullRef(name), name, withCommit);
+}
+
+async function refTarget(d: Db, name: string, oid: string): Promise<string> {
+  return name.startsWith("refs/heads/") ? oid : ((await peel(d, oid)) ?? oid);
+}
+
 export async function resolve(d: Db, ref: string): Promise<string | null> {
   if (!ref.isWellFormed()) return null;
 
   if (isOid(ref)) return (await d.publishedType(ref)) === "commit" ? ref : null;
 
-  const name = ref === "HEAD" ? fullRef((await d.meta("defaultBranch")) ?? "main") : ref;
-  const oid = (await d.ref(fullRef(name))) ?? (await d.ref(name)) ?? (await d.ref(`refs/tags/${name}`));
+  const tip = await namedRef(d, ref, false);
 
-  return (oid !== null && (await peel(d, oid))) || oid;
+  return tip === null ? null : refTarget(d, tip.name, tip.oid);
+}
+
+export async function readCommitAt(d: Db, ref: string): Promise<{ oid: string; commit: Commit } | null> {
+  if (!ref.isWellFormed()) return null;
+
+  if (isOid(ref)) {
+    const object = await d.publishedObjectOfType(ref, "commit");
+
+    return object === null ? null : { oid: ref, commit: parseCommit(object.data) };
+  }
+
+  const tip = await namedRef(d, ref, true);
+
+  if (tip === null) return null;
+
+  if (tip.body !== null) return { oid: tip.oid, commit: parseCommit(tip.body) };
+
+  const oid = await refTarget(d, tip.name, tip.oid);
+  const commit = await readCommitObject(d, oid);
+
+  return commit === null ? null : { oid, commit };
 }
 
 export async function commitAt(d: Db, ref: string): Promise<{ oid: string; commit: Commit }> {
-  const oid = await resolve(d, ref);
-  const commit = oid === null ? null : await readCommitObject(d, oid);
+  const found = await readCommitAt(d, ref);
 
-  if (oid === null || commit === null) throw new NotFoundError(`no commit at ${ref}`);
+  if (found === null) throw new NotFoundError(`no commit at ${ref}`);
 
-  return { oid, commit };
+  return found;
 }
 
 async function entryNamed(d: Db, oid: string, name: Buffer): Promise<RawEntry | null> {
@@ -120,10 +149,9 @@ export interface PathStat {
 }
 
 async function entryAt(d: Db, ref: string, path: string): Promise<RawEntry | null> {
-  const oid = await resolve(d, ref);
-  const commit = oid === null ? null : await readCommitObject(d, oid);
+  const found = await readCommitAt(d, ref);
 
-  return commit ? findPath(d, commit.tree, path) : null;
+  return found === null ? null : findPath(d, found.commit.tree, path);
 }
 
 const isFile = (e: RawEntry) => e.mode !== TREE_MODE && e.mode !== SUBMODULE_MODE;
@@ -252,13 +280,12 @@ async function entryIn(d: Db, trees: Map<string, NamedEntries>, root: string, pa
 }
 
 export async function readFiles(d: Db, ref: string, paths: string[]): Promise<(Buffer | null)[]> {
-  const oid = await resolve(d, ref);
-  const commit = oid === null ? null : await readCommitObject(d, oid);
+  const found = await readCommitAt(d, ref);
   const trees = new Map<string, NamedEntries>();
   const out: (Buffer | null)[] = [];
 
   for (const path of paths) {
-    const e = commit === null ? null : await entryIn(d, trees, commit.tree, path);
+    const e = found === null ? null : await entryIn(d, trees, found.commit.tree, path);
 
     out.push(e && isFile(e) ? (await mustRead(d, e.oid)).data : null);
   }

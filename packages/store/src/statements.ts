@@ -564,6 +564,23 @@ export const STATEMENTS = {
     columns: { oid: ID }, sized: {},
     charge: (_, most) => ({ items: most }), used: (rows) => rows.length,
   }),
+  namedReadRef: charged<{ name: string; oid: string; size: number; stored: number; compressedHex: string | null }, [head: string, name: string, readBody: boolean, most: number]>({
+    text: `WITH wanted(name, precedence) AS (VALUES (?, 0), (?, 1), (?, 2)),
+        tip AS (SELECT r.name, r.oid FROM wanted w JOIN refs r ON r.name = w.name ORDER BY w.precedence LIMIT 1)
+      SELECT tip.name, tip.oid, coalesce(o.size, 0) AS size, coalesce(length(o.z), 0) AS stored,
+        CASE WHEN max(length(o.z), o.size) <= ? THEN hex(o.z) END AS compressedHex
+      FROM tip LEFT JOIN objects o ON ? AND o.oid = tip.oid AND o.type = 'commit' LIMIT 2`,
+    limit: 2, params: (head, name, readBody, most) => [head, name, `refs/tags/${name}`, most, Number(readBody)], most: one,
+    columns: { name: REF_NAME, oid: ID, size: NUMBER, stored: NUMBER }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (_, __, ___, most) => ({ bytes: most }), used: inlineCost,
+  }),
+  publishedTypedLooseObject: charged<LooseRow, [oid: string, most: number, type: ObjectType]>({
+    text: `SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS compressedHex
+      FROM objects WHERE oid = ? AND type = ? AND oid NOT IN (SELECT oid FROM quarantine) LIMIT 2`,
+    limit: 2, params: (oid, most, type) => [most, oid, type], most: one,
+    columns: { type: TYPE, size: NUMBER, stored: NUMBER }, sized: { compressedHex: HEX_PER_BYTE },
+    charge: (_, most) => ({ bytes: most }), used: inlineCost,
+  }),
 };
 
 export { TABLES };

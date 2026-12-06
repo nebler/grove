@@ -437,6 +437,28 @@ it("diff batches only differing trees at each depth and reports each changed pat
   });
 });
 
+it("a file read takes the branch and its loose commit in one statement, ahead of a same-named tag", async () => {
+  const statements: string[] = [];
+  const repo = await newRepo(spied(memorySql(), (q) => { statements.push(q); }));
+  const first = await repo.commit({ changes: { file: "branch" }, message: "first" });
+  const tagged = await repo.commit({ branch: "other", changes: { file: "tag" }, message: "tag" });
+
+  await repo.updateRefs([{ name: "refs/tags/main", expect: null, to: tagged.commit }]);
+
+  statements.length = 0;
+
+  const branch = text(await repo.read("main", "file"));
+  const byName = statements.length;
+
+  statements.length = 0;
+
+  const commit = text(await repo.read(first.commit, "file"));
+  const byId = statements.length;
+
+  assert.deepEqual({ branch, byName, commit, byId, tag: text(await repo.read("refs/tags/main", "file")) },
+    { branch: "branch", byName: 3, commit: "branch", byId: 3, tag: "tag" });
+});
+
 describe("Repository: log", () => {
   it("an offset skips first parents as git log --first-parent --skip does, across merges and an octopus, with the parents index and without it", async () => {
     const git = fastImported(120, 4);

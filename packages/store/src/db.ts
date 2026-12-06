@@ -140,10 +140,11 @@ export class Db {
     }));
   }
 
-  async #body(oid: string, visible: Visible, published: boolean): Promise<GitObject | null> {
+  async #body(oid: string, visible: Visible, published: boolean, type?: ObjectType): Promise<GitObject | null> {
     const most = this.#sqlBytes();
 
-    const [loose] = await this.sql.charged(this.meter, published ? "publishedLooseObject" : "looseObject", oid, most);
+    const [loose] = type === undefined ? await this.sql.charged(this.meter, published ? "publishedLooseObject" : "looseObject", oid, most)
+      : await this.sql.charged(this.meter, "publishedTypedLooseObject", oid, most, type);
 
     if (loose) {
       if (loose.compressedHex === null) this.meter.charge("bytes", inflatedCost(loose));
@@ -154,7 +155,7 @@ export class Db {
     const [found] = await this.#candidates([oid], visible);
     const packed = found && !(published && found.quarantined) ? packedOf(found) : undefined;
 
-    if (!found || !packed) return null;
+    if (!found || !packed || (type !== undefined && found.type !== type)) return null;
 
     const [data] = await this.#packs.resolve([{ packed, size: found.size }]);
 
@@ -608,6 +609,20 @@ export class Db {
 
       for (const oid of batch) yield [oid, bodies.get(oid)];
     }
+  }
+
+  async namedReadRef(head: string, name: string, readBody: boolean): Promise<{ name: string; oid: string; body: Buffer | null } | null> {
+    const [ref] = await this.sql.charged(this.meter, "namedReadRef", head, name, readBody, readBody ? this.#sqlBytes() : 0);
+
+    if (!ref) return null;
+
+    const body = ref.compressedHex === null ? null : decompress(Buffer.from(ref.compressedHex, "hex"), ref.size);
+
+    return { name: ref.name, oid: ref.oid, body };
+  }
+
+  publishedObjectOfType(oid: string, type: ObjectType): Promise<GitObject | null> {
+    return this.#body(oid, "stored", true, type);
   }
 }
 
