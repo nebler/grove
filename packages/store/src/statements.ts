@@ -266,13 +266,7 @@ export const STATEMENTS = {
   }),
 
   forkedAt: write({ text: "INSERT INTO meta (k, v) SELECT 'forkedAt', coalesce(max(id), 0) FROM packs WHERE true ON CONFLICT(k) DO UPDATE SET v = excluded.v", params: none }),
-  anyQuarantined: page<{ one: number }, []>({ text: "SELECT 1 AS one FROM quarantine LIMIT 1", limit: 1, params: none, most: one, columns: { one: NUMBER } }),
-  anyPackNotLive: page<{ one: number }, []>({ text: "SELECT 1 AS one FROM packs WHERE state <> 'live' LIMIT 1", limit: 1, params: none, most: one, columns: { one: NUMBER } }),
 
-  smallLivePacks: fixed<{ n: number }, []>({
-    text: `SELECT count(*) AS n FROM (SELECT 1 FROM packs WHERE state = 'live' AND bytes < ${SMALL_PACK_BYTES} LIMIT ${JOIN_PACKS + 1}) LIMIT 2`,
-    limit: 2, params: none, most: one, columns: { n: NUMBER },
-  }),
   livePacksAfter: page<{ id: number; bytes: number; rows: number; live: number }, [after: number]>({
     text: `SELECT id, bytes, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows,
         (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) AS live
@@ -582,6 +576,13 @@ export const STATEMENTS = {
         WHERE NOT EXISTS (${IN_LIVE_PACK("column1")})`,
     values: { tuple: "(?, ?, ?, ?)", widths: [ID, TYPE, NUMBER, Number.POSITIVE_INFINITY], most: OBJECT_INSERT_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
+  }),
+
+  gcDue: fixed<{ due: number }, []>({
+    text: `SELECT NOT EXISTS (SELECT 1 FROM meta WHERE k = ${CLEAN}) OR EXISTS (SELECT 1 FROM meta WHERE k = 'gcNeeded')
+      OR EXISTS (SELECT 1 FROM quarantine) OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
+      OR (SELECT count(*) FROM (SELECT 1 FROM packs WHERE state = 'live' AND bytes < ${SMALL_PACK_BYTES} LIMIT ${JOIN_PACKS + 1})) > ${JOIN_PACKS} AS due LIMIT 2`,
+    limit: 2, params: none, most: one, columns: { due: NUMBER },
   }),
 
   writable: fixed<{ k: string; v: string }, []>({

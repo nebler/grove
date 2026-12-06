@@ -10,7 +10,6 @@ import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock } from "./lock.js";
 import { PackCache } from "./packs.js";
-import { joinDue } from "./repack.js";
 import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
@@ -537,9 +536,9 @@ export class Repository {
     return this.#shared(async () => {
       const d = this.#unmetered();
 
-      return (await d.meta("clean")) === null || (await d.meta("gcNeeded")) !== null
-        || (await d.sql.page("anyQuarantined")).length > 0
-        || (await d.sql.page("anyPackNotLive")).length > 0 || (await joinDue(d));
+      const [gc] = await d.sql.fixed("gcDue");
+
+      return Boolean(gc?.due);
     });
   }
 

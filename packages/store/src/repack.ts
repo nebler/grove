@@ -23,12 +23,6 @@ function mostlyDead(p: LivePack, forkedAt: number): boolean {
   return p.id <= forkedAt ? 4 * dead >= 3 * entries : 2 * dead >= entries;
 }
 
-export async function joinDue(d: Db): Promise<boolean> {
-  const [small] = await d.sql.fixed("smallLivePacks");
-
-  return (small?.n ?? 0) > JOIN_PACKS;
-}
-
 async function* livePacks(d: Db, spend: (bytes: number) => void): AsyncGenerator<LivePack[]> {
   for (let after = 0; ;) {
     spend(GC_PAGE_ROWS * PLANNED_PACK_BYTES);
