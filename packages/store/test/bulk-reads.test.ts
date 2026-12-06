@@ -137,6 +137,37 @@ describe("readMany", () => {
     assert.deepEqual(one.map((b) => b?.length), [30 << 20]);
   });
 
+  it("reads the paths as the array held them when it was called: a path of 4,097 bytes appended after is neither read nor refused", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { a: "a\n" }, message: "m" });
+
+    const paths = ["a"];
+    const reading = repo.readMany("main", paths);
+
+    paths.push("x".repeat(4097));
+
+    assert.deepEqual((await reading).map(text), ["a\n"]);
+  });
+
+  it("charges an item for each path and each of its parts before it reads: 128 paths of 2,048 parts are over its 262,144 items", async () => {
+    const repo = await newRepo();
+    const deep = Array.from({ length: 2048 }, () => "a").join("/");
+
+    await repo.commit({ changes: { a: "a\n" }, message: "m" });
+
+    await assert.rejects(repo.readMany("main", Array.from({ length: 128 }, () => deep)), (e: Error) => e instanceof LimitError && e.message === "over 262144 pkt-lines, refs, tree entries or commits");
+    assert.deepEqual((await repo.readMany("main", Array.from({ length: 127 }, () => deep))).length, 127);
+  });
+
+  it("charges each path's bytes: 16,385 paths of 4,096 bytes are over its 64 MiB", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { a: "a\n" }, message: "m" });
+
+    await assert.rejects(repo.readMany("main", Array.from({ length: 16_385 }, () => "x".repeat(4096))), (e: Error) => e instanceof LimitError && e.message === "the request inflates to over 64 MiB");
+  });
+
   it("returns independently editable bytes even for two paths to the same loose blob", async () => {
     const repo = await newRepo();
 

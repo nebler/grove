@@ -370,6 +370,12 @@ before SQL runs.
 `diff` reads differing trees together at each depth, at most 400 tree ids per statement. It
 charges the entries again when another path uses the same tree. `readMany` resolves its paths
 in groups of up to 400, shares the parsed trees across the call, and returns files in request order.
+It copies the paths it is given as it checks them, before it awaits anything, so a path added to
+the array after the call is neither checked nor read, and it charges each path an item, an item for
+each of its parts and its bytes as it copies it: a part is a lookup in a parsed tree, and the parsed
+trees are shared, so without that charge 262,144 paths of 2,048 parts would be half a billion
+lookups for 262,144 items. *Tests:* "reads the paths as the array held them when it was called"
+and "charges an item for each path and each of its parts" (`bulk-reads.test.ts`).
 `exportFiles` looks up siblings together and keeps Git's depth-first file order. It retains the
 stream's separate meter for each exported file.
 

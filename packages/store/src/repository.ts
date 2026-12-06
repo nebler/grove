@@ -57,6 +57,19 @@ function checkPath(path: string) {
   if (overBytes(path, MAX_PATH_BYTES)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 }
 
+function askedPaths(paths: string[], meter: Meter): string[] {
+  const asked: string[] = [];
+
+  for (const path of paths) {
+    checkPath(path);
+    meter.charge("items", 1 + path.split("/").filter(Boolean).length);
+    meter.charge("bytes", Buffer.byteLength(path));
+    asked.push(path);
+  }
+
+  return asked;
+}
+
 function checkOid(oid: string) {
   if (!isOid(oid)) throw new InputError(`not an object id: ${oid.slice(0, 100)}`);
 }
@@ -260,13 +273,9 @@ export class Repository {
     checkRef(ref);
 
     const meter = readMeter();
+    const asked = askedPaths(paths, meter);
 
-    for (const path of paths) {
-      meter.charge("items", 1);
-      checkPath(path);
-    }
-
-    return this.#request(meter, (d) => readFiles(d, ref, paths));
+    return this.#request(meter, (d) => readFiles(d, ref, asked));
   }
 
   async exportFiles(ref: string, dir = ""): Promise<AsyncGenerator<ExportedFile>> {
