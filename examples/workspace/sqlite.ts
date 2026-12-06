@@ -7,13 +7,18 @@ export interface SqliteFile {
 }
 
 const STATEMENTS_KEPT = 128;
+const KEPT_BOUND_BYTES = 16 << 10;
+
+const boundBytes = (params: SqlValue[]) => params.reduce((n: number, v) => n + (v instanceof Uint8Array ? v.length : String(v).length), 0);
 
 export function sqliteFile(path: string): SqliteFile {
   const db = new DatabaseSync(path);
   const kept = new Map<string, StatementSync>();
   let queue: Promise<void> = Promise.resolve();
 
-  const prepared = (query: string) => {
+  const prepared = (query: string, params: SqlValue[]) => {
+    if (boundBytes(params) > KEPT_BOUND_BYTES) return db.prepare(query);
+
     const statement = kept.get(query) ?? db.prepare(query);
 
     kept.delete(query);
@@ -27,7 +32,7 @@ export function sqliteFile(path: string): SqliteFile {
   };
 
   // SAFETY: the store names the columns it selects, and node:sqlite returns values a Row holds.
-  const run = <R extends Row>(query: string, params: SqlValue[]) => prepared(query).all(...params) as R[];
+  const run = <R extends Row>(query: string, params: SqlValue[]) => prepared(query, params).all(...params) as R[];
 
   const inTransaction: Sql = {
     execute: async (query, ...params) => run(query, params),

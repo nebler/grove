@@ -10,14 +10,17 @@ export interface MemoryOptions {
 }
 
 export const STATEMENTS_KEPT = 128;
+export const KEPT_BOUND_BYTES = 16 << 10;
 
 const plannedWhenRun = (query: string) => /^\s*EXPLAIN\b/i.test(query);
 
-function statementsOf(db: DatabaseSync): (query: string) => StatementSync {
+const boundBytes = (params: SqlValue[]) => params.reduce((n: number, v) => n + (v instanceof Uint8Array ? v.length : String(v).length), 0);
+
+function statementsOf(db: DatabaseSync): (query: string, params: SqlValue[]) => StatementSync {
   const kept = new Map<string, StatementSync>();
 
-  return (query) => {
-    if (plannedWhenRun(query)) return db.prepare(query);
+  return (query, params) => {
+    if (plannedWhenRun(query) || boundBytes(params) > KEPT_BOUND_BYTES) return db.prepare(query);
 
     const statement = kept.get(query) ?? db.prepare(query);
 
@@ -60,7 +63,7 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
   let queue: Promise<void> = Promise.resolve();
 
   const run = <R extends Row>(query: string, params: SqlValue[]) => {
-    const stmt = prepared(query);
+    const stmt = prepared(query, params);
 
     // SAFETY: the caller names the SQL columns and node:sqlite returns values covered by Row.
     return stmt.all(...params) as R[];
