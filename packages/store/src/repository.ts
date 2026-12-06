@@ -4,7 +4,7 @@ import { type CommitInput, type CommitOptions, type Committed, FitsTierOne, Over
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, ConflictError, InputError, ReadOnlyError } from "./errors.js";
-import { type ExportedFile, type PathStat, exportedFiles, filePaths, listDir, peel, peelMany, readFile, readFiles, resolve, statPath } from "./files.js";
+import { type ExportedFile, type PathStat, commitAt, exportedFiles, filePaths, listDir, peel, peelMany, readFile, readFiles, resolve, statPath } from "./files.js";
 import { type ObjectType, type TreeEntry, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
@@ -284,7 +284,7 @@ export class Repository {
     return this.#request(meter, (d) => readFiles(d, ref, asked));
   }
 
-  async exportFiles(ref: string, dir = ""): Promise<AsyncGenerator<ExportedFile>> {
+  async exportFiles(ref: string, dir = ""): Promise<{ commit: string; files: AsyncGenerator<ExportedFile> }> {
     checkRef(ref);
     checkPath(dir);
 
@@ -292,9 +292,10 @@ export class Repository {
 
     try {
       const walk = new Db(this.#sql, callMeter(), this.#cache);
-      const files = exportedFiles(walk, ref, dir, () => walk.metered(readMeter()));
+      const { oid, commit } = await commitAt(walk, ref);
+      const files = exportedFiles(walk, commit.tree, dir, () => walk.metered(readMeter()));
 
-      return releaseOnStreamEndOrIdle(files, release, this.#idleMs, `the files were not read for ${this.#idleMs / 1000} s; the export was aborted`);
+      return { commit: oid, files: releaseOnStreamEndOrIdle(files, release, this.#idleMs, `the files were not read for ${this.#idleMs / 1000} s; the export was aborted`) };
     } catch (e) {
       release();
       throw e;

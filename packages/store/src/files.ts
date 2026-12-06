@@ -226,9 +226,9 @@ async function treeBody(d: Db, oid: string, row?: Sized): Promise<GitObject> {
   return missing(oid);
 }
 
-async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
+async function* filesBelow(d: Db, tree: string, dir: string): AsyncGenerator<{ path: string; entry: RawEntry }> {
   const top = canonicalDir(dir);
-  const root = await entryAt(d, ref, top);
+  const root = await findPath(d, tree, top);
 
   async function* visit(tree: string, prefix: string, row?: Sized): AsyncGenerator<{ path: string; entry: RawEntry }> {
     const entries = chargedTreeEntries(d, tree, await treeBody(d, tree, row));
@@ -259,8 +259,11 @@ async function* filesBelow(d: Db, ref: string, dir: string): AsyncGenerator<{ pa
 
 export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {
   const out: string[] = [];
+  const found = await readCommitAt(d, ref);
 
-  for await (const { path } of filesBelow(d, ref, dir)) {
+  if (found === null) return out;
+
+  for await (const { path } of filesBelow(d, found.commit.tree, dir)) {
     d.meter.charge("bytes", Buffer.byteLength(path));
     out.push(path);
   }
@@ -274,8 +277,8 @@ export interface ExportedFile {
   bytes: Uint8Array;
 }
 
-export async function* exportedFiles(d: Db, ref: string, dir: string, reader: () => Db): AsyncGenerator<ExportedFile> {
-  for await (const { path, entry } of filesBelow(d, ref, dir)) {
+export async function* exportedFiles(d: Db, tree: string, dir: string, reader: () => Db): AsyncGenerator<ExportedFile> {
+  for await (const { path, entry } of filesBelow(d, tree, dir)) {
     if (isFile(entry)) yield { path, mode: entry.mode, bytes: await fileBytes(reader(), entry.oid) };
   }
 }

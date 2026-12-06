@@ -41,7 +41,7 @@ async function pushedTree(repo: Repository, entries: [string, Buffer, string][])
   }
 }
 
-async function exported(files: AsyncGenerator<ExportedFile>): Promise<[string, string, string][]> {
+async function exported({ files }: { files: AsyncGenerator<ExportedFile> }): Promise<[string, string, string][]> {
   const out: [string, string, string][] = [];
 
   for await (const f of files) out.push([f.path, f.mode, Buffer.from(f.bytes).toString()]);
@@ -235,7 +235,7 @@ describe("exportFiles", () => {
 
     const sizes: [string, number][] = [];
 
-    for await (const f of await repo.exportFiles("main")) sizes.push([f.path, f.bytes.length]);
+    for await (const f of (await repo.exportFiles("main")).files) sizes.push([f.path, f.bytes.length]);
 
     assert.deepEqual(sizes, [["x", 30 << 20], ["y", 30 << 20], ["z", 30 << 20]]);
   });
@@ -253,14 +253,14 @@ describe("exportFiles", () => {
     await exported(read);
     open.push(await gcOutcome());
 
-    const closed = await repo.exportFiles("main");
+    const { files: closed } = await repo.exportFiles("main");
 
     await closed.next();
     open.push(await gcOutcome());
     await closed.return(undefined);
     open.push(await gcOutcome());
 
-    const left = await repo.exportFiles("main");
+    const { files: left } = await repo.exportFiles("main");
 
     open.push(await gcOutcome());
     await new Promise((r) => setTimeout(r, 120));
@@ -268,5 +268,34 @@ describe("exportFiles", () => {
     await assert.rejects(left.next(), /the files were not read for 0.05 s; the export was aborted/);
 
     assert.deepEqual(open, ["deferred", "ran", "deferred", "ran", "deferred", "ran"]);
+  });
+
+  it("exports the commit its ref named when it opened, and returns that commit's id: a commit that lands before the first read is not exported", async () => {
+    const repo = await newRepo();
+    const first = await repo.commit({ changes: { a: "1\n" }, message: "one" });
+    const opened = await repo.exportFiles("main");
+
+    await repo.commit({ expect: first.commit, changes: { a: "2\n" }, message: "two" });
+
+    assert.deepEqual({ commit: opened.commit, files: await exported(opened) }, { commit: first.commit, files: [["a", "100644", "1\n"]] });
+  });
+
+  it("closed while its read of a file is paused frees its share within the idle limit, so a gc runs, and the paused read ends with nothing", async () => {
+    const sql = memorySql();
+    const { commit } = await (await newRepo(sql)).commit({ changes: { a: "a\n" }, message: "m" });
+    const blob = (await (await newRepo(sql)).stat(commit, "a"))?.oid ?? "";
+    const paused = gated(sql, (_, params) => params.some((p: SqlValue) => String(p).includes(blob)));
+    const repo = new Repository(paused.sql, { limits: LIMITS, streamIdleMs: 50 });
+    const { files } = await repo.exportFiles("main");
+    const reading = files.next();
+
+    await paused.reached;
+
+    const closing = files.return(undefined);
+    const gc = "deferred" in (await repo.gc(1000)) ? "deferred" : "ran";
+
+    paused.release();
+
+    assert.deepEqual({ gc, closed: await closing, read: await reading }, { gc: "ran", closed: { done: true, value: undefined }, read: { done: true, value: undefined } });
   });
 });

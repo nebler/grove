@@ -58,8 +58,19 @@ export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => vo
   return stream;
 }
 
+function settledWithin(work: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+
+    timer.unref();
+    work.finally(() => clearTimeout(timer)).then(() => resolve(), reject);
+  });
+}
+
 export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: Release, idleMs: number, abandoned = `the pack was not read for ${idleMs / 1000} s; the fetch was aborted`): AsyncGenerator<T> {
   let idle = false;
+  let reading = false;
+  let closed = false;
   let freed: Promise<void> | undefined;
 
   const free = () =>
@@ -67,7 +78,7 @@ export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: 
       clearTimeout(timer);
 
       try {
-        await chunks.return(undefined);
+        await (reading ? settledWithin(chunks.return(undefined), idleMs) : chunks.return(undefined));
       } finally {
         release();
       }
@@ -82,19 +93,43 @@ export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: 
 
   timer.unref();
 
-  return closeOnStreamEnd(async function* () {
+  const stream = closeOnStreamEnd(async function* () {
     for (;;) {
       clearTimeout(timer);
 
       if (idle) throw new Error(abandoned);
 
-      const r = await chunks.next();
+      let r: IteratorResult<T>;
 
-      if (r.done) return;
+      reading = true;
+
+      try {
+        r = await chunks.next();
+      } catch (e) {
+        if (closed) return;
+
+        throw e;
+      } finally {
+        reading = false;
+      }
+
+      if (r.done || closed) return;
 
       timer = setTimeout(abort, idleMs);
       timer.unref();
       yield r.value;
     }
   }, free);
+
+  const returned = stream.return.bind(stream);
+
+  stream.return = (value: undefined) => {
+    if (!reading) return returned(value);
+
+    closed = true;
+
+    return free().then(() => ({ done: true, value }));
+  };
+
+  return stream;
 }
