@@ -10,6 +10,7 @@ import { listed } from "../src/staged.js";
 import { Admission, listedReservation } from "../src/admission.js";
 import { BusyError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon, hashObject } from "../src/format/addon.js";
+import { OBJECT_INSERT_ROWS } from "../src/limits.js";
 import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
 import { UNSTORED } from "../src/receive.js";
 import { ObjectBatch } from "../src/storage.js";
@@ -409,12 +410,12 @@ describe("writes", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
     const before = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
-    const d = (await repo.list("main", "")).find((e) => e.name === "d")?.oid ?? "";
     const buffer = Buffer.from("before");
+    const filling = Object.fromEntries(Array.from({ length: OBJECT_INSERT_ROWS }, (_, i) => [`d/n${i}`, `file ${i}`]));
 
     const changing = (s: Sql): Sql => ({
       execute: (q, ...p) => {
-        if (q.includes("FROM objects") && p.includes(d)) buffer.fill("x");
+        if (q.startsWith("INSERT OR IGNORE INTO objects")) buffer.fill("x");
 
         return s.execute(q, ...p);
       },
@@ -423,9 +424,21 @@ describe("writes", () => {
 
     const metrics = await repo.metrics();
 
-    await assert.rejects(new Repository(changing(sql)).commit({ changes: { f: buffer, "d/x": "new" }, message: "changed" }), /changed while it was committed/);
+    await assert.rejects(new Repository(changing(sql)).commit({ changes: { f: buffer, "d/x": "new", ...filling }, message: "changed" }), /changed while it was committed/);
     assert.deepEqual([await repo.resolve("main"), await repo.metrics(), text(await repo.read("main", "d/x"))], [before.commit, metrics, "old"]);
     await clonesWhole(repo, before.commit);
+  });
+
+  it("a commit reads the trees on its paths a level at a time: three files two directories deep in three places take one statement for the root and one a level", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { "a/b/x": "1", "c/d/x": "2", "e/f/x": "3", g: "4" }, message: "base" });
+    const root = (await repo.readCommit(commit))?.tree ?? "";
+    const statements: string[] = [];
+    const d = dbOf(spied(sql, (q) => void statements.push(q.slice(0, 28))));
+    const edited = await editTree(d, root, [["a/b/y", { text: "1" }, undefined], ["c/d/y", { text: "2" }, undefined], ["e/f/y", { text: "3" }, undefined]], meterOf());
+
+    assert.deepEqual([statements, [...edited.entries.keys()]], [Array(3).fill("SELECT j.value AS oid, o.typ"), ["a", "c", "e", "g"]]);
   });
 
   it("a commit's edited trees are charged before they are held: with no room the root's tree is not read, and nothing is", async () => {

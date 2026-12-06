@@ -870,8 +870,10 @@ tip's meter `P`:
   read whole up to a commit of exactly 1 MiB, a delta tip up to a message of 524,052 bytes, its base
   and itself both charged).
 - `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
-  one at a time on the meter `T`, each charged its stored size from its lookup before its body is
-  read, into the edit's state; then it writes, holding a batch under 8 MiB and the copy SQLite binds
+  a level at a time on the meter `T`: one lookup for every tree at that depth on any of its paths
+  (a directory a change deletes is not read below), their stored sizes reserved together before any
+  body is read, and each directory charged to the edit before its tree is read into the edit's state
+  (`test/writes.test.ts`: three files two directories deep take one statement for the root and one a level); then it writes, holding a batch under 8 MiB and the copy SQLite binds
   of it, and the one blob or commit being compressed, `c(o) = o + 2 × deflateBound(o)` (its bytes,
   zlib's pieces and their join; trees are compressed within `E`, and the room writing needs is
   checked before a row is written). The quarantine statement's JSON of at most 200 ids is a few KiB.
