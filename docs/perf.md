@@ -9,6 +9,109 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## The store as an agent's workspace on Rivet (2026-12-06, `d06c93c`)
+
+`pnpm --filter grove-rivet bench:workspace` calls the repository and namespace actors through
+RivetKit 3.1.1 on the embedded engine. `pnpm --filter grove-rivet bench:workspace --sqlite` runs
+matching changes and reads on a `node:sqlite` file in rollback-journal mode. Both ran on the same
+Hetzner VM (4 Neoverse-N1 arm64 vCPUs, 7,720 MiB RAM, Ubuntu 26.04.1, ext4), with Node 22.23.5
+and the release addon. `scripts/dev.sh build` and `start` set the actor's 2 GiB container limit,
+1,024 VFS cache pages, and 32 MiB engine block cache. Each run began below 0.5 one-minute load
+and held `/root/grove-bench.flock`.
+
+The first tree keeps `bench:workspace`'s 10,000 paths, 20 files per leaf directory, and its 4 and
+3 MiB files. It divides the other initial sizes by eight to fit RivetKit's 32 MiB action limit.
+The resulting 16,848,035 bytes of text go in one commit, followed by 1,000 commits that change
+1 to 5 files each (3,062 paths changed across those commits). Diff across the last 100 commits
+lists 308 paths. The two small reads use fixed paths so the awake and after-idle calls read the
+same bytes. Rivet forks through the namespace action. SQLite forks with `VACUUM INTO`.
+
+Times are medians, with minimum and maximum in parentheses. The byte counts are medians of the
+BARE HTTP action bodies the client sends and reads. SQLite statement counts are calls to
+`execute`, excluding the adapter's transaction boundaries. Each Rivet after-idle sample follows
+35 s without a call to the source repository. The lifecycle hooks logged a sleep and a wake for all
+nine reads. The corresponding SQLite sample includes closing and reopening the database handle
+with the operating system's file cache in place.
+
+| Operation | n | Rivet ms | `node:sqlite` ms | Actor request / response (bytes) | SQLite statements |
+|---|---:|---:|---:|---:|---:|
+| First tree, 10,000 files | 3 | 1,882 (1,855–2,050) | 972 (933–1,141) | 17,153,589 / 137 | 173 |
+| Commit 1–5 files | 1000 | 32.8 (21.4–74.5) | 16.7 (11.2–29.7) | 13,539 / 178 | 34 (26–42) |
+| Read small file at tip | 50 | 7.47 (6.49–13.2) | 1.01 (0.95–3.74) | 36 / 676 | 8 |
+| Read small file 500 back | 50 | 7.72 (6.37–9.71) | 1.02 (0.92–5.85) | 74 / 964 | 7 |
+| Read 4 MiB at tip | 10 | 636 (572–770) | 14.4 (12.7–22.6) | 32 / 5,592,432 | 8 |
+| List 20 files | 50 | 7.54 (6.33–18.1) | 1.06 (0.92–7.38) | 24 / 1,563 | 7 |
+| List root | 50 | 5.89 (4.90–7.67) | 0.54 (0.48–0.72) | 10 / 73 | 4 |
+| Stat a file | 50 | 8.43 (7.01–15.8) | 1.19 (1.08–6.15) | 37 / 72 | 8 |
+| Log 50 commits | 20 | 23.6 (20.7–30.4) | 6.91 (6.33–13.2) | 20 / 13,407 | 52 |
+| Log 50, offset 500 | 20 | 25.1 (22.7–29.6) | 7.59 (7.26–14.0) | 30 / 13,406 | 53 |
+| Diff 100 commits back | 20 | 256 (242–274) | 96.9 (92.6–109) | 88 / 15,907 | 588 |
+| Fork | 5 | 98.4 (95.9–160) | 64.8 (62.4–65.5) | 18 / 274 | 1 |
+| First commit on fork | 5 | 582 (503–739) | 19.0 (17.5–22.6) | 17,754 / 178 | 34 (34–42) |
+| Read tip after idle | 3 | 66.2 (52.2–85.4) | 1.58 (1.48–2.08) | 36 / 676 | 8 |
+| Read 500 back after idle | 3 | 62.7 (61.4–79.9) | 1.32 (1.30–1.59) | 74 / 964 | 7 |
+| Read 4 MiB after idle | 3 | 898 (892–911) | 17.6 (12.9–18.9) | 32 / 5,592,432 | 8 |
+
+The first 100 and last 100 small commits took 35.5 ms (24.6–74.5) and 32.5 ms (21.4–54.5)
+on Rivet. On SQLite they took 17.9 ms (12.6–26.6) and 17.0 ms (11.8–23.9).
+
+The unscaled `grove-store` benchmark also ran on the same host, with Node 24.22.0 and Git 2.53.0.
+It completed in 44 s. Its 79.2 MiB first tree took 1,772 ms (1,698–1,913, n=3), small commits
+took 16 ms (9.05–76, n=1,000), and the 4 MiB read took 14 ms (13–40, n=10). Its diff of 294
+paths took 69 ms (67–101, n=20). `VACUUM INTO` took 131 ms (124–144, n=5), and the first commit
+on the file clone took 41 ms (37–42, n=5). Process peak RSS was 163 MiB with the input tree held,
+447 MiB after its three first commits, and 595 MiB at the end of the run.
+
+A separate probe wrapped SQLite `execute` and the transaction callback on each backend and sampled
+V8 stacks. The figures below come from that probe. Statement shares use summed statement time
+divided by summed action or store-call time.
+
+- The first tree ran 182 statements on Rivet and 173 on the file. Statements took a median
+  559 ms and 211 ms, or 30% and 19% of the call. Each backend bound a median of 5,826,211 bytes
+  of compressed objects across 53 insert statements.
+- Small commits ran 39 statements (31–47) on Rivet. Their median statement time was 18.6 ms
+  (10.9–49.1), 62% of the action. Starting and finishing transactions took 4.52 ms (3.14–43.1),
+  15%. On the file those stages took 6.08 ms (3.59–13.2) and 5.77 ms (4.28–16.3), 34% and 32%
+  of the call. The file adapter prepares each statement on each call.
+- Awake reads, lists, and stat ran the same statement counts in the actor as on the file. The
+  actor's small tip read spent 3.13 ms in eight statements, 73% of the action. `log` ran 52
+  statements and 53 with offset 500. The SQLite time was 18.0 and 18.9 ms, or 73% and 76% of the
+  actor action. Each log fetched 50 commit bodies individually.
+- Diff ran 588 statements on both backends, 586 for loose objects. Statements took 201 ms
+  (187–227) on Rivet and 55.3 ms (51.4–73.8) on the file, 71% and 44% of the call. The probe
+  counted the untimed call that verifies the result length as well as the 20 timed diffs.
+- The namespace fork ran nine statements. The fork's wake hook ran five and its seal ran 12.
+  The first commit on the fork ran 39 (39–47). In that commit the actor spent 662 ms (590–869)
+  in statements, 98% of action time. Object-candidate queries accounted for 87%. Finishing the
+  transaction took 4.08 ms (3.47–5.63). Across the five forks and first commits, the server
+  process used 1.10 CPU seconds and the engine used 5.90 over 4.25 s of wall time.
+
+The probe's 4 MiB awake read took 744 ms (629–772, n=10) at the client and 23.8 ms (21.2–26.3)
+inside the actor action. The statements returned 2,209,442 characters of hex, including the
+commit and tree bodies. The store decodes the hex, inflates the blob, and copies the result for
+the caller. RivetKit's BARE action wraps CBOR, whose compatibility encoder converts the returned
+bytes to base64. The server's V8 profile put 86% of non-idle samples in garbage collection and
+8.7% in base64 encoding, including its callees. The server process used 8.45 CPU seconds and
+the engine used 0.51 across the ten reads. In the first-tree phase, zlib's synchronous wrapper
+accounted for 32% of the server's non-idle samples. On the SQLite file, zlib's synchronous chunk
+processing accounted for 31% during the first tree, and `prepare`, `all`, and `exec` accounted
+for 20%, 13%, and 22% during small commits.
+
+In one profiled read of each size and ref after sleep, the wake hook ran five statements and
+took 2.0–2.5 ms. The small tip and historical reads spent 31.4 and 26.0 ms in their own
+statements, out of 102 and 70.3 ms at the client. The large read spent 46.5 ms in statements,
+out of 935 ms at the client.
+
+The actor's process RSS, sampled about every 10 ms, rose from its starting value to the
+sampled peak by a median 103 MiB (39–129, n=3) during a first tree. For small commits the
+median rise was 0 MiB (0–1.12, n=1,000). In those small commits V8's heap grew by a median
+1.01 MiB between entry and return on both backends. The range was −49.7 to +1.84 MiB in the
+actor and −32.1 to +1.66 MiB on the file, with collections during the run. The file adapter's
+process RSS rose by 16.9 MiB (7.05–29.6, n=3) between entry and return of the first tree. During
+the 4 MiB reads, actor process RSS rose to a sampled peak a median 17.3 MiB above its value
+at the start of the call (2.11–129, n=10). These process readings include reused allocator
+memory and have no allocation-by-request attribution.
+
 ## Where a push's memory goes on Rivet (2026-11-24, `34e05ee`)
 
 One workerd-sized push (`/root/grove-work/workerd.git`, `main`, 132,563 objects, 94 MiB of packs) on a

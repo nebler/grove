@@ -11,7 +11,8 @@
     "./start": "./src/start.ts"
   },
   "scripts": {
-    "start": "tsx src/server.ts"
+    "start": "tsx src/server.ts",
+    "bench:workspace": "tsx scripts/workspace-actor-bench.ts"
   },
   "dependencies": {
     "grove-artifacts": "workspace:*",
