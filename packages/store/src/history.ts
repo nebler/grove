@@ -1,6 +1,6 @@
-import { READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
+import { READ_BATCH_IDS, READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
 import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
-import { LimitError, NotFoundError } from "./errors.js";
+import { LimitError, MissingObject, NotFoundError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
 import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
@@ -57,6 +57,22 @@ async function firstParentOf(d: Db, oid: string): Promise<string | null> {
   return c.parents[0] ?? null;
 }
 
+async function* commitPage(d: Db, from: string, limit: number): AsyncGenerator<CommitInfo> {
+  const most = Math.min(limit, READ_BATCH_IDS, d.meter.left("items"));
+
+  if (most === 0) d.meter.refuse("items");
+
+  const ids = await d.firstParentPage(from, most);
+
+  for await (const [id, body] of d.bodiesInOrder(ids)) {
+    if (body === undefined) throw new MissingObject(`missing object ${id}`);
+
+    if (body.type !== "commit") break;
+
+    yield commitInfo(id, parseCommit(body.data));
+  }
+}
+
 export async function log(d: Db, ref: string, limit: number, skip: number, after?: string): Promise<CommitInfo[]> {
   const out: CommitInfo[] = [];
   let at = after === undefined ? await resolve(d, ref) : await firstParentOf(d, after);
@@ -70,18 +86,18 @@ export async function log(d: Db, ref: string, limit: number, skip: number, after
   }
 
   while (at && out.length < limit) {
-    d.meter.charge("items", 1);
+    const page = commitPage(d, at, limit - out.length);
 
-    const c = await readCommitObject(d, at);
+    at = null;
 
-    if (!c) break;
+    for await (const c of page) {
+      returnedCodeUnits += commitInfoCodeUnits(c);
 
-    returnedCodeUnits += commitInfoCodeUnits(c);
+      if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
 
-    if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
-
-    out.push(commitInfo(at, c));
-    at = c.parents[0] ?? null;
+      out.push(c);
+      at = c.parents[0] ?? null;
+    }
   }
 
   return out;

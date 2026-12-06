@@ -315,7 +315,7 @@ describe("limits charged where bytes are read", () => {
     const runs = await Promise.all([[0, 3], [3, 3], [100, 3], [100, 10]].map(async ([items = 0, skip = 0]) => {
       const meter = meterOf({ items });
       const leftAsItRan: number[] = [];
-      const watched = spied(sql, (q) => void (q.includes("FROM parents") && leftAsItRan.push(meter.left("items"))));
+      const watched = spied(sql, (q) => void (q.includes("max(n) AS n") && leftAsItRan.push(meter.left("items"))));
       const logged = await log(dbOf(watched, meter), "main", 1, skip).then((c) => c.length, (e: Error) => e.message);
 
       return { items, skip, leftAsItRan, logged, left: meter.left("items") };

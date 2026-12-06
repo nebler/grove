@@ -554,6 +554,16 @@ export const STATEMENTS = {
     values: { tuple: "(?, ?, ?, ?)", widths: [ID, TYPE, NUMBER, Number.POSITIVE_INFINITY], most: OBJECT_INSERT_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
   }),
+
+  firstParentPage: charged<{ oid: string }, [oid: string, most: number]>({
+    text: `WITH RECURSIVE page(oid, n) AS (SELECT ?, 0
+        UNION ALL SELECT p.parent, l.n + 1 FROM page l JOIN parents p ON p.oid = l.oid
+        WHERE p.parent <> '' AND NOT EXISTS (SELECT 1 FROM parents o WHERE o.oid = l.oid AND o.parent <> p.parent) LIMIT ?)
+      SELECT oid FROM page ORDER BY n LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (oid, most) => [oid, most], most: (_, most) => most,
+    columns: { oid: ID }, sized: {},
+    charge: (_, most) => ({ items: most }), used: (rows) => rows.length,
+  }),
 };
 
 export { TABLES };

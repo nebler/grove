@@ -189,7 +189,7 @@ describe("reads", () => {
 
     for (const [name, reader, want] of readers) {
       let held = "";
-      const g = gated(memorySql(), (q, p) => q.includes("length(z) AS stored") && p.includes(held));
+      const g = gated(memorySql(), (q, p) => held !== "" && q.includes("AS compressedHex") && p.some((value) => String(value).includes(held)));
       const repo = new Repository(g.sql);
 
       await repo.init({ defaultBranch: "main" });

@@ -507,7 +507,7 @@ describe("Repository: log", () => {
     }
   });
 
-  it("an offset of 998 on a line of 1,000 commits skips them in one query, 8 statements in all", async () => {
+  it("an offset of 998 on a line of 1,000 commits reads the skip and the remaining ids in one query each", async () => {
     const git = fastImported(1000, Infinity);
     const statements: string[] = [];
     const repo = await newRepo(spied(memorySql(), (q) => void statements.push(q)));
@@ -519,10 +519,25 @@ describe("Repository: log", () => {
       const logged = (await repo.log("main", { offset: 998, limit: 5 })).map((c) => c.oid);
 
       assert.deepEqual(logged, git.run("log", "--skip=998", "-n", "5", "--format=%H", "main").split("\n"));
-      assert.equal(statements.filter((q) => q.includes("FROM parents")).length, 1);
-      assert.equal(statements.length, 8);
+      assert.deepEqual(statements.flatMap((q) => q.includes("FROM parents") ? [q.includes("max(n) AS n")] : []), [true, false]);
     } finally {
       git.remove();
     }
+  });
+
+  it("reads the first-parent ids and bodies of a page of loose commits in one query each", async () => {
+    const reads: number[] = [];
+
+    const repo = await newRepo(spied(memorySql(), (q, rows) => {
+      if (q.includes("FROM parents") || q.includes("o.type <> 'blob'")) reads.push(rows.length);
+    }));
+
+    for (let i = 0; i < 6; i++) await repo.commit({ changes: { file: String(i) }, message: String(i) });
+
+    reads.length = 0;
+
+    const logged = await repo.log("main", { limit: 4 });
+
+    assert.deepEqual({ messages: logged.map((c) => c.message), reads }, { messages: ["5\n", "4\n", "3\n", "2\n"], reads: [4, 4] });
   });
 });

@@ -590,6 +590,25 @@ export class Db {
 
     return r?.v ?? null;
   }
+
+  async firstParentPage(oid: string, most: number): Promise<string[]> {
+    const rows = await this.sql.charged(this.meter, "firstParentPage", oid, most);
+
+    return rows.map((r) => r.oid);
+  }
+
+  async *bodiesInOrder(oids: string[]): AsyncGenerator<[string, Body | undefined]> {
+    const sized = new Map((await this.lookUp(oids)).map((row) => [row.oid, row]));
+
+    for (const batch of runs(oids, (oid) => sized.get(oid)?.size ?? 0)) {
+      const objects = batch.flatMap((oid) => sized.get(oid) ?? []);
+      const bodies = new Map<string, Body>();
+
+      for await (const body of this.bodies(objects)) bodies.set(body.oid, body);
+
+      for (const oid of batch) yield [oid, bodies.get(oid)];
+    }
+  }
 }
 
 export async function insertParentRows(sql: Gate, rows: [string, string][]): Promise<void> {
