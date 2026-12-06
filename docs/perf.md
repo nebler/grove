@@ -9,6 +9,39 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## The workspace before and after the layer-2 work, one session (2026-12-06, `4e3c45b` against `50efe88`)
+
+`workspace-actor-bench.ts` (Rivet), then with `--sqlite` (the file), on the Hetzner host of the sections
+below, each revision in its own container built by `scripts/dev.sh build` and `start` from a clean
+export, one after the other in the same hour, each run below 0.5 one-minute load and under the shared
+benchmark lock. `4e3c45b` is the first revision with the benchmark; `50efe88` is after the API
+changes, the read and write paths and every review fix. Medians, one run of each; n as in the
+sections below. Statements are the file adapter's.
+
+| Operation | Rivet ms | `node:sqlite` ms | Statements |
+|---|---:|---:|---:|
+| First tree, 10,000 files | 1,909 → 1,810 | 966 → 959 | 173 → 165 |
+| Commit of 1 to 5 files | 33.0 → 24.5 | 16.9 → 13.4 | 34 → 14 |
+| Read small file at tip | 8.80 → 7.28 | 1.02 → 0.69 | 8 → 6 |
+| Read 4 MiB at tip | 655 → 66.0 | 15.1 → 13.4 | 8 → 6 |
+| List 20 files | 7.62 → 7.75 | 1.05 → 0.66 | 7 → 5 |
+| List root | 5.98 → 4.93 | 0.54 → 0.23 | 4 → 2 |
+| Stat a file | 8.03 → 7.31 | 1.23 → 0.68 | 8 → 6 |
+| Log 50 commits | 25.1 → 10.4 | 6.91 → 2.08 | 52 → 3 |
+| Log 50, offset 500 | 26.2 → 11.6 | 7.32 → 2.88 | 53 → 4 |
+| Diff 100 commits back, 308 paths | 256 → 55.0 | 101 → 38.4 | 588 → 7 |
+| Fork | 93.4 → 115 | 67.5 → 73.4 | 1 → 1 |
+| First commit on the fork | 504 → 469 | 19.3 → 19.1 | 34 → 14 |
+| Read small file after idle | 63.0 → 61.2 | 1.78 → 2.62 | 8 → 6 |
+| Read 4 MiB after idle | 896 → 153 | 18.3 → 12.8 | 8 → 6 |
+
+The fork's ranges overlap (87 to 160 ms before, 106 to 167 after, n = 5) and it runs no statement of
+the store's that changed; its difference was not investigated. The first commit on a fork gained less
+here than in the write path's own runs (22% there, 7% here): the review fix that hands the check only
+the objects a commit inserted added a statement, and five samples of a cold fork spread widely
+(465 to 678 ms before, 429 to 579 after). On Rivet a small read or list still costs about 5 to 7 ms
+with 2 to 6 statements: the action's own round trip, which the store does not control.
+
 ## File and history reads on Hetzner (2026-12-06)
 
 The before revision is `4e3c45b` and the after revision is `76655e0`. The warm results use the
