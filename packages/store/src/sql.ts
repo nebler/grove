@@ -20,8 +20,9 @@ type ArgsOf<N extends Name> = Parameters<Catalogue[N]["params"]>;
 
 export type RowOf<N extends Name> = Catalogue[N] extends { readonly row?: infer R } ? R : never;
 
-export type Lent<A extends unknown[]> = (sql: Sql, ...args: A) => Promise<void>;
+export type LentSql = Pick<Sql, "execute">;
 
+export type Lent<A extends unknown[]> = (sql: LentSql, ...args: A) => Promise<void>;
 
 interface Compiled {
   declared: Declared;
@@ -82,6 +83,30 @@ function tuples(name: string, values: Values<unknown[]>, args: unknown[]): strin
   if (!(Number.isSafeInteger(n) && n >= 1 && n <= values.most)) throw new RangeError(`${name} writes 1 to ${values.most} rows, not ${n}`);
 
   return Array.from({ length: n }, () => values.tuple).join(", ");
+}
+
+async function lentFor(sql: Sql, part: (lent: LentSql) => Promise<void>): Promise<void> {
+  const started: Promise<unknown>[] = [];
+  let open = true;
+
+  const lent: LentSql = {
+    execute: <R extends Row = Row>(text: string, ...params: SqlValue[]): Promise<R[]> => {
+      if (!open) return Promise.reject(new Error("the handle a commit lent its alongside is closed: the host's part has settled"));
+
+      const running = sql.execute<R>(text, ...params);
+
+      started.push(running);
+
+      return running;
+    },
+  };
+
+  try {
+    await part(lent);
+  } finally {
+    open = false;
+    await Promise.allSettled(started);
+  }
 }
 
 export const gateOf = (sql: Sql) => new Gate(sql);
@@ -165,7 +190,7 @@ export class Gate {
   lend<A extends unknown[]>(part: Lent<A>, ...args: A): Promise<void> {
     if (!this.#inTransaction) throw new Error("only a transaction's gate lends the host its own handle");
 
-    return part(this.#sql, ...args);
+    return lentFor(this.#sql, (sql) => part(sql, ...args));
   }
 
   #most(name: string, args: unknown[]): number {

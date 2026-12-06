@@ -3,7 +3,7 @@ import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Meter } from "../src/meter.js";
-import { Gate, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
+import { Gate, type LentSql, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
 import { type Compiled, compiled, each, lineOf, optionsOf } from "./source-types.js";
 
 const inType = (n: ts.Node): boolean => n.parent !== undefined && (ts.isTypeNode(n.parent) || inType(n.parent));
@@ -126,16 +126,15 @@ describe("the gate is the only way to SQLite", () => {
     });
   });
 
-  it("a gate outside a transaction lends the host nothing, and a transaction's gate lends the handle of that transaction alone", async () => {
-    const outer = host([]).sql;
-    const inner = host([]).sql;
-    const sql: Sql = { ...outer, transaction: (fn) => fn(inner) };
-    const lent: Sql[] = [];
-    const keep = async (tx: Sql) => void lent.push(tx);
+  it("a gate outside a transaction lends the host nothing, and a transaction's gate lends statements that run on that transaction's handle alone", async () => {
+    const outer = host([]);
+    const inner = host([]);
+    const sql: Sql = { ...outer.sql, transaction: (fn) => fn(inner.sql) };
+    const run = async (tx: LentSql) => void (await tx.execute("SELECT ?", 1));
 
-    assert.throws(() => gateOf(sql).lend(keep), /only a transaction's gate/);
-    await gateOf(sql).transaction((gate) => gate.lend(keep));
-    assert.deepEqual(lent.map((tx) => tx === inner), [true]);
+    assert.throws(() => gateOf(sql).lend(run), /only a transaction's gate/);
+    await gateOf(sql).transaction((gate) => gate.lend(run));
+    assert.deepEqual({ outer: outer.ran, inner: inner.ran }, { outer: [], inner: [["SELECT ?", [1]]] });
   });
 });
 

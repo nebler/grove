@@ -28,7 +28,7 @@ export { ConflictError, BusyError, InputError, LimitError, NotFoundError, ReadOn
 
 export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 
-export { type Lent, type Row, type Sql, type SqlValue } from "./sql.js";
+export { type Lent, type LentSql, type Row, type Sql, type SqlValue } from "./sql.js";
 
 export { fullRef } from "./storage.js";
 

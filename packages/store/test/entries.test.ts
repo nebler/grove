@@ -16,7 +16,7 @@ describe("the package's entries", () => {
   it("the root exports the file store, refs, history, upkeep, errors and the Sql seam, and nothing of the git transport", () => {
     assert.deepEqual(exportsOf("index.ts"), [
       "Admission", "BusyError", "Change", "CommitInfo", "CommitInput", "CommitOptions", "CommitTime", "Committed", "ConflictError", "ExportedFile", "FileChange", "FileMode",
-      "GcOutcome", "GcResult", "Hooks", "InputError", "Lent", "LimitError", "Limits", "Log", "LogOptions", "MAX_PATH", "Metrics", "NotFoundError", "ObjectType", "PathStat",
+      "GcOutcome", "GcResult", "Hooks", "InputError", "Lent", "LentSql", "LimitError", "Limits", "Log", "LogOptions", "MAX_PATH", "Metrics", "NotFoundError", "ObjectType", "PathStat",
       "Person", "ReadOnlyError", "RefChange", "RefMove", "RefResult", "Repository", "RepositoryOptions", "Row", "SealOptions", "Settings", "Sql", "SqlValue", "TreeEntry",
       "fullRef", "minBudget", "silent", "unlimited", "validRefName", "worstCase",
     ]);

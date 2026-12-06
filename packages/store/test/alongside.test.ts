@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Admission } from "../src/admission.js";
-import type { Committed } from "../src/commit.js";
+import type { CommitOptions, Committed } from "../src/commit.js";
 import { ConflictError, InputError } from "../src/errors.js";
 import { Repository } from "../src/repository.js";
 import type { Sql, SqlValue } from "../src/sql.js";
 import { newRepo } from "./repos.js";
-import { memorySql } from "./sqlite.js";
+import { gated, memorySql } from "./sqlite.js";
 
 const PROD_LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 
@@ -25,9 +25,10 @@ async function everyRow(sql: Sql): Promise<Record<string, string[]>> {
   return out;
 }
 
-async function hosted(): Promise<{ sql: Sql; repo: Repository; first: Committed }> {
-  const sql = memorySql();
-  const repo = await newRepo(sql);
+type Handle = Parameters<NonNullable<CommitOptions["alongside"]>>[0];
+
+async function hosted(sql = memorySql(), through: Sql = sql): Promise<{ sql: Sql; repo: Repository; first: Committed }> {
+  const repo = await newRepo(through);
 
   await sql.execute("CREATE TABLE host_notes (commit_id TEXT, note TEXT)");
 
@@ -38,7 +39,7 @@ async function hosted(): Promise<{ sql: Sql; repo: Repository; first: Committed 
 
 const notes = async (sql: Sql) => (await sql.execute<{ commit_id: string; note: string }>("SELECT commit_id, note FROM host_notes")).map((r) => [r.commit_id, r.note]);
 
-const note = (text: string) => async (tx: Sql, { commit }: Committed) => void (await tx.execute("INSERT INTO host_notes VALUES (?, ?)", commit, text));
+const note = (text: string) => async (tx: Handle, { commit }: Committed) => void (await tx.execute("INSERT INTO host_notes VALUES (?, ?)", commit, text));
 
 describe("a commit inside the host's transaction", () => {
   it("lands with the host's rows, which see the new commit's id", async () => {
@@ -56,7 +57,7 @@ describe("a commit inside the host's transaction", () => {
     const { sql, repo, first } = await hosted();
     const before = await everyRow(sql);
 
-    const failing = async (tx: Sql, done: Committed) => {
+    const failing = async (tx: Handle, done: Committed) => {
       await note("half")(tx, done);
       throw new Error("the host changed its mind");
     };
@@ -81,6 +82,43 @@ describe("a commit inside the host's transaction", () => {
 
     await assert.rejects(repo.commit({ expect: first.commit, changes: { ".gitmodules": gitmodules }, message: "bad" }, { alongside: async () => void ran.push("ran") }), InputError);
     assert.deepEqual({ ran, rows: await notes(sql), main: await repo.resolve("main") }, { ran: [], rows: [], main: first.commit });
+  });
+
+  it("lends a handle that has no transaction and refuses a statement once the host's part has settled: a row inserted through it after the commit returned is not stored", async () => {
+    const { sql, repo, first } = await hosted();
+    const kept: Handle[] = [];
+
+    await repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside: async (tx) => void kept.push(tx) });
+
+    const late = await Promise.all(kept.map((tx) => tx.execute("INSERT INTO host_notes VALUES ('late', 'late')").then(() => "stored", (e: Error) => e.message)));
+
+    assert.deepEqual({ keys: kept.map((tx) => Object.keys(tx)), late, rows: await notes(sql) }, {
+      keys: [["execute"]],
+      late: ["the handle a commit lent its alongside is closed: the host's part has settled"],
+      rows: [],
+    });
+  });
+
+  it("waits, before its transaction ends, for a statement the host's part started and did not await: the row lands with the commit, before the commit returns", async () => {
+    const sql = memorySql();
+    const paused = gated(sql, (q) => q.startsWith("INSERT INTO host_notes"));
+    const { repo, first } = await hosted(sql, paused.sql);
+    const events: string[] = [];
+    const started: Promise<void>[] = [];
+
+    const unawaited = async (tx: Handle, { commit }: Committed) => void started.push(tx.execute("INSERT INTO host_notes VALUES (?, ?)", commit, "unawaited").then(() => void events.push("statement")));
+
+    const committing = repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside: unawaited }).then((c) => (events.push("committed"), c));
+
+    await paused.reached;
+    await new Promise((r) => setImmediate(r));
+    events.push("released");
+    paused.release();
+
+    const second = await committing;
+
+    await Promise.all(started);
+    assert.deepEqual({ events, rows: await notes(sql) }, { events: ["released", "statement", "committed"], rows: [[second.commit, "unawaited"]] });
   });
 
   it("holds the repository's lock while the host's part runs: a gc then defers, and runs once the commit is done", async () => {

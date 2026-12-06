@@ -95,8 +95,12 @@ check never calls it), if it throws the transaction rolls back and no object, qu
 change lands, and it runs under the commit's share of the lock and its admission, so a gc waits for
 it. It is the host's code, trusted, and unmetered; it must run its statements on the handle it is
 given, since a statement outside the open transaction waits for it to end, and call nothing of the
-repository's. The store hands it the handle and runs nothing on it (`Gate.lend`, which a gate
-outside a transaction refuses). A callback is the simplest shape that keeps every rule: the alternative,
+repository's. The store lends it the transaction's `execute` alone and runs nothing on it
+(`Gate.lend`, which a gate outside a transaction refuses): the handle has no `transaction()`, so a
+host helper cannot ask through it for a nested transaction and wait behind the one it is in; it
+refuses a statement once the function has settled, so a handle kept past it cannot write outside the
+transaction after the commit; and the transaction ends only once every statement it started has
+settled, so a statement the function started and did not await lands inside it. A callback is the simplest shape that keeps every rule: the alternative,
 a store that runs inside a transaction the host opened, would have to take its lock and admission
 inside the host's transaction and could not keep a host from moving a ref around `moveRefs`.
 *Tests:* `alongside.test.ts`.
