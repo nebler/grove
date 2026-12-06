@@ -58,8 +58,6 @@ export default defineConfig({
       rules: { "no-restricted-imports": "off" },
     },
     {
-      // grove-releases keeps releases as files and history: it uses the store's root entry alone,
-      // never its git transport (grove-store/git) or another subpath.
       files: ["packages/releases/src/**"],
       rules: {
         "no-restricted-imports": ["error", {
