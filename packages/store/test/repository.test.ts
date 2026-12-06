@@ -3,13 +3,13 @@ import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { checkWritesDoNotOverlapChanges } from "../src/commit.js";
 import type { StagedFile } from "../src/staged.js";
-import { ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError } from "../src/errors.js";
+import { ConflictError, InputError, LimitError, MissingObject, NotFoundError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import { Git } from "./oracle.js";
 import { memorySql, spied } from "./sqlite.js";
-import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
+import { author, fetchInto, newRepo, push, source, stored, text } from "./repos.js";
 
 const filesOf = (changes: Record<string, string | null>): StagedFile[] => Object.entries(changes).map(([path, text]) => ({ path, content: text === null ? null : { text }, mode: undefined }));
 
@@ -460,6 +460,18 @@ it("a file read takes the branch and its loose commit in one statement, ahead of
 });
 
 describe("Repository: log", () => {
+  it("reports a missing parent from an old commit whose parent line was longer than an id", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const parent = "a".repeat(41);
+    const body = Buffer.from(`tree ${ZERO}\nparent ${parent}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nold\n`);
+    const oid = await stored(sql, "commit", body);
+
+    await sql.execute("DELETE FROM quarantine WHERE oid = ?", oid);
+
+    await assert.rejects(repo.log(oid, { limit: 2 }), new MissingObject(`missing object ${parent}`));
+  });
+
   it("an offset skips first parents as git log --first-parent --skip does, across merges and an octopus, with the parents index and without it", async () => {
     const git = fastImported(120, 4);
     const sql = memorySql();

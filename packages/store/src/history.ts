@@ -2,7 +2,7 @@ import { READ_BATCH_IDS, READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
 import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
 import { LimitError, MissingObject, NotFoundError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitAt, readCommitObject, resolve } from "./files.js";
-import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
+import { type Commit, OID_HEX_BYTES, type TreeEntry, isOid, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
 
 export interface CommitInfo {
@@ -61,6 +61,16 @@ async function* commitPage(d: Db, from: string, limit: number): AsyncGenerator<C
   const most = Math.min(limit, READ_BATCH_IDS, d.meter.left("items"));
 
   if (most === 0) d.meter.refuse("items");
+
+  if (most === 1 || !isOid(from)) {
+    d.meter.charge("items", 1);
+
+    const commit = await readCommitObject(d, from);
+
+    if (commit !== null) yield commitInfo(from, commit);
+
+    return;
+  }
 
   const ids = await d.firstParentPage(from, most);
 
