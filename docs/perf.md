@@ -9,6 +9,106 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## File and history reads on Hetzner (2026-12-06)
+
+The before revision is `4e3c45b` and the after revision is `76655e0`. The warm results use the
+10,000-path, 1,000-commit workspace in the next section. RivetKit 3.1.1 and the matching
+`node:sqlite` file runs both use Node 22.23.5.
+The unscaled `grove-store` workspace runs use Node 24.22.0 and Git 2.53.0. All runs use the release
+addon on the same four-vCPU arm64 host. Each run starts below 0.5 one-minute load and holds the
+shared benchmark lock. Each actor run creates a fresh namespace on the same benchmark volume.
+The three before medians after idle come from the earlier run below.
+
+From the isolated server checkout, the commands inside the actor container are
+`npx tsx scripts/workspace-actor-bench.ts` in `/w/packages/rivet` for Rivet and the same command
+with `--sqlite` for the file. The intermediate runs use `--warm-only`. The unscaled command is
+`pnpm --filter grove-store bench:workspace`, run on the host. A separate probe runs `readMany`
+and `exportFiles` on 400 files in 100 sibling directories named `d000` through `d099`. Each
+directory has `file0` through `file3`, each containing its own path and a newline repeated 50
+times. Temporary actions on the same repo actor return the file and byte counts. The probe
+checks those counts and times nine calls after one warmup for each operation and backend.
+
+### Read latency and statement counts
+
+Times and statement counts are before and after medians. Statement counts come from the file
+adapter. Each after-idle actor sample follows 35 s without a call to the source repository.
+
+| Operation | Rivet ms | `node:sqlite` ms | SQLite statements |
+|---|---:|---:|---:|
+| Read small file at tip | 8.16 → 7.12 | 1.05 → 0.909 | 8 → 6 |
+| Read small file 500 commits back | 7.52 → 6.97 | 0.965 → 0.864 | 7 → 6 |
+| Read 4 MiB at tip | 667 → 68.2 | 17.2 → 14.4 | 8 → 6 |
+| List 20 files | 8.05 → 7.49 | 1.03 → 0.882 | 7 → 5 |
+| List root | 6.09 → 5.38 | 0.545 → 0.341 | 4 → 2 |
+| Stat a file | 7.66 → 7.06 | 1.2 → 1.04 | 8 → 6 |
+| Log 50 commits | 22.1 → 10.5 | 6.57 → 2.38 | 52 → 3 |
+| Log 50, offset 500 | 25.3 → 11.4 | 7.37 → 2.93 | 53 → 4 |
+| Diff 100 commits back, 308 paths | 247 → 51.8 | 96.4 → 38.3 | 588 → 7 |
+| Read small file at tip after idle | 66.2 → 71.2 | 1.58 → 1.43 | 8 → 6 |
+| Read small file 500 back after idle | 62.7 → 74.9 | 1.32 → 1.22 | 7 → 6 |
+| Read 4 MiB after idle | 898 → 159 | 17.6 → 14.3 | 8 → 6 |
+| `readMany`, 400 files | 195 → 38.5 | 68.1 → 19.1 | 502 → 5 |
+| `exportFiles`, 400 files | 184 → 166 | 60.7 → 56.1 | 502 → 403 |
+
+In the final unscaled workspace, the 4 MiB read falls from 18 to 14 ms, the 50-commit log
+from 6.30 to 1.99 ms, and the 294-path diff from 79 to 28 ms. Over the pushed history, the log
+falls from 13 to 1.65 ms and the diff from 152 to 22 ms.
+
+### One change at a time
+
+Each row compares a change with the preceding stage. The unscaled fixture has 294 changed paths
+in its diff. The matching actor fixture has 308.
+
+| Change | Operation | Rivet ms | `node:sqlite` ms | Unscaled store ms |
+|---|---|---:|---:|---:|
+| Native base64 | Read 4 MiB at tip | 667 → 70.9 | 17.2 → 15.9 | 18 → 18 |
+| Tree batches | Diff 100 commits back | 273 → 48.9 | 97.9 → 36.3 | 71 → 29 |
+| First-parent pages | Log 50 commits | 24.1 → 10.3 | 6.86 → 2.50 | 6.13 → 2.30 |
+| First-parent pages | Log 50, offset 500 | 26.0 → 12.4 | 7.63 → 3.38 | 6.53 → 2.87 |
+| Ref and tip together | Read small file at tip | 8.36 → 7.38 | 0.980 → 0.897 | 1.09 → 0.87 |
+| Typed id lookup | Read small file 500 commits back | 7.85 → 7.32 | 0.988 → 0.925 | 0.93 → 0.76 |
+| Ref and tip together | List 20 files | 8.55 → 7.50 | 1.08 → 0.966 | 1.11 → 0.88 |
+| Ref and tip together | List root | 6.57 → 5.07 | 0.532 → 0.389 | 0.62 → 0.37 |
+| Ref and tip together | Stat a file | 8.01 → 7.58 | 1.24 → 1.20 | 1.21 → 1.06 |
+| Owned inflate buffer | Read 4 MiB at tip | 67.2 → 70.8 | 15.9 → 12.4 | 20 → 14 |
+
+Native base64 sends 5,592,419 B for the 4 MiB result, down from 5,592,432 B. The larger gain comes
+from avoiding RivetKit's byte-by-byte string construction. In the earlier profile, the action took
+23.8 ms of a 744 ms client call and garbage collection accounted for 86% of non-idle server V8
+samples. This change only affects the actor transport. The SQLite results on that row show the
+variation between runs of the same store code.
+
+The tree batch reduces the matching SQLite diff from 588 to 9 statements. The unscaled run over
+packed history also improves, from 152 to 22 ms. The log page drops from 52 to 4 statements and
+the offset page from 53 to 5. Opening a loose ref and its tip together removes two statements from
+read, list, and stat at the branch. A historical read by id saves one statement.
+
+In the bulk probe, the direct path for a one-commit log reduces the median from 8.65 to 5.73 ms
+on Rivet and from 0.814 to 0.359 ms on the file. The file adapter counts two statements, down
+from three. `readMany` uses five statements for 400 files, down from 502. The export keeps a
+read meter per file and uses 403 statements, also down from 502.
+
+In a separate Mac run with Node 26.14.0, decoding, inflating, and reading back the same 4 MiB
+fixture took 6.26 ms with 1 MiB inflate chunks and a caller copy, or 5.97 ms with the fresh inflate
+buffer. Across 15 samples apiece the median increase in `process.memoryUsage().arrayBuffers`
+during the call fell from 14,734,003 to 5,296,820 bytes. Each sample started after an explicit
+collection and compared the whole result with the input.
+
+### RivetKit costs that remain
+
+The repo actor keeps the hex projection for SQLite bodies. In the probe, RivetKit 3.1.1 returned
+the 1.10 MB compressed body as a JavaScript `Array`. Selecting the BLOB and converting
+that result to a `Buffer` took 233 ms. Selecting `hex(z)` and decoding it took 15.3 ms. Both
+actions returned just the byte count. Returning a typed byte buffer from SQLite would let the
+store use the BLOB directly and remove the hex expansion and decode.
+On `node:sqlite`, selecting the BLOB took 0.828 ms and selecting and decoding hex took 5.17 ms.
+
+The native base64 response still expands the file by about one third. A binary action value in
+RivetKit's BARE and CBOR path could send the raw file bytes. Small reads still pay for each
+SQLite call across the bridge. The earlier quiet `SELECT 1` probe measured 0.220 ms per call
+without any VFS page requests. The same probe found 135 `get_pages` calls in a batch of 200
+small slices after actor sleep. [Rivet notes](rivet-notes.md#sqlite-execute-latency-with-no-vfs-page-requests-and-after-actor-sleep)
+
 ## The store as an agent's workspace on Rivet (2026-12-06, `d06c93c`)
 
 `pnpm --filter grove-rivet bench:workspace` calls the repository and namespace actors through

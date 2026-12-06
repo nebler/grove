@@ -310,9 +310,10 @@ says, so a delta whose base gc has put back into quarantine stays readable; publ
 on the object asked for, not on its bases. It charges the meter for each chunk it reads whole a full 256 KiB before the read, and gives back
 after it what the chunk did not hold (a pack's last chunk is short), so a chunk costs what it stores
 and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
-Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
-cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
-caller a copy, so a caller that edits what it was given changes no later read. The other way, a commit
+Internal reads take the pack cache's buffers as they are. File reads and exports hand out owned
+buffers, so editing returned bytes changes no later read. A single loose file can use the fresh
+inflate buffer directly. Packed files use a copy of the cache's bytes. `readMany` gives each path
+its own editable buffer, even when two paths name the same blob. The other way, a commit
 reads its caller's object once, as `commit` is called and before it awaits anything (`staged.ts`:
 the branch, the expected tip, the message and the author's name and email, each a primitive string,
 and each own key of its changes with its content, a string, `null` or a `Uint8Array` (a `Buffer` is
@@ -336,6 +337,11 @@ them. OpenOrange queues statements that its transaction API would otherwise refu
 Request writes use a transaction handle. Schema migration and initial settings use standalone
 statements under the same SQL contract.
 
+For a named file read, SQLite checks the branch, literal ref, and tag in that order. The same
+statement can read the winning ref's loose commit within the request's remaining byte budget.
+An id lookup checks the type and publication before reading the body's bytes. An annotated tag
+still goes through the tag walk.
+
 A `log` skips its offset along the index: one recursive query follows up to 4,096 commits
 (`SKIP_PAGE_COMMITS`, and no more than the meter's items left: all of them charged before the query
 runs, and what it did not pass given back) while each has
@@ -343,8 +349,16 @@ one parent row, since the index does not record which parent is first; at a merg
 row, it reads the commit for its first parent. It trusts the index as it trusts the database: the rows
 are written from checked commits in the transaction that publishes them and deleted with them by gc,
 so a wrong row (one a host's own SQL wrote) would send it down that edge, unchecked against the
-commit's body. 50 commits at offset 500 of 1,000 file-API commits took
-53 statements against 552 when every skipped commit was read.
+commit's body. The result page reads up to 400 first-parent ids in one query and reads their
+bodies in batches. The page can include a merge or a commit with no index row as its last entry.
+The body's first parent starts the next page. Both queries charge the commits they may select
+before SQL runs.
+
+`diff` reads differing trees together at each depth, at most 400 tree ids per statement. It
+charges the entries again when another path uses the same tree. `readMany` resolves its paths
+in groups of up to 400, shares the parsed trees across the call, and returns files in request order.
+`exportFiles` looks up siblings together and keeps Git's depth-first file order. It retains the
+stream's separate meter for each exported file.
 
 The parents index gives a root commit a row with an empty parent, so an indexed root is
 distinguishable from a commit with no index row. The migration drops the old quarantine
@@ -617,9 +631,11 @@ copies of its body, one from zlib and one in the record.
 the arguments (`logOpts`, `checkHash`, `fileArgs` in grove-artifacts `input.ts`), then `reads.ts`
 calls the store's `log`, `readCommit`, `readTree`, `readBlob` or `read` and turns the result into
 Cloudflare's shape. The store reads only what a ref has reached, so a refused push's objects and a
-fork's dropped branches stay hidden. In grove-rivet they are the repo actor's `artifacts*` actions;
-the actor is keyed by its incarnation, so a handle read before a delete never reaches a repo made
-later under the name. `info()` is the namespace's `info(name, id)`, a lookup of that incarnation.
+fork's dropped branches stay hidden. In grove-rivet they are the repo actor's `artifacts*` actions.
+The actor sends base64 strings for file and blob bytes. The CLI keeps its text and base64 output
+modes, and the demo decodes the bytes before displaying text. The actor is keyed by its incarnation,
+so a handle read before a delete never reaches a repo made later under the name. `info()` is the
+namespace's `info(name, id)`, a lookup of that incarnation.
 
 The file API preserves untouched tree names as bytes, including names that are invalid UTF-8.
 It refuses lone UTF-16 surrogates in lookup keys because SQLite would replace them with U+FFFD
