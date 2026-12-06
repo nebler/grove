@@ -4,7 +4,7 @@ import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock } from "../src/lock.js";
 import { releaseOnStreamEndOrIdle } from "../src/stream.js";
-import type { GcOutcome, Repository } from "../src/repository.js";
+import { type GcOutcome, Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { fetchInto, newRepo, push, source, stored, text } from "./repos.js";
 import { collectGarbage } from "../src/gc.js";
@@ -397,5 +397,40 @@ describe("gc's reads of the packs it deletes", () => {
     const [left] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM packs");
 
     assert.deepEqual({ most, left: left?.n }, { most: GC_PAGE_ROWS, left: 0 });
+  });
+});
+
+describe("whether gc is due", () => {
+  const reasons: [string, string[]][] = [
+    ["nothing", []],
+    ["no clean marker", ["DELETE FROM meta WHERE k = 'clean'"]],
+    ["gcNeeded set", ["INSERT INTO meta (k, v) VALUES ('gcNeeded', '1')"]],
+    ["an id in quarantine", [`INSERT INTO quarantine (oid) VALUES ('${"1".repeat(40)}')`]],
+    ["a dead pack", ["INSERT INTO packs (state, bytes) VALUES ('dead', 0)"]],
+    ["16 small live packs", Array(16).fill("INSERT INTO packs (state, bytes) VALUES ('live', 1)")],
+    ["17 small live packs", Array(17).fill("INSERT INTO packs (state, bytes) VALUES ('live', 1)")],
+    ["17 live packs of 1 MiB", Array(17).fill("INSERT INTO packs (state, bytes) VALUES ('live', 1048576)")],
+  ];
+
+  it("is answered in one statement, yes for each reason gc has to run and no otherwise", async () => {
+    const answers: [string, boolean, number][] = [];
+
+    for (const [reason, statements] of reasons) {
+      const sql = memorySql();
+
+      await newRepo(sql);
+
+      for (const s of statements) await sql.execute(s);
+
+      let ran = 0;
+      const due = await new Repository(spied(sql, () => void ran++)).needsGc();
+
+      answers.push([reason, due, ran]);
+    }
+
+    assert.deepEqual(answers, [
+      ["nothing", false, 1], ["no clean marker", true, 1], ["gcNeeded set", true, 1], ["an id in quarantine", true, 1], ["a dead pack", true, 1],
+      ["16 small live packs", false, 1], ["17 small live packs", true, 1], ["17 live packs of 1 MiB", false, 1],
+    ]);
   });
 });

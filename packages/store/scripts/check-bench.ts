@@ -76,7 +76,9 @@ async function loaded(from: string) {
   pushed.pack = pack.id;
 
   for (const part of chunks(rows.map((r) => r.oid), READ_BATCH_IDS)) {
-    for await (const o of d.bodies(await d.lookUpForCheck(part, pack.id))) pushed.add(o.oid, o.type, o.data);
+    const quarantined = (await d.lookUpForCheck(part, pack.id)).flatMap((f) => (f.quarantined ? [f] : []));
+
+    for await (const o of d.bodies(quarantined)) pushed.add(o.oid, o.type, o.data);
   }
 
   return { sql, tip: tip.v, pushed, objects: rows.length };

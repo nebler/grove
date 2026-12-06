@@ -10,7 +10,6 @@ import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock } from "./lock.js";
 import { PackCache } from "./packs.js";
-import { joinDue } from "./repack.js";
 import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
@@ -23,7 +22,7 @@ import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import { type Gate, gateOf } from "./sql.js";
 import {
-  type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
+  type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, readWritable, setMeta,
 } from "./storage.js";
 
 export type GcOutcome = GcResult | { deferred: string };
@@ -41,13 +40,13 @@ async function checkNotDeleted(d: Db) {
 }
 
 async function checkWritable(d: Db): Promise<Settings> {
-  await checkNotDeleted(d);
+  const { deleted, settings } = await readWritable(d);
 
-  const s = await readSettings(d);
+  if (deleted) throw new ReadOnlyError("repository was deleted");
 
-  if (s.readOnly) throw new ReadOnlyError();
+  if (settings.readOnly) throw new ReadOnlyError();
 
-  return s;
+  return settings;
 }
 
 function checkRef(ref: string) {
@@ -537,9 +536,9 @@ export class Repository {
     return this.#shared(async () => {
       const d = this.#unmetered();
 
-      return (await d.meta("clean")) === null || (await d.meta("gcNeeded")) !== null
-        || (await d.sql.page("anyQuarantined")).length > 0
-        || (await d.sql.page("anyPackNotLive")).length > 0 || (await joinDue(d));
+      const [gc] = await d.sql.fixed("gcDue");
+
+      return Boolean(gc?.due);
     });
   }
 

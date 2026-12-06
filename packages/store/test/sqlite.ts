@@ -1,12 +1,35 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 
 export interface MemoryOptions {
   from?: string;
   committed?(rows: number): void;
+}
+
+export const STATEMENTS_KEPT = 128;
+
+const plannedWhenRun = (query: string) => /^\s*EXPLAIN\b/i.test(query);
+
+function statementsOf(db: DatabaseSync): (query: string) => StatementSync {
+  const kept = new Map<string, StatementSync>();
+
+  return (query) => {
+    if (plannedWhenRun(query)) return db.prepare(query);
+
+    const statement = kept.get(query) ?? db.prepare(query);
+
+    kept.delete(query);
+    kept.set(query, statement);
+
+    const [oldest] = kept.keys();
+
+    if (kept.size > STATEMENTS_KEPT && oldest !== undefined) kept.delete(oldest);
+
+    return statement;
+  };
 }
 
 export function memorySql(opts: MemoryOptions = {}): Sql {
@@ -31,11 +54,13 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
     db.exec("DETACH DATABASE f");
   }
 
-  const changes = () => Number(db.prepare("SELECT total_changes() AS n").get()?.n ?? 0);
+  const prepared = statementsOf(db);
+  const totalChanges = db.prepare("SELECT total_changes() AS n");
+  const changes = () => Number(totalChanges.get()?.n ?? 0);
   let queue: Promise<void> = Promise.resolve();
 
   const run = <R extends Row>(query: string, params: SqlValue[]) => {
-    const stmt = db.prepare(query);
+    const stmt = prepared(query);
 
     // SAFETY: the caller names the SQL columns and node:sqlite returns values covered by Row.
     return stmt.all(...params) as R[];

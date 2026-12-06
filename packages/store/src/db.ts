@@ -30,6 +30,8 @@ export interface SizedForCheck extends Sized {
   unpublishedPack: number | undefined;
 }
 
+export type FoundForCheck = { oid: string; type: ObjectType; quarantined: false } | (SizedForCheck & { quarantined: true });
+
 export interface Body {
   oid: string;
   type: ObjectType;
@@ -265,8 +267,21 @@ export class Db {
     return this.#found(oids, "stored", 0, "commitAndTagCandidates");
   }
 
-  lookUpForCheck(oids: string[], own?: number): Promise<SizedForCheck[]> {
-    return this.#found(oids, { check: own }, this.#inlineBytesPerId(oids.length));
+  async lookUpForCheck(oids: string[], own?: number): Promise<FoundForCheck[]> {
+    if (!oids.length) return [];
+
+    const maxInline = this.#inlineBytesPerId(oids.length);
+    const rows = await this.sql.charged(this.meter, "checkCandidates", [...new Set(oids)], maxInline, own ?? null);
+
+    return rows.map((row): FoundForCheck => {
+      if (!row.quarantined) return { oid: row.oid, type: row.type, quarantined: false };
+
+      const { size, stored } = row;
+
+      if (size === null || stored === null) throw new Error(`${row.oid}: a quarantined object's lookup has no size`);
+
+      return { ...this.#decodeSized({ ...row, size, stored }), quarantined: true, unpublishedPack: row.rank === 2 ? row.pack ?? undefined : undefined };
+    });
   }
 
   #inlineBytesPerId(ids: number): number {

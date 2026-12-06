@@ -431,6 +431,6 @@ describe("reads of packed objects", () => {
 
     for (const id of [1, farPack]) await sql.execute("INSERT INTO located(pack, at, oid, type, size, len) VALUES (?, 12, unhex(?), 'blob', 3, 10)", id, oid);
 
-    assert.deepEqual((await dbOf(sql).lookUpForCheck([oid])).map((r) => r.packed?.pack), [farPack]);
+    assert.deepEqual(await dbOf(sql).lookUpForCheck([oid]), [{ oid, type: "blob", quarantined: false }]);
   });
 });

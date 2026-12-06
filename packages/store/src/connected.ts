@@ -58,7 +58,7 @@ export function storeOf(d: Tx, pushed: PushedObjects | undefined, unpublished: M
     async lookUp(oids) {
       const found = await d.lookUpForCheck(oids, pushed?.pack);
 
-      for (const f of found) if (f.unpublishedPack !== undefined) unpublished.set(f.oid, f.unpublishedPack);
+      for (const f of found) if (f.quarantined && f.unpublishedPack !== undefined) unpublished.set(f.oid, f.unpublishedPack);
 
       return found;
     },

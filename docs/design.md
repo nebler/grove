@@ -52,7 +52,13 @@ verdict. Only then are the checked objects published (`publish`, `publishPacks`)
 rows go, and a pack in quarantine or dead that holds one of them becomes live, after a quarantine
 row is put for each of its objects that no landed move checked and that is not already stored
 elsewhere. A push none of whose moves landed marks its pack dead. An object out of quarantine was
-found whole before, so the walk stops there. Every ref move goes through `moveRefs` (`refs.ts`):
+found whole before, so the walk stops there. A file-API commit hands its check the objects it has
+just stored, as a push hands its own: their ids and types, and the bodies of its trees and commit,
+so the walk reads none of them back and looks up in SQLite only the ids it inherits (its parent and
+the unchanged entries of the trees it wrote), each of which must still be stored with the type its
+entry names, and is walked into if it is still in quarantine (`test/committed.test.ts`: a commit over
+an inherited blob or tree that is missing, or of another type, or under a tree still in quarantine
+whose blob is missing, is refused, and one over a published tree whose blob is missing lands, as before). Every ref move goes through `moveRefs` (`refs.ts`):
 pushes, `updateRefs`, the file API's `commit`, a clone's refs and a seal. Reads by id see only
 objects out of quarantine. A fetch refuses a want that is in quarantine and sends what the want
 reaches; after a gc that crashed, that can include an object still in quarantine (Known limits).
@@ -266,6 +272,13 @@ memory, refused before it is trusted".
 | `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query, and a `log` skip its offset |
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy`, `clean` (the clean clone, below), `forkedAt` (the highest pack id a fork inherited, gc step 7) |
+
+`objects` has a second index, `objects_type` on (oid, type), so the check finds an object it
+inherits, and its type, in an index page alone: its lookup (`checkCandidates`) reads the table's
+row, where the compressed body begins, only for an object in quarantine, whose body it walks
+(SQLite seeks the row lazily, `DeferredSeek`), and its packed half asks the same index whether an
+id is loose, so a loose id costs the pages of one index (`test/committed.test.ts`). On a fork every page is
+fetched from its parent the first time it is touched, so a page saved this way is a fetch saved.
 
 Queries return stored bodies and chunks as `hex(z)`. RivetKit 3.1.1 returns a BLOB as a
 JavaScript array of numbers: 32 MiB took 5.9 s that way and 0.22 s as hex (step 0 of the storage
@@ -886,15 +899,21 @@ tip's meter `P`:
   read whole up to a commit of exactly 1 MiB, a delta tip up to a message of 524,052 bytes, its base
   and itself both charged).
 - `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
-  one at a time on the meter `T`, each charged its stored size from its lookup before its body is
-  read, into the edit's state; then it writes, holding a batch under 8 MiB and the copy SQLite binds
+  a level at a time on the meter `T`: one lookup for every tree at that depth on any of its paths
+  (a directory a change deletes is not read below), their stored sizes reserved together before any
+  body is read, and each directory charged to the edit before its tree is read into the edit's state
+  (`test/writes.test.ts`: three files two directories deep take one statement for the root and one a level); then it writes, holding a batch under 8 MiB and the copy SQLite binds
   of it, and the one blob or commit being compressed, `c(o) = o + 2 × deflateBound(o)` (its bytes,
   zlib's pieces and their join; trees are compressed within `E`, and the room writing needs is
   checked before a row is written). The quarantine statement's JSON of at most 200 ids is a few KiB.
 - `checked = E + 6 × max(8 MiB, o, min(E / 4, the largest file a commit writes))`. The ref move's
-  check walks within `E`, and reads the commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or
-  one larger object: a special file up to `o`, or a tree, which encodes to at most a quarter of what
-  its entries were charged and to no more than a commit writes).
+  check walks within `E`, and reads in runs of at most 8 MiB (`RUN_BYTES`, or one larger object: a
+  special file up to `o`, or a tree, which encodes to at most a quarter of what its entries were
+  charged and to no more than a commit writes). The commit keeps what it wrote for the check (each
+  tree's encoding, its commit, and 136 bytes an id) only if, once writing's room is checked, the edit
+  has room for all of it besides; it charges that to the edit, so the edit's state and what it keeps
+  fit `E` together while it writes, and the walk then gets `E` less what is kept. With no such room it
+  keeps nothing, and the check reads the new objects back as it did before.
 
 Tier one is the small one: `E = min(64 MiB, 2 × (n + 8 MiB))` (8 MiB, `EXISTING_TREE_BYTES`, for
 the entries of the trees on its paths that are already stored, and twice the whole because each
