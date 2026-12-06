@@ -39,13 +39,21 @@ function describe(e: Error) {
 
 const b64 = process.env.B64 === "1";
 
-const bytesAsBase64 = (_: string, v: Uint8Array | string | number | boolean | null) => (v instanceof Uint8Array ? Buffer.from(v).toString("base64") : v);
+async function call(): Promise<string> {
+  if (repo !== undefined && (name === "read" || name === "readBlob" || name === "artifactsReadBlob")) {
+    const bytes = await handle.action<typeof args, string | null>({ name, args });
 
-const results = await Promise.allSettled(Array.from({ length: times }, () => handle.action({ name, args })));
+    return bytes === null ? "null" : b64 ? bytes : Buffer.from(bytes, "base64").toString("utf8");
+  }
+
+  return JSON.stringify(await handle.action({ name, args }), null, 2);
+}
+
+const results = await Promise.allSettled(Array.from({ length: times }, call));
 
 const lines = results.map((r) =>
   r.status === "fulfilled"
-    ? r.value instanceof Uint8Array ? Buffer.from(r.value).toString(b64 ? "base64" : "utf8") : JSON.stringify(r.value, bytesAsBase64, 2)
+    ? r.value
     : JSON.stringify({ error: describe(r.reason instanceof Error ? r.reason : new Error(String(r.reason))) }));
 
 await new Promise((done) => process.stdout.write(`${lines.join("\n")}\n`, done));

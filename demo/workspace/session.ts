@@ -64,7 +64,7 @@ interface Line {
   error: string | null;
 }
 
-const text = (bytes: Uint8Array | null) => (bytes === null ? "" : Buffer.from(bytes).toString("utf8"));
+const text = (base64: string | null) => (base64 === null ? "" : Buffer.from(base64, "base64").toString("utf8"));
 
 const commitTime = (c: CommitInfo) => Number(/ (\d+) [+-]\d{4}$/.exec(c.committer)?.[1] ?? 0);
 

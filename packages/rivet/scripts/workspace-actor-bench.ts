@@ -80,9 +80,22 @@ function actorHost(): Host {
   const opened = (name: string, id: string) => {
     const repo = client.repo.get([key, id]);
 
-    repos.set(name, repo);
+    const workspace: Workspace = {
+      commit: (input) => repo.commit(input),
+      read: async (ref, path) => {
+        const bytes = await repo.read(ref, path);
 
-    return repo;
+        return bytes === null ? null : Buffer.from(bytes, "base64");
+      },
+      stat: (ref, path) => repo.stat(ref, path),
+      list: (ref, path) => repo.list(ref, path),
+      log: (ref, opts) => repo.log(ref, opts),
+      diff: (from, to) => repo.diff(from, to),
+    };
+
+    repos.set(name, workspace);
+
+    return workspace;
   };
 
   return {

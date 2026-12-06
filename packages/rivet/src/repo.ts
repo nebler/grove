@@ -57,6 +57,16 @@ function repoOf(c: RepoCtx, admission: Admission, limits: Limits): Repository {
 const REPO_ACTION_TIMEOUT_MS = 10 * 60_000;
 const ERROR_TEXT_LIMIT = 300;
 
+function base64(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+}
+
+async function encoded(read: Promise<Uint8Array | null>): Promise<string | null> {
+  const bytes = await read;
+
+  return bytes && base64(bytes);
+}
+
 function extractBearerOrBasicToken(req: Request): string | null {
   const header = req.headers.get("x-grove-authorization") ?? "";
 
@@ -232,19 +242,23 @@ export function repoActor(admission: Admission, limits: Limits = LIMITS) {
 
         return result;
       }),
-      read: (c, ref: string, path: string) => action(() => repoFor(c).read(ref, path)),
+      read: (c, ref: string, path: string) => action(() => encoded(repoFor(c).read(ref, path))),
       stat: (c, ref: string, path: string) => action(() => repoFor(c).stat(ref, path)),
       list: (c, ref: string, path?: string) => action(() => repoFor(c).list(ref, path ?? "")),
       log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoFor(c).log(ref, opts ?? {})),
       diff: (c, from: string, to: string) => action(() => repoFor(c).diff(from, to)),
       readCommit: (c, oid: string) => action(() => repoFor(c).readCommit(oid)),
       readTree: (c, oid: string) => action(() => repoFor(c).readTree(oid)),
-      readBlob: (c, oid: string) => action(() => repoFor(c).readBlob(oid)),
+      readBlob: (c, oid: string) => action(() => encoded(repoFor(c).readBlob(oid))),
       artifactsLog: (c, opts?: LogOpts) => action(async () => readLog(repoFor(c), logOpts(opts))),
       artifactsReadCommit: (c, hash: string) => action(async () => readCommit(repoFor(c), checkHash(hash))),
       artifactsReadTree: (c, hash: string) => action(async () => readTree(repoFor(c), checkHash(hash))),
-      artifactsReadBlob: (c, hash: string) => action(async () => readBlob(repoFor(c), checkHash(hash))),
-      artifactsReadFile: (c, args: FileArgs) => action(async () => readFile(repoFor(c), fileArgs(args))),
+      artifactsReadBlob: (c, hash: string) => action(async () => encoded(readBlob(repoFor(c), checkHash(hash)))),
+      artifactsReadFile: (c, args: FileArgs) => action(async () => {
+        const file = await readFile(repoFor(c), fileArgs(args));
+
+        return file === null ? null : { bytes: base64(file.bytes), type: file.type };
+      }),
       gc: (c) => action(() => runGc(c, repoFor(c))),
       seal: (c, policy: ForkPolicy) => action(async () => {
         const repo = repoFor(c);

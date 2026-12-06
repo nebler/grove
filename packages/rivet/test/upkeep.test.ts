@@ -177,6 +177,27 @@ it("a committed file change stays successful when its GC alarm fails", async () 
   assert.equal(await repo.needsGc(), true);
 });
 
+it("the repository actor returns base64 for binary bytes and an empty string for an empty file", async () => {
+  const db = memorySql();
+  const repo = new Repository(db);
+  const { ctx } = failedScheduler(repo, db);
+  const actions = repoActor(new Admission(2 ** 30)).config.actions;
+
+  assert.ok(actions);
+  await repo.init({ defaultBranch: "main" });
+  await repo.commit({ changes: { bin: Uint8Array.of(0, 128, 255), empty: "" }, message: "files" });
+
+  // SAFETY: the fake supplies every context field these read actions use.
+  const fake = ctx as typeof ctx & Parameters<typeof actions.read>[0];
+  const blob = (await repo.stat("main", "bin"))?.oid ?? "";
+
+  assert.deepEqual([
+    await actions.read(fake, "main", "bin"), await actions.readBlob(fake, blob), await actions.artifactsReadBlob(fake, blob),
+    await actions.artifactsReadFile(fake, { ref: "main", path: "bin" }), await actions.read(fake, "main", "empty"),
+    await actions.read(fake, "main", "missing"),
+  ], ["AID/", "AID/", "AID/", { bytes: "AID/", type: "application/octet-stream" }, "", null]);
+});
+
 it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {
   const { repo } = await repoNeedingGc();
   const { context, alarms } = upkeep();

@@ -511,6 +511,7 @@ check "readCommit: Unicode names and emails, a +0530 date, and of a message endi
 api $NS/$RR artifactsReadTree "$(git -C cfr rev-parse $MODES^{tree})" > t1.json
 check "readTree: the entries as git ls-tree lists them, each of the five types, a tree's mode 40000" 'cfread tree "$W/t1.json" $MODES^{tree} && has "$(cat t1.json)" "\"type\": \"tree\"" "\"type\": \"blob\"" "\"type\": \"symlink\"" "\"type\": \"gitlink\"" "\"type\": \"exec\"" "\"mode\": \"40000\""'
 BLOB=$(git -C cfr rev-parse $MODES:blob.bin)
+check "repository read and readBlob return the bytes of a binary blob" 'B64=1 api $NS/$RR read v2 blob.bin | base64 -d | cmp -s cfr/blob.bin && B64=1 api $NS/$RR readBlob $BLOB | base64 -d | cmp -s cfr/blob.bin'
 check "readBlob: the bytes of a binary blob, as git cat-file gives them" 'B64=1 api $NS/$RR artifactsReadBlob $BLOB | base64 -d | cmp -s - <(git -C cfr cat-file blob $BLOB)'
 readfile() { api $NS/$RR artifactsReadFile "{\"ref\":\"$1\",\"path\":\"$2\"}"; }
 check "readFile: a nested file on a branch with a / in its name, its bytes and text/plain" 'readfile team/feature dir/feature.txt | grep -q "\"type\": \"text/plain;charset=utf-8\"" && [ "$(readfile team/feature dir/feature.txt | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d)" = f ]'
