@@ -55,8 +55,17 @@ async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: Pus
   return graph.check(storeOf(tx, pushed, unpublished), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
 }
 
+export interface Observed {
+  result: RefResult;
+  current: string | null;
+}
+
 export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks, readInThisTransaction: ReadonlyMap<string, string | null> = new Map()): Promise<RefResult[]> {
-  const results = new Map<RefMove, RefResult>();
+  return (await observedMoves(tx, moves, pushed, newChecks, readInThisTransaction)).map((o) => o.result);
+}
+
+export async function observedMoves(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks, readInThisTransaction: ReadonlyMap<string, string | null> = new Map()): Promise<Observed[]> {
+  const results = new Map<RefMove, Observed>();
   const graph = newChecks();
   const checked: string[] = [];
   const unpublished = new Map<string, number>();
@@ -69,7 +78,7 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
       const r = await checkMove(tx, m, current, pushed, graph, unpublished);
 
       if (!r.ok) {
-        results.set(m, { name: m.name, ok: false, reason: r.reason });
+        results.set(m, { result: { name: m.name, ok: false, reason: r.reason }, current });
         continue;
       }
 
@@ -82,7 +91,7 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
 
       if (current !== null && current !== m.to && !r.oldReached) orphans = true;
 
-      results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
+      results.set(m, { result: { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } }, current });
     }
   });
 
@@ -92,7 +101,7 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
 
   await settleClean(tx, orphans, livened);
 
-  return moves.map((m) => results.get(m) ?? { name: m.name, ok: false, reason: "not applied" });
+  return moves.map((m) => results.get(m) ?? { result: { name: m.name, ok: false, reason: "not applied" }, current: null });
 }
 
 export const changesOf = (results: RefResult[]): RefChange[] =>

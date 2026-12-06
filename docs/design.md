@@ -80,9 +80,12 @@ whole commit whose parent is that refused one: refused too".
 **2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
 none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). Each
 move of a call lands or is refused on its own; deletions go first. `createBranch` and `deleteBranch`
-are one move each through `updateRefs`. *Tests:* "creates, moves and deletes branches by
+are one move each, as `updateRefs` makes it, and tell a conflict from another refusal by the tip
+that move's own transaction read (`observedMoves`), never by reading the refs again after it, when
+another call may have moved the branch. *Tests:* "creates, moves and deletes branches by
 compare-and-set" (`repository.test.ts`); "are compare-and-set: a create where the branch is, or a
-delete whose expected tip moved, is a conflict" (`branches.test.ts`); e2e "two pushes race on one
+delete whose expected tip moved, is a conflict" and "tell a conflict by the tip their own
+transaction saw" (`branches.test.ts`); e2e "two pushes race on one
 branch".
 
 A host that keeps rows of its own beside a repository (an actor's state, an index of what each

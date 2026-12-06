@@ -15,7 +15,7 @@ import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, bytesOf, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, type LogOptions, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs, overBytes } from "./refs.js";
+import { type Observed, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, observedMoves, overBytes } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
@@ -201,21 +201,23 @@ export class Repository {
   }
 
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
+    const results = (await this.#observedMoves(moves)).map((o) => o.result);
+
+    return { results, moved: changesOf(results) };
+  }
+
+  async #observedMoves(moves: RefMove[]): Promise<Observed[]> {
     checkMoves(moves, this.limits.maxRefBytes);
 
     const entering = this.#enter("updateRefs");
     const admit = entering && await entering;
 
     try {
-      return await this.#request(callMeter(), async (d) => {
-        const results = await d.transaction(async (tx) => {
-          await checkWritable(tx);
+      return await this.#request(callMeter(), (d) => d.transaction(async (tx) => {
+        await checkWritable(tx);
 
-          return moveRefs(tx, moves);
-        });
-
-        return { results, moved: changesOf(results) };
-      });
+        return observedMoves(tx, moves);
+      }));
     } finally {
       admit?.();
     }
@@ -237,15 +239,17 @@ export class Repository {
 
   async #moveBranch(name: string, expect: string | null, to: string | null): Promise<RefChange> {
     const ref = branchRef(name);
-    const [result] = (await this.updateRefs([{ name: ref, expect, to }])).results;
+    const [observed] = await this.#observedMoves([{ name: ref, expect, to }]);
 
-    if (result?.ok) return result.change;
+    if (observed === undefined) throw new Error("a move of one branch returned no result");
 
-    const current = (await this.refs()).get(ref) ?? null;
+    const { result, current } = observed;
+
+    if (result.ok) return result.change;
 
     if (current !== expect) throw new ConflictError(ref, expect, current);
 
-    throw new InputError(`${ref}: ${result?.reason ?? "not applied"}`);
+    throw new InputError(`${ref}: ${result.reason}`);
   }
 
   async seal(opts: SealOptions): Promise<void> {

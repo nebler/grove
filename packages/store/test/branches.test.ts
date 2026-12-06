@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ConflictError, InputError } from "../src/errors.js";
+import { Repository } from "../src/repository.js";
 import { newRepo } from "./repos.js";
+import { gated, memorySql } from "./sqlite.js";
 
 const kind = (p: Promise<unknown>) => p.then(() => "landed", (e: Error) => (e instanceof ConflictError ? `ConflictError: ${e.message}` : e instanceof InputError ? `InputError: ${e.message}` : e.message));
 
@@ -35,6 +37,21 @@ describe("branches by their short names", () => {
       `ConflictError: refs/heads/gone moved: expected ${a}, is none`,
     ]);
     assert.deepEqual(await repo.branches(), new Map([["main", b]]));
+  });
+
+  it("tell a conflict by the tip their own transaction saw: a create refused where main was is a conflict though main is deleted before the call returns", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" });
+    const paused = gated(sql, (_, params) => params[0] === "refs/");
+    const racing = new Repository(paused.sql);
+    const creating = kind(racing.createBranch("main", a));
+
+    await Promise.race([paused.reached, creating]);
+    await repo.deleteBranch("main", a);
+    paused.release();
+
+    assert.deepEqual({ created: await creating, branches: await repo.branches() }, { created: `ConflictError: refs/heads/main moved: expected none, is ${a}`, branches: new Map() });
   });
 
   it("refuse what is no branch name, a target that is no commit, and a name that clashes with a branch as a directory, and change nothing", async () => {
