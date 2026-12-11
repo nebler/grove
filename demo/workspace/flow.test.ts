@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
 import { promisify } from "node:util";
-import { destroyActor, workspacesOfRun } from "./engine-actors.js";
+import { destroyActor, workspacesOfRun } from "grove-rivet/testing";
 
 const PORT = 8791;
 const API = `http://127.0.0.1:${PORT}/api`;

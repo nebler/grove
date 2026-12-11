@@ -96,8 +96,9 @@ branch to it" (`stored.test.ts`); e2e "a branch at a commit whose tree is missin
 whole commit whose parent is that refused one: refused too".
 
 **2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
-none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). Each
-move of a push or of an `updateRefs` call lands or is refused on its own; deletions go first. `createBranch`, `moveBranch` and `deleteBranch`
+none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). A push naming the same destination twice fails as a batch, as in Git 2.53. Its unpacked pack
+becomes dead in the ref transaction (`request-differences.test.ts`, `batches.test.ts`). For other
+pushes and for `updateRefs`, moves succeed or fail individually, with deletions first. `createBranch`, `moveBranch` and `deleteBranch`
 are one move each, as `updateRefs` makes it, and tell a conflict from another refusal by the tip
 that move's own transaction read (`observedMoves`), never by reading the refs again after it, when
 another call may have moved the branch. *Tests:* "creates, moves and deletes branches by
@@ -583,7 +584,7 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   a time and are each under the 64 KiB the client reads of one. It shrinks its 496 MiB to that in
   place (`Admission.shrink`), which serves the admission's queue with the rest, so a request
   waiting for room does not keep it at 496 MiB ("a /read-many of one byte read while another
-  request waits …", `workspace.test.ts`). A `/read` resolves its ref to a commit (and answers a
+  request waits …", `workspace.test.ts`). A `/read` checks the path length even for a missing ref. It then resolves the ref to a commit (and answers a
   ref that names none as a file not found at once), states the file there, and holds six times
   its size and 64 KiB while the store reads it, as much as the store's read holds
   (`READ_HELD_PER_BYTE`, below), then shrinks to its size and 64 KiB; it reads that commit's file,
@@ -859,6 +860,10 @@ own error path and tells the pusher nothing (`receive.ts`, `test/stored.test.ts`
    chain is past 50), when it is resolved and deflated; a delta whose base comes later goes as a
    `REF_DELTA`, which git resolves wherever in the pack its base is. Loose objects go whole: one
    query brings the small ones' bytes, the larger are read 8 MiB a query.
+   A round queues each have once when it first marks it, and removes haves and duplicates
+   from the wants. When the wants run out, only pending haves need a commit-time cutoff.
+   At the handoff to planning, converting the flags into send positions consumes the flags
+   vector before the plan reserves its marks and bases (`out_of_memory.rs`).
    A selection sends more or fails, never less than the wants reach and the common commits do
    not: its walk of the wants stops only at a commit a common commit reaches, the commit-time
    cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
@@ -870,7 +875,7 @@ own error path and tells the pusher nothing (`receive.ts`, `test/stored.test.ts`
    With common commits, the trees to send are read beside the client's, a depth a query: a tree of
    the client's (a tree of a commit at the border of what it has) is read only where the wants have
    a tree it lacks under the same path, so a fetch reads the trees on the paths that changed and
-   not every tree of the commit the client has (`TreeWalk::BesideTheClients`, `walk/select.rs`;
+   not every tree of the commit the client has (`TreeMode::BesideTheClients`, `walk/select.rs`;
    paths are told apart by 8 bytes of a SHA-1 of their names, and two paths that share one only
    read a tree more). Everything a tree of the client's names is the client's, read or not, and
    what was chosen before a tree read later showed the client has it is kept back. Which of the
@@ -1090,6 +1095,11 @@ parents from their children. JavaScript enumerates integer-like keys first. A wr
 depend on the order of the changes.
 
 ## After a crash
+
+Two tests in `workspace-engine.test.ts` kill the grove process with `SIGKILL` just after SQLite
+writes a ref, before the enclosing transaction commits. One interrupts a new branch's first
+commit. The other interrupts a rewind between saving the old tip and moving the branch.
+On restart with the same storage, only the original branch exists and its file reads as before.
 
 | Stopped during | Left behind | What happens next |
 |---|---|---|

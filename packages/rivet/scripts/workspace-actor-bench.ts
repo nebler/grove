@@ -10,7 +10,7 @@ import { createClient } from "rivetkit/client";
 import { type SqliteFile, sqliteFile } from "../../../examples/workspace/sqlite.js";
 import { FILES, below, firstTree, pathOf, smallChange, smallFile } from "../../store/scripts/workspace-data.js";
 import { spied } from "../../store/test/sqlite.js";
-import { destroyActor, workspacesOfRun } from "../../../demo/workspace/engine-actors.js";
+import { destroyActor, workspacesOfRun } from "./engine-actors.js";
 import { type Registry, type WorkspaceRegistry, forkWorkspace, workspaceClient } from "../src/registry.js";
 import { encodeWireCommit } from "../src/wire-commit.js";
 

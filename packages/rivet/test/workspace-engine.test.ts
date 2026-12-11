@@ -37,6 +37,7 @@ interface Running {
   port: number;
   engine: Engine;
   client: Client;
+  stopped: Promise<unknown[]>;
   stop(): Promise<void>;
 }
 
@@ -66,10 +67,21 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function startGroveProcess(): Promise<Running> {
-  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", GROVE], {
+const CRASH_DURING_WRITE = `
+  const { Gate } = await import(${JSON.stringify(new URL("../../store/src/sql.ts", import.meta.url))});
+  const write = Gate.prototype.write;
+  Gate.prototype.write = async function (statement, ...args) {
+    await write.call(this, statement, ...args);
+    if (statement === "setRef" && args[0] === process.env.CRASH_AT_REF) process.kill(process.pid, "SIGKILL");
+  };
+`;
+
+async function startGroveProcess(crashAt?: string): Promise<Running> {
+  const script = crashAt === undefined ? GROVE : CRASH_DURING_WRITE + GROVE;
+
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
     stdio: ["pipe", "pipe", "ignore"],
-    env: { ...process.env, RIVETKIT_STORAGE_PATH: join(dir, "engine"), RIVET_RUN_ENGINE_PORT: String(enginePort), RIVET_RUN_SERVICES: "0" },
+    env: { ...process.env, CRASH_AT_REF: crashAt, RIVET_ENDPOINT: "", RIVETKIT_STORAGE_PATH: join(dir, "engine"), RIVET_RUN_ENGINE_PORT: String(enginePort), RIVET_RUN_SERVICES: "0" },
   });
 
   const exited = once(child, "exit");
@@ -96,6 +108,7 @@ async function startGroveProcess(): Promise<Running> {
     port: Number(port),
     engine,
     client,
+    stopped: exited,
     stop: async () => {
       await client.dispose();
       child.stdin.end();
@@ -446,6 +459,7 @@ it("errors over a real engine: a bad path is invalid_input, a diff or export of 
   assert.deepEqual({
     stat: await outcome(client.stat("main", long)),
     read: await outcome(client.read("main", long)),
+    absent: await outcome(client.read("nothing", long)),
     readMany: await outcome(client.readMany("main", ["a", long])),
     paths: await outcome(client.readMany("main", Array.from({ length: 8193 }, () => "a".repeat(4096)))),
     export: await outcome(client.exportFiles("nothing")),
@@ -459,6 +473,7 @@ it("errors over a real engine: a bad path is invalid_input, a diff or export of 
   }, {
     stat: tooLong,
     read: tooLong,
+    absent: tooLong,
     readMany: tooLong,
     paths: "LimitError: the paths come to over 32 MiB, the most one readMany takes",
     export: "NotFoundError: no commit at nothing",
@@ -552,6 +567,53 @@ it("a workspace the engine puts to sleep with an export open finishes the export
   });
 });
 
+async function restart(crashAt?: string) {
+  await running?.stop();
+  running = null;
+  running = await startGroveProcess(crashAt);
+}
+
+async function interrupted(write: Promise<unknown>) {
+  const host = engineRunning();
+  const finished = outcome(write);
+
+  assert.deepEqual(await Promise.race([host.stopped, setTimeout(30_000, "no crash", { ref: false })]), [null, "SIGKILL"]);
+  await host.client.dispose();
+  running = null;
+  await restart();
+  await finished;
+}
+
+it("a SIGKILL after the first ref write of a rewind leaves only the original branch on disk", { timeout: 120_000 }, async () => {
+  await restart("refs/heads/saved");
+
+  const { name, client } = workspace();
+  const [a = "", b = ""] = await twoCommits(client);
+
+  await interrupted(client.rewind("main", { expect: b, to: a, keepAs: "saved" }));
+
+  const recovered = clientOf(name);
+
+  assert.deepEqual({ branches: await recovered.branches(), file: await recovered.read("main", "a.txt") }, {
+    branches: [{ name: "main", ref: "refs/heads/main", oid: b }], file: Buffer.from("A\n"),
+  });
+});
+
+it("a SIGKILL after writing a commit's ref rolls back the new branch and leaves main readable", { timeout: 120_000 }, async () => {
+  await restart("refs/heads/draft");
+
+  const { name, client } = workspace();
+  const [, b] = await twoCommits(client);
+
+  await interrupted(client.commit({ branch: "draft", expect: null, message: "draft", changes: { draft: "unfinished" }, bytes: {} }));
+
+  const recovered = clientOf(name);
+
+  assert.deepEqual({ branches: await recovered.branches(), file: await recovered.read("main", "a.txt") }, {
+    branches: [{ name: "main", ref: "refs/heads/main", oid: b }], file: Buffer.from("A\n"),
+  });
+});
+
 it("a workspace's branches, files, fork and read tokens outlive grove's process: restarted on the same storage, every actor wakes with what it had", { timeout: 120_000 }, async () => {
   const { name, client } = workspace();
   const [a = "", b = ""] = await twoCommits(client);
@@ -568,9 +630,7 @@ it("a workspace's branches, files, fork and read tokens outlive grove's process:
 
   const before = await seen();
 
-  await engineRunning().stop();
-  running = null;
-  running = await startGroveProcess();
+  await restart();
 
   assert.deepEqual(await seen(), before);
 });

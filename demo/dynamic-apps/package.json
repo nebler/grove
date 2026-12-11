@@ -13,6 +13,9 @@
   "dependencies": {
     "@hono/node-server": "2.1.9",
     "@rivet-dev/dynamic-apps-core": "0.3.2",
+    "grove-releases": "file:../../packages/releases",
+    "grove-rivet": "file:../../packages/rivet",
+    "grove-store": "file:../../packages/store",
     "hono": "4.13.19",
     "tsx": "4.19.2"
   },

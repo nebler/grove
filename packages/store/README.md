@@ -33,7 +33,9 @@ await ws.diff(first.commit, second.commit);
 
 ## API
 
-`grove-store` exports the file store: `Repository`, its types and errors, and the `Sql` seam. git's smart HTTP is a package of its own, `grove-git`, for a host that serves git clients: its `gitHttp(repo, request, access)` answers a git smart HTTP `Request` (clone, fetch, push) with `{ response, push? }`, the `Response` and, for a push, its result (`ReceiveResult`); `Access` and `GitHttpResult` are its types, and it also exports `ReceiveResult`, `PackStream`, `SendOptions` and `NEGOTIATION_BYTES`. grove-git takes what it needs of the store's insides through `grove-store/transport`, an entry for it alone: lint refuses an import of it anywhere else. Everything is a method of `Repository` unless it says otherwise. A `ref` is a branch name (`main`), a full ref (`refs/heads/main`), a tag, `HEAD`, or a commit id.
+`grove-store` exports the file store, its types and errors, and the `Sql` interface. Hosts use `checkPath(path)` to enforce the store's path length limit before looking up a ref. The separate `grove-git` package exports `gitHttp`, `uploadPackV2Advertisement`, `readBody` and the types `Access` and `GitHttpResult`. Its `gitHttp(repo, request, access)` answers a smart HTTP request with `{ response, push? }`. The response is a Web `Response` and a push includes its `ReceiveResult`. Only `grove-git` imports `grove-store/transport`. Lint enforces that boundary.
+
+Everything is a method of `Repository` unless it says otherwise. A `ref` is a branch name (`main`), a full ref (`refs/heads/main`), a tag, `HEAD`, or a commit id.
 
 | Group | Call | What it does |
 |---|---|---|
@@ -41,7 +43,7 @@ await ws.diff(first.commit, second.commit);
 | files | `commit(input, { alongside })` | The same commit, with the host's own statements in its transaction: `alongside(sql, { commit, moved })` runs after the ref moved and before the transaction ends, with a handle that has that transaction's `execute` alone (`LentSql`), refuses a statement once the function has settled, and is waited for: the transaction ends only once every statement it started has. If it throws, nothing of the commit lands; if the commit is refused, it never runs. It must use the `sql` it is given and call nothing of the repository's. |
 | files | `read(ref, path)` | The file's bytes, or `null` if there is no file there. |
 | files | `readMany(ref, paths)` | Each path's bytes or `null`, in the order asked, all at the one commit `ref` names when the call begins, and the paths `paths` holds then: it copies them before it awaits anything; a tree on several paths is read once. |
-| files | `exportFiles(ref, dir?)` | Resolves to `{ commit, files }`: the id of the commit `ref` names when the call is made (`NotFoundError` if none), and an async generator of `{ path, mode, bytes }` for every file under a directory of that commit (a gitlink has no bytes and is left out), to write a commit out to a disk. Each path is relative to the root, with `/` between names and none at its start, whatever slashes `dir` has. A name that is not UTF-8, which git allows, has no path, so the export throws `InputError` when it reaches one, as `filePaths` does. It holds a share of the repository's lock until it is read to the end, closed, or left unread for 30 s, so a gc waits for it; closed while a read of its own is under way, it gives the share back once that read ends or 30 s pass, whichever is first. |
+| files | `exportFiles(ref, dir?)` | Resolves to `{ commit, files }`: the id of the commit `ref` names when the call is made (`NotFoundError` if none), and an async generator of `{ path, mode, bytes }` for every file under a directory of that commit (a gitlink has no bytes and is left out), to write a commit out to a disk. Each path is relative to the root, with `/` between names and none at its start, whatever slashes `dir` has. A name that is not UTF-8, which git allows, has no path, so the export throws `InputError` when it reaches one, as `filePaths` does. It shares the repository lock with other readers until it ends, closes or times out. [Export timeouts](#export-timeouts) |
 | files | `stat(ref, path)` | `{ mode, oid, size }` of a file or directory, or `null`. |
 | files | `list(ref, path)` | The entries of a directory (`""` is the root); `[]` if it is not one. |
 | files | `filePaths(ref, dir?)` | Every file path under a directory, spelt as `exportFiles` spells it. |
@@ -65,6 +67,12 @@ await ws.diff(first.commit, second.commit);
 | upkeep | `Admission`, `minBudget`, `worstCase` | A class and two functions: a memory budget shared by the repositories of one process. |
 
 Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved), `InputError` (a bad argument), `LimitError` and `BusyError` (over a limit, or the budget is full), `NotFoundError` (no commit at a ref `diff` or `exportFiles` was given, or at a `log` cursor), `ReadOnlyError`.
+
+### Export timeouts
+
+A direct caller has 30 seconds to request the first file. After each file the timer allows 30 seconds per 2 MiB, rounded up to at least one interval. A 32 MiB file allows eight minutes before the next request. Garbage collection waits for the export to release its share of the lock. Call `await files.return(undefined)` if you stop early. Closing during a read releases the lock when the read finishes or after 30 seconds, whichever comes first.
+
+The workspace HTTP route enforces a separate 30-second limit between pulls. A reader can keep streaming a large file while it makes progress. An idle connection releases its reservation after 30 seconds.
 
 ## What it guarantees
 

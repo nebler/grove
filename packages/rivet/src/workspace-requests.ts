@@ -1,4 +1,4 @@
-import { type Admission, BusyError, InputError, LimitError, type Limits, fileLimit, MAX_READ_BYTES, MAX_READ_PATHS, READ_HELD_PER_BYTE, type Repository } from "grove-store";
+import { type Admission, BusyError, InputError, LimitError, type Limits, checkPath, fileLimit, MAX_READ_BYTES, MAX_READ_PATHS, READ_HELD_PER_BYTE, type Repository } from "grove-store";
 import { BodyTimeoutError } from "grove-store/errors";
 import { readBody } from "grove-git";
 import { UserError } from "rivetkit";
@@ -139,6 +139,8 @@ const answered = (frames: AsyncGenerator<Uint8Array>, bytes: number): Answer => 
 const fileAnswer = (bytes: Uint8Array | null) => answered(fileFrames(bytes), HELD_LINE_BYTES + (bytes?.byteLength ?? 0));
 
 export async function readPlan(repo: Repository, ref: string, path: string): Promise<Plan> {
+  checkPath(path);
+
   const commit = await repo.resolve(ref);
 
   if (commit === null) return { bytes: HELD_LINE_BYTES, answer: async () => fileAnswer(null) };

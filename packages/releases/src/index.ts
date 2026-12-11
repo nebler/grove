@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { type Change, type CommitInput, ConflictError, InputError, LimitError, MAX_PATH, NotFoundError, type Repository } from "grove-store";
+import { type Change, type CommitInput, ConflictError, InputError, LimitError, NotFoundError, type Repository, checkPath } from "grove-store";
 
 export interface Artifact {
   format: "dynamic-apps-direct-v2";
@@ -170,7 +170,7 @@ export class Releases {
 
     if (writtenPaths.length > MAX_SOURCE_FILES) throw new LimitError(`${writtenPaths.length} files, over the limit of ${MAX_SOURCE_FILES} per source`);
 
-    for (const path of writtenPaths) if (path.length > MAX_PATH || Buffer.byteLength(path) > MAX_PATH) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+    for (const path of writtenPaths) checkPath(path);
 
     const repo = await this.#host.create(appId);
     const previousTip = await repo.resolve(SOURCE_BRANCH);

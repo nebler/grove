@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { WorkspaceRegistry } from "grove-rivet";
 import { type Grove, startWorkspaces } from "grove-rivet/start";
 import { createClient } from "rivetkit/client";
-import { destroyActor, workspacesOfRun } from "./engine-actors.js";
+import { destroyActor, workspacesOfRun } from "grove-rivet/testing";
 import { type Actors, Session, actorsOf } from "./session.js";
 
 const FAILING = "try1-tests";

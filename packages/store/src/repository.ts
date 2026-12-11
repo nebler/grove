@@ -54,7 +54,7 @@ function checkRef(ref: string) {
   if (overBytes(ref, MAX_REF_NAME_BYTES)) throw new InputError(`${ref.slice(0, 100)}…: a ref is at most ${MAX_REF_NAME_BYTES} bytes`);
 }
 
-function checkPath(path: string) {
+export function checkPath(path: string) {
   if (overBytes(path, MAX_PATH_BYTES)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 }
 

@@ -1,8 +1,4 @@
-export interface Engine {
-  endpoint: string;
-  namespace: string;
-  token: string;
-}
+import type { Engine } from "../src/start.js";
 
 interface Listed {
   actors: { actor_id: string; key: string }[];

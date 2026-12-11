@@ -224,12 +224,14 @@ it("a store error reaches a request's caller as the store's own error class with
   assert.deepEqual({
     conflict: await codeOf(client.commit({ expect: null, message: "two", changes: { a: "b" }, bytes: {} })),
     read: await codeOf(client.read("main", long)),
+    absent: await codeOf(client.read("nothing", long)),
     readMany: await codeOf(client.readMany("main", ["a", long])),
     readManyPaths: await codeOf(client.readMany("main", Array.from({ length: 8193 }, () => "a".repeat(4096)))),
     export: await codeOf(client.exportFiles("nothing")),
   }, {
     conflict: `ConflictError: refs/heads/main moved: expected none, is ${commit}`,
     read: `InputError: ${"a".repeat(100)}…: a path is at most 4096 bytes`,
+    absent: `InputError: ${"a".repeat(100)}…: a path is at most 4096 bytes`,
     readMany: `InputError: ${"a".repeat(100)}…: a path is at most 4096 bytes`,
     readManyPaths: "LimitError: the paths come to over 32 MiB, the most one readMany takes",
     export: "NotFoundError: no commit at nothing",

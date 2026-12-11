@@ -7,7 +7,9 @@
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/registry.ts",
-    "./start": "./src/start.ts"
+    "./releases": "./src/releases.ts",
+    "./start": "./src/start.ts",
+    "./testing": "./scripts/engine-actors.ts"
   },
   "scripts": {
     "start": "tsx src/server.ts",

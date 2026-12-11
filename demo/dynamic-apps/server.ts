@@ -1,17 +1,11 @@
-// Rivet's Dynamic Apps (@rivet-dev/dynamic-apps-core 0.3.2) with grove-releases as its release
-// store: its three hooks are Releases' methods, over a grove instance's app actors. Dynamic Apps
-// builds an app and serves it under /apps/<id>/; the API below deploys, shows history and what
-// changed, rolls back and remixes, each step timed. page.html drives the same API.
-//
-// Runs where the grove instance's engine is reachable (RIVET_ENDPOINT); see README.md.
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { serve } from "@hono/node-server";
 import { createDynamicApps } from "@rivet-dev/dynamic-apps-core";
 import { Hono } from "hono";
-import { InputError, LimitError, NotFoundError, ConflictError } from "../../packages/store/src/index.js";
-import { type PublishOptions, Releases } from "../../packages/releases/src/index.js";
-import { RivetHost, RivetWatch, rivetApps } from "../../packages/rivet/src/releases.js";
+import { InputError, LimitError, NotFoundError, ConflictError } from "grove-store";
+import { type PublishOptions, Releases } from "grove-releases";
+import { RivetHost, RivetWatch, rivetApps } from "grove-rivet/releases";
 
 const ENDPOINT = process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420";
 const PORT = Number(process.env.PORT ?? 8797);
