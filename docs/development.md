@@ -94,7 +94,8 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 ## Checks
 
 On pull requests and pushes to `main`, [Node CI](../.github/workflows/node.yml) uses Node 22 on
-Ubuntu 24.04. It installs from the frozen lockfile, builds both addons, runs `pnpm check` and runs
+Ubuntu 24.04. It installs from the frozen lockfile, checks the separate Dynamic Apps demo against
+its npm lockfile and the local package entries, builds both addons, runs `pnpm check` and runs
 the workspace demo tests against a local engine. A separate job tests the proposed RivetKit
 response-pump patch on a temporary copy.
 

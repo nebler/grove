@@ -70,6 +70,12 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Check Dynamic Apps against the local package entries
+        working-directory: demo/dynamic-apps
+        run: |
+          npm ci --install-links=false --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+
       - run: scripts/build-addon.sh
 
       - run: scripts/build-addon.sh --counting

@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { Row, Sql, SqlValue } from "../../packages/store/src/index.js";
+import type { Row, Sql, SqlValue } from "grove-store";
 
 export interface SqliteFile {
   sql: Sql;

@@ -15,7 +15,9 @@ Not part of grove's workspace: install it on its own, in a container, since Dyna
 third-party code and is about 1 GB installed. Its local npm dependencies link to the packages in
 `../../packages`. Run `pnpm install --frozen-lockfile` at the grove root first. The server uses
 `grove-rivet/releases` for the host and watch. Run `npm run typecheck` in the demo to check
-the release hooks and types against the installed Dynamic Apps package.
+the release hooks and types against the installed Dynamic Apps package. Node CI runs
+`npm ci --install-links=false --ignore-scripts` and `npm run typecheck` in this directory.
+It starts no sandbox or server.
 
 `app/.npmrc` shortens npm's fetch timeout: a build runs `npm install` in Dynamic Apps' sandbox,
 which often stalled about 5 minutes on one socket with npm's default.
@@ -26,7 +28,7 @@ container joins the instance's network to reach its engine:
 ```sh
 cd /root/grove-rel/demo/dynamic-apps
 podman run --rm -v /root/grove-rel/packages:/w/packages:ro -v "$PWD:/w/demo/dynamic-apps" \
-  -w /w/demo/dynamic-apps docker.io/library/node:22-bookworm-slim npm install --install-links=false
+  -w /w/demo/dynamic-apps docker.io/library/node:22-bookworm-slim npm ci --install-links=false
 podman run -d --name grove-rel-demo --memory 2g --cpus 2 --network container:grove-rel \
   -v /root/grove-rel/packages:/w/packages:ro -v /root/grove-rel/node_modules:/w/node_modules:ro \
   -v $PWD:/w/demo/dynamic-apps -w /w/demo/dynamic-apps docker.io/library/node:22-bookworm-slim npx tsx server.ts

@@ -15,6 +15,7 @@
   "devDependencies": {
     "@oxlint/plugins": "1.94.0",
     "@types/node": "22.20.5",
+    "grove-store": "workspace:*",
     "oxlint": "1.94.0",
     "tsx": "4.19.2",
     "typescript": "5.9.3"
