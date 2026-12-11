@@ -69,6 +69,12 @@ What holds the request's ArrayBuffers until sleep, and the engine's memory after
 
 ## A streamed response keeps every chunk until it ends
 
+With a real engine and [four concurrent workerd clones](perf.md#four-workerd-clones-through-the-rivetkit-response-pump-2026-12-11),
+the patch reduced peak ArrayBuffers from 310–323 MiB to 71 MiB when grove passed chunks straight
+through. With grove's buffer reuse in place the two ranges overlapped.
+
+[Run the adapter test and candidate patch](../repros/README.md#test-the-rivetkit-adapter) against RivetKit 3.1.1. On Node 24.23.0 the adapter retained all 100 one-MiB buffers during the last write. With a single cancellation listener it retained one. The test substitutes the native receiver, so it measures the JavaScript adapter alone.
+
 `pumpResponseBody` awaits `Promise.race([reader.read().then(…), cancelled])` once a chunk, and `cancelled` settles only when the native receiver is dropped: each race leaves on it a reaction that keeps that race's result, and so the chunk, reachable while it is pending. A streamed response holds its whole body in ArrayBuffers that a collection does not free, whatever the client has taken; in grove they were freed when the response ended.
 ```text
 $ node --expose-gc repros/11-response-chunks.mjs

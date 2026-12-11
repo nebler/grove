@@ -9,6 +9,46 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Four workerd clones through the RivetKit response pump (2026-12-11)
+
+[Rerun the eight measurements](../repros/README.md#repeat-the-four-clone-experiment) with
+`repros/11-native-http-clones.sh` and a local checkout of workerd.
+
+The [candidate patch](../repros/11-native-http.patch) cut peak ArrayBuffer memory by 77–78%
+when the repository actor sent its chunks directly. With grove's existing buffer reuse, the two
+runs overlap. Keep the workaround while the installed adapter still needs it.
+
+| RivetKit 3.1.1 | grove reuses a buffer | peak ArrayBuffers, MiB | peak process RSS, MiB | four clones, ms |
+|---|---|---:|---:|---:|
+| Original | No | 309.6, 322.8 | 571.7, 578.5 | 17,119, 16,367 |
+| Patched | No | 71.1, 71.0 | 318.7, 326.2 | 16,015, 15,908 |
+| Original | Yes (current grove) | 80.5, 81.9 | 327.1, 328.4 | 16,200, 16,036 |
+| Patched | Yes | 72.1, 81.9 | 320.2, 331.9 | 15,923, 15,831 |
+
+On the Linux arm64 benchmark host, the working tree at `bbf36a9` plus local changes used
+Node 24.22.0, the release addon and Git 2.53.0. Push workerd's `main` at
+`ca34b08b7bb2187266fc5b7e93b46a11f7f0480c` once into a temporary local engine with
+the benchmark limits (128 MiB push, 250,000 objects, 8 GiB inflated). All 32 fetches
+used the stored pack of 132,563 objects.
+
+For each row, restart grove and its engine on that storage. Query the branch with
+`git ls-remote`, force a collection, then time four simultaneous `git clone --bare` calls
+over loopback HTTP. After timing, check each branch tip and run `git fsck --full --strict`
+on each clone. All 32 passed. Run the rows in order and then in reverse. Each cell gives
+both readings in that order. Two runs give little evidence about speed.
+
+The [adapter test](../repros/README.md#test-the-rivetkit-adapter) pins the TypeScript source.
+In an isolated install, strip the types from the original or patched `pumpResponseBody` and
+replace just that function in the ESM bundle, using its local logger name. Count calls at
+entry to verify the loaded code (12 per four clones). For the two configurations without reuse,
+make `pumped` return its argument unchanged. The native receiver and engine ran in all cases.
+
+Sample `process.memoryUsage()` every 25 ms during the clones and take each field's maximum
+independently. RSS covers the grove process only and excludes the engine and Git clients.
+Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=65536`,
+1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
+to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
+
 ## Workspace actor on Apple M4 Pro (2026-12-11)
 
 One warm run per host on this Mac, Node 24.23.0, RivetKit 3.1.1 and the release addon,

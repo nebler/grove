@@ -1,6 +1,7 @@
 # Repros for docs/rivet-notes.md
 
-One script per finding in [rivet-notes.md](../docs/rivet-notes.md). Each defines the smallest actor
+The [response pump test](#test-the-rivetkit-adapter) runs from the grove root with pnpm and Git.
+It needs no engine. For the other findings in [rivet-notes.md](../docs/rivet-notes.md), each script defines the smallest actor
 that shows the behaviour, starts it on RivetKit's embedded engine (`registry.startAndWait()` with no
 `RIVET_ENDPOINT`, as `scripts/quickstart.sh` runs grove), exercises it, prints what it observed and
 stops the engine with `registry.shutdown()`. Nothing of grove's is imported.
@@ -569,3 +570,60 @@ read awaited alone            50 chunks of 1 MiB written  ArrayBuffers after GC 
 read awaited alone            75 chunks of 1 MiB written  ArrayBuffers after GC   2 MiB
 read awaited alone           100 chunks of 1 MiB written  ArrayBuffers after GC   1 MiB
 ```
+
+### Test the RivetKit adapter
+
+**RivetKit 3.1.1 retains written response chunks while a receiver stays connected.**
+
+Run from the grove root with Node 22.23.5 or 24, pnpm and Git. The test uses the installed TypeScript source of
+`convertNativeHttpResponse` and a receiver that acknowledges every write while its cancellation
+promise stays pending. Each command copies the source into a temporary directory. The second applies
+[the candidate patch](11-native-http.patch) to that copy. Neither changes the installed package.
+
+```sh
+pnpm install --frozen-lockfile
+repros/11-native-http.sh original
+repros/11-native-http.sh patched
+```
+
+**Expected behavior.** With no read ahead, the adapter should be able to release earlier buffers
+after the receiver has acknowledged their writes. The [test](11-native-http.test.mjs) checks the
+contents of 1,600 writes of 64 KiB. During the final write it requests two collections on separate
+event loop turns and counts the 1 MiB source buffers still reachable through weak references.
+
+**Observed on macOS arm64 with Node 22.23.5 and 24.23.0.** The original kept all 100 buffers and failed the
+retention test. The patched adapter kept one and passed all five tests. The other four cover a
+disconnect during a pending read, backpressure and write failure, a rejected cancellation
+notification, and a failed read. The simulated receiver isolates the adapter from the engine and
+network. These counts measure live source buffers. They exclude other process memory.
+
+**Likely cause and proposed fix.** In `src/registry/native-http.ts` at lines 124–132,
+`pumpResponseBody` attaches a new race to the same cancellation promise for each chunk.
+The pending promise keeps the earlier race results alive. Listen for cancellation once and call
+`reader.cancel()` on disconnect. That settles pending reads even if the source's cancellation
+callback never finishes. Continue awaiting every native write to preserve backpressure.
+
+The patch paths are relative to the RivetKit package. The runner checks the source file's Git
+object ID before applying the zero-context patch to the temporary copy.
+
+### Repeat the four-clone experiment
+
+Use Linux with Node 24, pnpm, Rust, Git and GNU `timeout`. From the grove root, pass the path
+of a local Git repository with a `main` branch. For the [recorded run](../docs/perf.md#four-workerd-clones-through-the-rivetkit-response-pump-2026-12-11)
+that branch was workerd at `ca34b08b7bb2187266fc5b7e93b46a11f7f0480c`. A smaller repository
+works for a smoke test.
+
+```sh
+pnpm install --frozen-lockfile
+scripts/build-addon.sh --release
+repros/11-native-http-clones.sh /path/to/workerd.git
+```
+
+The [runner](11-native-http-clones.sh) checks both RivetKit hashes and uses a temporary copy
+of the install. It pushes `main` once to a local engine on loopback. Set `RIVET_RUN_ENGINE_PORT`
+if port 39587 is busy. Allow disk space for the dependencies, engine data and four bare clones.
+The [measurement](11-native-http-clones.mjs) restarts grove for each combination of adapter and
+buffer reuse, then repeats the four in reverse order. Each run must exercise the selected pump
+12 times, match all four branch tips and pass four strict Git checks before it prints a
+`RESULT` line. The final table gives both samples in MiB and milliseconds. Run on an idle host
+to compare times.
