@@ -73,7 +73,7 @@ function pack(): Buffer {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-test("a feed of 303 objects allocates in Rust, beside the core, one box of 16 bytes for each of the byte vectors it hands out, and nothing else", { skip }, () => {
+test("a feed of 303 objects allocates nothing in Rust beside the core: the bodies it hands out are copied into one buffer V8 owns", { skip }, () => {
   if (!addon) return;
 
   const bytes = pack();
@@ -86,13 +86,13 @@ test("a feed of 303 objects allocates in Rust, beside the core, one box of 16 by
     const count = addon.recount();
     const vectors = batch.objects.flatMap((o) => (o.data === undefined || o.data.length === 0 ? [] : [o.data]));
 
-    assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { more: true }, vectors: 2, allocated: 2 * 16 });
+    assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { more: true }, vectors: 2, allocated: 0 });
   } finally {
     reader.close();
   }
 });
 
-test("taking a 400-id batch allocates only the box for the handed-off vector", { skip }, () => {
+test("taking a 400-id batch allocates nothing in Rust: the vector handed off is copied into a buffer V8 owns", { skip }, () => {
   if (!addon) return;
 
   const ids = Buffer.from(Array.from({ length: 400 }, (_, i) => i.toString(16).padStart(40, "0")).join(""));
@@ -108,7 +108,7 @@ test("taking a 400-id batch allocates only the box for the handed-off vector", {
     const moved = addon.recount();
 
     assert.deepEqual(Buffer.from(taken), Buffer.from(copy));
-    assert.deepEqual([copied.allocated, moved.allocated], [16_016, 16]);
+    assert.deepEqual([copied.allocated, moved.allocated], [16_000, 0]);
     assert.equal(walk.ids().length, 0);
   } finally {
     walk.close();
@@ -145,6 +145,6 @@ test("reading requests and writing the advertisement allocate in Rust, beside th
       v1: counted(() => void addon.readFetchV1(BOUND, v1)),
       advertisement: counted(() => void addon.advertisement("git-upload-pack", false, head, refs)),
     },
-    { push: 12 + 100 * 72 + 100 * 16 + 13 + 101 * 16, fetch: 12, wanted: 12 + 3 + 16, v1: 12, advertisement: 16 + 64 * (4 + 8 + 16 + 32 + 64 + 128) + 16 },
+    { push: 12 + 100 * 72 + 100 * 16 + 13, fetch: 12, wanted: 12 + 3, v1: 12, advertisement: 16 + 64 * (4 + 8 + 16 + 32 + 64 + 128) },
   );
 });

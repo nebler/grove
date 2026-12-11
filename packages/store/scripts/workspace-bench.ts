@@ -149,7 +149,7 @@ async function pushedReads(tree: Record<string, string>) {
   report("pushed: stat a file", spread(await samples(SAMPLES, () => repo.stat("main", smallFile()))));
   report("pushed: log of 50 commits", spread(await samples(20, () => repo.log("main", { limit: 50 }))));
   report(`pushed: diff of the tip and ${PUSHED_COMMITS} commits back`, spread(await samples(20, () => repo.diff(back100, tip))));
-  report("pushed: a commit of 1 to 5 files on top", spread(await samples(20, async () => repo.commit({ message: "on a pushed tree", changes: smallChange(0) }))));
+  report("pushed: a commit of 1 to 5 files on top", spread(await samples(20, async () => repo.commit({ expect: "any", message: "on a pushed tree", changes: smallChange(0) }))));
 }
 
 async function bench() {

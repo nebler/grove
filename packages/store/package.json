@@ -2,14 +2,14 @@
   "name": "grove-store",
   "version": "0.0.0",
   "private": true,
-  "description": "A versioned, forkable file store on SQL, in git's formats, with git's smart HTTP protocol",
+  "description": "A versioned, forkable file store on SQL, in git's formats",
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/index.ts",
-    "./git": "./src/git.ts",
+    "./transport": "./src/transport.ts",
     "./errors": "./src/errors.ts",
-    "./testing": "./test/sqlite.ts"
+    "./testing": "./test/testing.ts"
   },
   "dependencies": {
     "grove-format-napi": "workspace:*"
@@ -17,7 +17,6 @@
   "scripts": {
     "test": "tsx --test 'test/**/*.test.ts'",
     "bench:workspace": "node --disable-warning=ExperimentalWarning --import tsx scripts/workspace-bench.ts",
-    "bench:push": "node --expose-gc --disable-warning=ExperimentalWarning --import tsx scripts/push-bench.ts",
     "bench:repack": "node --disable-warning=ExperimentalWarning --import tsx scripts/repack-bench.ts"
   }
 }

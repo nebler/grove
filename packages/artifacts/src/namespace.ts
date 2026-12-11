@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Sql } from "grove-store";
-import type { Access } from "grove-store/git";
+import type { Access } from "grove-git";
 import { fail } from "./errors.js";
 import { type Scope, checkName } from "./input.js";
 import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, isFork, isMaking, migrate, tombstone } from "./repos.js";

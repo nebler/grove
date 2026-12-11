@@ -1,12 +1,13 @@
 import { LIMITS } from "grove-artifacts";
 import { Admission, type Limits, minBudget } from "grove-store";
+import { APP_LIMITS } from "./app.js";
 
 export const DEFAULT_REQUEST_MEMORY_MIB = 3072;
 
 export class ConfigError extends Error {}
 
 export function requestMemoryBytes(env: string | undefined, limits: Limits = LIMITS): number {
-  const minimum = minBudget(limits);
+  const minimum = Math.max(minBudget(limits), minBudget(APP_LIMITS));
 
   if (env === undefined || env.trim() === "") return DEFAULT_REQUEST_MEMORY_MIB * 2 ** 20;
 

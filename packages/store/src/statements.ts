@@ -213,14 +213,27 @@ const statementsOf = <T extends Record<string, string>>(texts: T) =>
   // SAFETY: one write is made for each key of texts, under that key.
   Object.fromEntries(Object.entries(texts).map(([name, text]) => [name, write({ text, params: none })])) as { [K in keyof T]: Write<[]> };
 
-const CLEAN = "'clean'";
+export const META = {
+  clean: "clean",
+  gcNeeded: "gcNeeded",
+  emptied: "emptied",
+  defaultBranch: "defaultBranch",
+  readOnly: "readOnly",
+  forkedAt: "forkedAt",
+  verdictsBy: "verdictsBy",
+} as const;
+
+export type MetaKey = (typeof META)[keyof typeof META];
+
+const quoted = (k: MetaKey) => `'${k}'`;
+const CLEAN = quoted(META.clean);
 
 export const STATEMENTS = {
   ...statementsOf(SCHEMA),
   // SAFETY: one text is made for each table, under its clear_ name.
   ...statementsOf(Object.fromEntries(TABLES.map((t) => [`clear_${t}`, `DELETE FROM ${t}`])) as Record<`clear_${(typeof TABLES)[number]}`, string>),
 
-  markEmptiedFromFence: write({ text: "INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'", params: none }),
+  markEmptiedFromFence: write({ text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${quoted(META.emptied)}, '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'`, params: none }),
   dropExports: write({ text: "DROP TABLE IF EXISTS exports", params: none }),
   dropPinned: write({ text: "DROP TABLE IF EXISTS pinned", params: none }),
   dropCaptured: write({ text: "DROP TABLE IF EXISTS captured", params: none }),
@@ -231,9 +244,9 @@ export const STATEMENTS = {
   }),
   dropQuarantineTrigger: write({ text: "DROP TRIGGER quarantine_new", params: none }),
 
-  setMeta: write({ text: "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", widths: [META_VALUE, META_VALUE], params: (k: string, v: string) => [k, v] }),
-  initMeta: write({ text: "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", widths: [META_VALUE, META_VALUE], params: (k: string, v: string) => [k, v] }),
-  deleteMeta: write({ text: "DELETE FROM meta WHERE k = ?", params: (k: string) => [k] }),
+  setMeta: write({ text: "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", widths: [META_VALUE, META_VALUE], params: (k: MetaKey, v: string) => [k, v] }),
+  initMeta: write({ text: "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", widths: [META_VALUE, META_VALUE], params: (k: MetaKey, v: string) => [k, v] }),
+  deleteMeta: write({ text: "DELETE FROM meta WHERE k = ?", params: (k: MetaKey) => [k] }),
   markCleanIfEmpty: write({
     text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${CLEAN}, '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
     AND NOT EXISTS (SELECT 1 FROM packs) AND NOT EXISTS (SELECT 1 FROM quarantine)`,
@@ -265,7 +278,7 @@ export const STATEMENTS = {
     limit: 2, params: none, most: one, columns: { bytes: NUMBER },
   }),
 
-  forkedAt: write({ text: "INSERT INTO meta (k, v) SELECT 'forkedAt', coalesce(max(id), 0) FROM packs WHERE true ON CONFLICT(k) DO UPDATE SET v = excluded.v", params: none }),
+  forkedAt: write({ text: `INSERT INTO meta (k, v) SELECT ${quoted(META.forkedAt)}, coalesce(max(id), 0) FROM packs WHERE true ON CONFLICT(k) DO UPDATE SET v = excluded.v`, params: none }),
 
   livePacksAfter: page<{ id: number; bytes: number; rows: number; live: number }, [after: number]>({
     text: `SELECT id, bytes, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows,
@@ -473,7 +486,7 @@ export const STATEMENTS = {
   }),
   storedCopyState: fixed<{ clean: number; tips: number; wanted: number }, [wants: string[]]>({
     text: `SELECT
-          EXISTS (SELECT 1 FROM meta WHERE k = 'clean' AND v = '1') AND NOT EXISTS (SELECT 1 FROM quarantine) AS clean,
+          EXISTS (SELECT 1 FROM meta WHERE k = ${CLEAN} AND v = '1') AND NOT EXISTS (SELECT 1 FROM quarantine) AS clean,
           count(DISTINCT oid) AS tips, count(DISTINCT CASE WHEN oid IN (SELECT value FROM json_each(?)) THEN oid END) AS wanted FROM refs LIMIT 2`,
     limit: 2, params: (wants) => [JSON.stringify(wants)], most: one, columns: { clean: NUMBER, tips: NUMBER, wanted: NUMBER },
   }),
@@ -564,7 +577,7 @@ export const STATEMENTS = {
     limit: 2 * READ_BATCH_IDS + 1, params: (oids) => [JSON.stringify(oids)], most: (oids) => 2 * oids.length,
     columns: { oid: ID, kind: KIND, problem: PROBLEM },
   }),
-  meta: fixed<{ v: string }, [k: string]>({ text: "SELECT v FROM meta WHERE k = ? LIMIT 2", limit: 2, params: (k) => [k], most: one, columns: { v: META_VALUE } }),
+  meta: fixed<{ v: string }, [k: MetaKey]>({ text: "SELECT v FROM meta WHERE k = ? LIMIT 2", limit: 2, params: (k) => [k], most: one, columns: { v: META_VALUE } }),
   putParents: write({ text: "INSERT OR IGNORE INTO parents (oid, parent) SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j", params: (rows: [string, string][]) => [rowsOf(rows, [ID, ID])] }),
   storedAlready: fixed<{ oid: string }, [oids: string[]]>({
     text: `SELECT j.value AS oid FROM json_each(?) j
@@ -611,14 +624,14 @@ export const STATEMENTS = {
   }),
 
   gcDue: fixed<{ due: number }, []>({
-    text: `SELECT NOT EXISTS (SELECT 1 FROM meta WHERE k = ${CLEAN}) OR EXISTS (SELECT 1 FROM meta WHERE k = 'gcNeeded')
+    text: `SELECT NOT EXISTS (SELECT 1 FROM meta WHERE k = ${CLEAN}) OR EXISTS (SELECT 1 FROM meta WHERE k = ${quoted(META.gcNeeded)})
       OR EXISTS (SELECT 1 FROM quarantine) OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
       OR (SELECT count(*) FROM (SELECT 1 FROM packs WHERE state = 'live' AND bytes < ${SMALL_PACK_BYTES} LIMIT ${JOIN_PACKS + 1})) > ${JOIN_PACKS} AS due LIMIT 2`,
     limit: 2, params: none, most: one, columns: { due: NUMBER },
   }),
 
   writable: fixed<{ k: string; v: string }, []>({
-    text: "SELECT k, v FROM meta WHERE k IN ('emptied', 'defaultBranch', 'readOnly') LIMIT 4",
+    text: `SELECT k, v FROM meta WHERE k IN (${quoted(META.emptied)}, ${quoted(META.defaultBranch)}, ${quoted(META.readOnly)}) LIMIT 4`,
     limit: 4, params: none, most: () => 3, columns: { k: META_VALUE, v: META_VALUE },
   }),
 

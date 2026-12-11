@@ -1,15 +1,13 @@
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { BodyBytes } from "./body.js";
-import { InputError, LimitError, TooLargeError } from "./errors.js";
+import { BodyTimeoutError, InputError, LimitError, TooLargeError } from "grove-store/errors";
+import { BodyBytes } from "grove-store/transport";
 
 interface Body {
   body: Buffer;
   tooLarge: boolean;
 }
-
-export class BodyTimeoutError extends Error {}
 
 export interface BodyDeadline {
   totalMs: number;

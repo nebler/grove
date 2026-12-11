@@ -232,7 +232,7 @@ export function commitInput(input: unknown): CommitInput {
 
   if (!isText(o.message)) fail("INVALID_INPUT", "message must be a string");
 
-  const c: CommitInput = { changes, message: o.message };
+  const c: CommitInput = { expect: "any", changes, message: o.message };
 
   if (o.branch !== undefined) {
     if (!isText(o.branch) || !isBranch(o.branch)) fail("INVALID_INPUT", "branch is not a valid branch name");
@@ -240,7 +240,7 @@ export function commitInput(input: unknown): CommitInput {
     c.branch = o.branch;
   }
 
-  if (o.expect !== undefined) c.expect = o.expect === null || isOid(o.expect) ? o.expect : fail("INVALID_INPUT", "expect must be a commit id or null");
+  if (o.expect !== undefined) c.expect = o.expect === null || o.expect === "any" || isOid(o.expect) ? o.expect : fail("INVALID_INPUT", "expect must be a commit id, null or \"any\"");
 
   if (o.author !== undefined) {
     const a = asPlainRecord(o.author, "author");

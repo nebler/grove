@@ -1,13 +1,13 @@
 import {
   type Admission, BusyError, type CommitInput, type FileMode, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
 } from "grove-store";
-import { filesAt, inHistory } from "grove-releases";
+import { ACTIVE_BRANCH, RELEASES_BRANCH, SOURCE_BRANCH, filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { actorLog } from "./log.js";
 import { GC_SOON_MS, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
 
-export const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
+export const APP_LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
 
 export const STORE_ERRORS = { conflict: ConflictError, busy: BusyError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
 
@@ -15,18 +15,31 @@ export const STORE_CODES = ["conflict", "busy", "limit", "invalid_input", "not_f
 
 const storeErrorCodeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
 
+export interface ConflictMetadata {
+  ref: string;
+  expected: string | null;
+  current: string | null;
+}
+
+export function conflictUserError(e: ConflictError): UserError {
+  const metadata: ConflictMetadata = { ref: e.ref, expected: e.expected, current: e.current };
+
+  return new UserError(e.message, { code: "conflict", metadata });
+}
+
+export function storeUserError(err: Error): Error {
+  if (err instanceof ConflictError) return conflictUserError(err);
+
+  const code = storeErrorCodeOf(err);
+
+  return code === null ? err : new UserError(err.message, { code });
+}
+
 export async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
-    const err = e instanceof Error ? e : new Error(String(e));
-    const code = storeErrorCodeOf(err);
-
-    if (code === null) throw err;
-
-    const metadata = err instanceof ConflictError ? { ref: err.ref, expected: err.expected, current: err.current } : undefined;
-
-    throw new UserError(err.message, metadata === undefined ? { code } : { code, metadata });
+    throw storeUserError(e instanceof Error ? e : new Error(String(e)));
   }
 }
 
@@ -54,11 +67,15 @@ interface Vars {
   repo: Repository | null;
 }
 
-const APP_REFS = ["refs/heads/source", "refs/heads/releases", "refs/heads/active"];
+export interface AppRefs {
+  source: string | null;
+  releases: string | null;
+  active: string | null;
+}
 
 export function appActor(admission: Admission) {
   const repoOf = (c: { db: Sql; vars: Vars; key: string[] }): Repository => {
-    c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: LIMITS, admission });
+    c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: APP_LIMITS, admission });
 
     return c.vars.repo;
   };
@@ -71,10 +88,10 @@ export function appActor(admission: Admission) {
     onWake: (c) => gcIfNeeded(c, repoOf(c), GC_SOON_MS),
     actions: {
       resolveRef: (c, ref: string) => runStoreAction(() => repoOf(c).resolve(ref)),
-      appRefs: (c) => runStoreAction(async () => {
+      appRefs: (c) => runStoreAction(async (): Promise<AppRefs> => {
         const all = await repoOf(c).refs();
 
-        return APP_REFS.map((ref) => all.get(ref) ?? null);
+        return { source: all.get(SOURCE_BRANCH) ?? null, releases: all.get(RELEASES_BRANCH) ?? null, active: all.get(ACTIVE_BRANCH) ?? null };
       }),
       commit: (c, input: WireCommit) => runStoreAction(async () => {
         const repo = repoOf(c);

@@ -1,4 +1,4 @@
-import { FIXED_READ_ROWS, PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
+import { FIXED_READ_ROWS, PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_CACHE_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import { ofsBytes } from "./format/pack-write.js";
@@ -59,6 +59,8 @@ class Lru {
 export class PackCache {
   readonly chunks = new Lru(CHUNK_CACHE_BYTES);
   readonly objects = new Lru(OBJECT_CACHE_BYTES);
+  readonly streamed = new Lru(STREAM_CACHE_BYTES);
+  readonly streaming = new Map<string, Promise<Buffer>>();
 }
 
 
@@ -452,18 +454,53 @@ export class PackReader {
     const last = Math.floor((to - 1) / CHUNK_BYTES);
 
     for (let first = Math.floor(from / CHUNK_BYTES); first <= last; first += STREAM_READ_CHUNKS) {
-      const end = Math.min(last, first + STREAM_READ_CHUNKS - 1);
+      const run = await this.#streamed(pack, first, Math.min(last, first + STREAM_READ_CHUNKS - 1));
+      const at = first * CHUNK_BYTES;
+      const end = Math.min(run.length, to - at);
 
-      const rows = await this.#sql.charged(this.#meter, "chunksBetween", pack, first, end);
-
-      if (rows.length !== end - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${end}`);
-
-      for (const r of rows) {
-        const at = r.seq * CHUNK_BYTES;
-
-        yield Buffer.from(r.hex, "hex").subarray(Math.max(0, from - at), Math.min(CHUNK_BYTES, to - at));
-      }
+      for (let start = Math.max(0, from - at); start < end; start += CHUNK_BYTES) yield Buffer.copyBytesFrom(run, start, Math.min(CHUNK_BYTES, end - start));
     }
+  }
+
+  async #streamed(pack: number, first: number, last: number): Promise<Buffer> {
+    const key = `${pack}:${first}:${last}`;
+    const underWay = this.#cache.streamed.get(key) ?? this.#cache.streaming.get(key);
+    const shared = underWay instanceof Promise ? await underWay.catch(() => undefined) : underWay;
+
+    if (shared) {
+      this.#meter.charge("bytes", shared.length);
+
+      return shared;
+    }
+
+    const reading = this.#readRun(pack, first, last);
+
+    this.#cache.streaming.set(key, reading);
+
+    try {
+      const run = await reading;
+
+      this.#cache.streamed.put(key, run);
+
+      return run;
+    } finally {
+      if (this.#cache.streaming.get(key) === reading) this.#cache.streaming.delete(key);
+    }
+  }
+
+  async #readRun(pack: number, first: number, last: number): Promise<Buffer> {
+    const rows = await this.#sql.charged(this.#meter, "chunksBetween", pack, first, last);
+
+    if (rows.length !== last - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${last}`);
+
+    const run = Buffer.allocUnsafeSlow(rows.reduce((n, r) => n + r.hex.length / 2, 0));
+    let at = 0;
+
+    for (const r of rows) at += run.write(r.hex, at, "hex");
+
+    if (at !== run.length) throw new Error(`pack ${pack} holds chunks between ${first} and ${last} that are not hex`);
+
+    return run;
   }
 
   async resolve(targets: { packed: Packed; size: number }[]): Promise<Buffer[]> {

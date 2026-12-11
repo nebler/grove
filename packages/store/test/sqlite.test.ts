@@ -63,7 +63,7 @@ async function blobBytesKeptAfterCommits(sql: Sql): Promise<number> {
     const repo = await newRepo(sql);
 
     for (let files = 1; files <= 4; files++) {
-      await repo.commit({ changes: Object.fromEntries(Array.from({ length: files }, (_, n) => [`file${n}`, randomBytes(1 << 20)])), message: "blobs" });
+      await repo.commit({ expect: "any", changes: Object.fromEntries(Array.from({ length: files }, (_, n) => [`file${n}`, randomBytes(1 << 20)])), message: "blobs" });
     }
   } finally {
     DatabaseSync.prototype.prepare = prepare;

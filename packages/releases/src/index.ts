@@ -49,7 +49,8 @@ export interface ReleaseRepository extends Pick<Repository, "commit" | "read" | 
 
 export interface Host {
   readonly maxArtifactBytes: number;
-  open(appId: string, create: boolean): Promise<ReleaseRepository | null>;
+  open(appId: string): Promise<ReleaseRepository | null>;
+  create(appId: string): Promise<ReleaseRepository>;
   fork(from: string, to: string): Promise<void>;
 }
 
@@ -112,9 +113,9 @@ export interface ServeLimits {
   maxResponseBytes: number;
 }
 
-const SOURCE_BRANCH = "refs/heads/source";
-const RELEASES_BRANCH = "refs/heads/releases";
-const ACTIVE_BRANCH = "refs/heads/active";
+export const SOURCE_BRANCH = "refs/heads/source";
+export const RELEASES_BRANCH = "refs/heads/releases";
+export const ACTIVE_BRANCH = "refs/heads/active";
 const ARTIFACT_FILE = "artifact";
 const RELEASE_META_FILE = "release.json";
 
@@ -155,7 +156,7 @@ export class Releases {
   async #openExistingRepo(appId: string): Promise<ReleaseRepository> {
     assertValidAppId(appId);
 
-    const repo = await this.#host.open(appId, false);
+    const repo = await this.#host.open(appId);
 
     if (repo === null) throw new NotFoundError(`no app ${appId}`);
 
@@ -171,10 +172,7 @@ export class Releases {
 
     for (const path of writtenPaths) if (path.length > MAX_PATH || Buffer.byteLength(path) > MAX_PATH) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
 
-    const repo = await this.#host.open(appId, true);
-
-    if (repo === null) throw new NotFoundError(`no app ${appId}`);
-
+    const repo = await this.#host.create(appId);
     const previousTip = await repo.resolve(SOURCE_BRANCH);
     const changes = await buildSourceChanges(repo, previousTip, files, writtenPaths);
     const { commit } = await repo.commit({ branch: SOURCE_BRANCH, expect: previousTip, changes, message });
@@ -192,8 +190,7 @@ export class Releases {
 
     assertValidArtifact(artifact);
 
-    const createIfMissing = options?.source === undefined;
-    const repo = await this.#host.open(appId, createIfMissing);
+    const repo = options?.source === undefined ? await this.#host.create(appId) : await this.#host.open(appId);
 
     if (repo === null) throw new NotFoundError(`${appId}: no source commit ${options?.source?.slice(0, 100)} (no app ${appId})`);
 
@@ -209,7 +206,7 @@ export class Releases {
   async loadActiveRelease(appId: string): Promise<ActiveRelease | undefined> {
     assertValidAppId(appId);
 
-    const repo = await this.#host.open(appId, false);
+    const repo = await this.#host.open(appId);
     const release = repo === null ? null : await repo.resolve(ACTIVE_BRANCH);
 
     if (repo === null || release === null) return undefined;
@@ -273,7 +270,7 @@ export class Releases {
 
     if ((await repo.resolve(ACTIVE_BRANCH)) === null) throw new NotFoundError(`app ${from} has no release to remix`);
 
-    if ((await this.#host.open(to, false)) !== null) throw new InputError(`app ${to} exists`);
+    if ((await this.#host.open(to)) !== null) throw new InputError(`app ${to} exists`);
 
     await this.#host.fork(from, to);
   }
@@ -351,6 +348,7 @@ async function appendOrReuseRelease(
   };
 
   const { commit } = await repo.commit({
+    expect: "any",
     branch: RELEASES_BRANCH,
     changes: { [ARTIFACT_FILE]: artifact.bytes, [RELEASE_META_FILE]: JSON.stringify(meta) },
     message: `release ${buildId}`,

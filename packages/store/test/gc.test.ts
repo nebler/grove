@@ -123,7 +123,7 @@ describe("Repository: crashes and gc", () => {
 
   it("gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed", async () => {
     const repo = await newRepo();
-    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" });
+    const { commit: a } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "1" });
     const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" });
     const order: string[] = [];
 
@@ -218,8 +218,8 @@ describe("Repository: crashes and gc", () => {
 
 async function busyRepo() {
   const repo = await newRepo();
-  const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
-  const { commit: gone } = await repo.commit({ branch: "gone", changes: { g: "g" }, message: "gone" });
+  const { commit: main } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "main" });
+  const { commit: gone } = await repo.commit({ expect: "any", branch: "gone", changes: { g: "g" }, message: "gone" });
   const { chunks } = await repo.send([main], [], { ofs: true, thin: false });
 
   await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);

@@ -4,14 +4,10 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
+import { Repository } from "grove-store";
+import { Git, Meter, memorySql, stored } from "grove-store/testing";
+import { DELIM, FLUSH, pkt, tooLargePush } from "grove-store/transport";
 import { type Access, type GitHttpResult, byteView, gitHttp, uploadPack } from "../src/git-http.js";
-import { Meter } from "../src/meter.js";
-import { tooLargePush } from "../src/receive.js";
-import { Repository } from "../src/repository.js";
-import { Git } from "./oracle.js";
-import { stored } from "./repos.js";
-import { memorySql } from "./sqlite.js";
 
 const TOKENS = new Map<string, Access>([["w", { read: true, write: true }], ["r", { read: true, write: false }]]);
 

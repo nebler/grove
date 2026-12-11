@@ -115,6 +115,7 @@ it("splits the first fetch plan into parts of at most 400 entries", async () => 
   const repo = await newRepo(sql);
 
   const { commit } = await repo.commit({
+    expect: "any",
     changes: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`f${i}`, String(i)])),
     message: "500 files",
   });
@@ -131,7 +132,7 @@ it("splits the first fetch plan into parts of at most 400 entries", async () => 
 it("answers a tree that disappears after lookup as missing", async () => {
   const sql = memorySql();
   const repo = await newRepo(sql);
-  const { commit } = await repo.commit({ changes: { a: "file" }, message: "one tree" });
+  const { commit } = await repo.commit({ expect: "any", changes: { a: "file" }, message: "one tree" });
   const tree = (await repo.readCommit(commit))?.tree;
   assert.ok(tree);
 
@@ -160,7 +161,7 @@ describe("the choice past its memory", () => {
     const small = rustSelected(selectsOf(addon), () => {}, { maxBytes: 4096 });
     const big = await newRepo(sql);
 
-    for (let i = 0; i < 100; i++) await big.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
+    for (let i = 0; i < 100; i++) await big.commit({ expect: "any", changes: { [`f${i}`]: String(i) }, message: String(i) });
 
     const main = (await big.refs()).get("refs/heads/main") ?? "";
 
@@ -183,7 +184,7 @@ it("preserves a limit refusal when making the plan consumes the selection", asyn
     for (let file = 0; file < 20; file++) changes[`${"a/".repeat(directory + 1)}f${file}`] = String(directory * 20 + file);
   }
 
-  const { commit } = await repo.commit({ changes, message: "a deep tree" });
+  const { commit } = await repo.commit({ expect: "any", changes, message: "a deep tree" });
   const select = rustSelected(selectsOf(addon), () => {}, { maxBytes: 310_000 });
 
   await assert.rejects(select(fetchDb(sql), [commit], [], { includeTag: false, thin: false }), Object.assign(new LimitError("the walk would hold over 310000 bytes"), { code: "walk.too_large" }));

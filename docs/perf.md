@@ -9,6 +9,133 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## A push's check offered the pack's commits and trees as they are read (2026-12-09, the changes below against the same with offers; a Linux container on this Mac)
+
+The method and the container of the section below, with `--max-semi-space-size=4` and
+`MALLOC_MMAP_THRESHOLD_=65536`. Before, the push kept up to 64 MiB of commit and tree bodies in
+JavaScript (`PUSHED_BODY_BYTES`, gone) until the check asked for each, and read the rest back from
+the stored pack; now each is offered to the check when the reader hands it over (`Check::offer`),
+and the check asks only for what was not offered. MiB at the peak, each run listed.
+
+| | kept and read back | offered |
+|---|---|---|
+| workerd: push | 185, 185, 184, 185, 196 | 131, 140, 137, 136 |
+| workerd: push, ms | 9,443 9,394 9,818 10,160 9,849 | 8,007 7,766 7,851 7,907 |
+| workerd: push, statements | 862 | 506 |
+| workerd: held after the push, collected | 123, 125, 122, 126, 134 | 75, 81, 79, 80 |
+| workerd: one clone, after the push | 168, 162, 160, 168, 181 | 122, 118, 109, 112 |
+| workerd: held at the end, collected | 86, 90, 85, 90, 98 | 54, 58, 56, 57 |
+| express: push | 85, 85, 84 | 85, 85, 85 |
+| express: push, ms | 1,089 1,126 1,152 | 1,018 993 981 |
+| express: push, statements | 245 | 243 |
+| express: held after the push, collected | 65, 64, 64 | 55, 55, 54 |
+
+Express's commits and trees are 9 MiB and fitted in what the push kept, so its peak does not move.
+With the allowance raised so that nothing was read back and every body kept (a measurement only),
+workerd's push took 8,096, 7,978, 8,036 and 7,951 ms and 506 statements at 230 to 233 MiB: the
+offered check has that time at 95 MiB less. A push's admission reservation falls by the 64 MiB,
+293,061,248 bytes to 225,952,384 under Cloudflare's limits.
+
+Tried on the Rust side and not kept: fat LTO with one codegen unit (workerd's push 9.3 to 9.6 s
+against 9.1 to 9.5 s); `zlib-rs` as flate2's backend with it (8.9 to 9.2 s, about 3%, and a
+dependency AGENTS.md says to ask about).
+
+## What the store's process holds during a push and clones, before and after five changes and two settings of its process (2026-12-08, `33ebf74` against the changes; a Linux container on this Mac)
+
+`pnpm --filter grove-git bench:serve <bare repository> [branch] [clones at once]`
+(`packages/git/scripts/serve-bench.ts`): the store behind `gitHttp` on `node:http`, its database a
+file `node:sqlite` writes, the event loop turned before each statement as a host whose SQL is
+asynchronous turns it; real `git push`, `git clone` (and `git fsck --strict` of the clone) and clones
+at once against it. It samples the process's anonymous memory (`RssAnon`, Linux; resident memory
+elsewhere) every 10 ms and forces a collection before each part. Run here in
+`node:24-bookworm-slim` with git added, `MALLOC_ARENA_MAX=2`, 3 GiB, the release addon built in
+`rust:1.99.1-slim-bookworm`, in Docker's Linux VM on this Mac (arm64), the script bundled with esbuild
+since the container cannot run this Mac's `tsx`. No RivetKit, no engine and no pager cache are in
+these figures: they are the store's own share, and the Rivet figures above are not remeasured.
+expressjs/express `master` (32,576 objects, an 11 MiB pack) and cloudflare/workerd `main` (140,304
+objects, an 80 MiB pack; its limits raised as in the run above). MiB at the peak, each run listed.
+
+The middle column is the code changes with Node's and glibc's defaults; the last adds
+`--max-semi-space-size=4` and `MALLOC_MMAP_THRESHOLD_=65536`, which `scripts/dev.sh` now passes.
+
+| | before | the changes | the changes and the settings |
+|---|---|---|---|
+| express: push | 120, 119, 125 | 102, 95, 95 | 85, 85, 84 |
+| express: held after the push, collected | 114, 114, 110 | 92, 85, 82 | 65, 64, 64 |
+| express: one clone | 142, 141, 138 | 112, 111, 111 | 106, 95, 98 |
+| express: 10 clones at once | 272, 267, 278 | 148, 163, 150 | 148, 141, 129 |
+| express: held at the end, collected | not recorded | 124, 157, 144 | 69, 68, 69 |
+| express: 10 clones at once, statements | 240 | 150 | 150 |
+| workerd: push | 389, 385, 384, 383, 387, 384, 390, 387, 391 | 335, 340, 341 | 184, 185, 196 |
+| workerd: held after the push, collected | 347, 322 | 297, 298, 300 | 122, 126, 134 |
+| workerd: one clone, after the push | 425, 414, 410, 421, 418, 380, 413, 420, 419 | 323, 337, 322 | 160, 168, 181 |
+| workerd: 4 clones at once | 314, 290, 316, 325, 314 | 198, 199, 208 | 136, 126, 164 |
+| workerd: held at the end, collected | 213, 250 | 164, 167, 174 | 85, 90, 98 |
+| workerd: 4 clones at once, statements | 360 | 164 to 211 | 191 to 255 |
+| workerd: push, ms | 9,938 9,746 | 9,353 9,914 9,503 | 9,818 10,160 9,849 |
+| express: push, ms | 965 to 1,040 | 1,064 1,082 1,067 | 1,089 1,126 1,152 |
+
+The settings alone, on `33ebf74`, two runs: workerd's push 266 and 275 MiB, one clone 272 and 268,
+four at once 255 and 284; express's push 95 and 94, ten clones at once 202 and 202.
+
+Times: the settings cost express's push about 5% in this session (1.07 s to 1.12 s, three runs
+each); workerd's push shows 9.6 s and 9.9 s at the medians, which earlier sessions' spread (9.0 to
+11.3 s on one build) does not resolve. A young heap of 1, 2, 4 and 16 MiB a half gave workerd's push
+250, 243, 247 and 276 MiB (the changes before the hand-over, glibc's defaults, two runs each); Node
+24's default gave 353 to 362.
+
+Where the memory was, by `process.memoryUsage()` at the peak of workerd's push before the settings
+and the hand-over: V8's heap 190 MiB with 90 in use, array buffers 93, 356 in all; collected after
+the push the process held 288 with 9 MiB of heap in use and 17 of array buffers. `malloc_stats`
+after the push with the settings: glibc's main arena 70 MiB, 28 in use; `malloc_trim` then returned
+35 MiB, which nothing in Node calls.
+
+What changed:
+
+- **What the addon hands JavaScript is copied into a buffer V8 allocates** (`into_js_uint8_array`).
+  A vector moved across as an external buffer is freed by a finalizer Node runs from the event loop,
+  after the collection that found it dead, and cost about five small allocations beside its bytes
+  (`malloc_history` on this Mac, workerd's check, the debug addon: 435,145 live allocations and 32 MiB
+  under `create_arraybuffer_with_data` for about 90,000 buffers). With this Mac's `node:sqlite`
+  answering synchronously, so that the loop never turned during the check, the check ended holding
+  296,106 live allocations and 233 MiB in the allocator; with the loop turned before each statement,
+  63,026 and 130 MiB (the release addon, a batch's bodies already in one buffer, `vmmap -summary`).
+- **A push's commit, tree and tag bytes cross only while they fit in what the push keeps**
+  (`PackStream.handBodiesWithin`, `PUSHED_BODY_BYTES`), a batch's in one buffer. Before, every such
+  body crossed in a buffer of its own and the ones past 64 MiB were dropped at once, to wait for a
+  collection.
+- **Fetches streaming the same stored pack share each run of four chunks** (`PackCache.streamed`, 4
+  MiB, and a read under way is waited for): ten clones at once read a pack's chunks about once, and
+  each chunk's hex text, twice its bytes, is made once. Each fetch is handed its own copy, 256 KiB at
+  a time.
+- **A piece of 64 KiB or more is framed for the side band by itself** (`SIDEBAND_ALONE_BYTES`),
+  where four chunks were joined into 1 MiB first.
+
+- **A body handed to the push's check is dropped from what the push keeps**
+  (`PushedObjects.handOver`): the 64 MiB of kept commits and trees shrink as the check's own graph
+  and the ids it returns grow, where both were held to the end. With the settings, workerd's push
+  232, 238 and 234 MiB before it and 199, 183 and 186 after, the push's time unchanged (9.5 to 9.8 s
+  both). A check that starts over after a limit reads a dropped body back from the stored pack.
+- **The server's process runs with a young heap of 4 MiB a half** (`--max-semi-space-size=4`):
+  V8's heap at the peak of workerd's push fell from 190 MiB to 63 with the same 50 to 90 MiB in use;
+  the hex text of each chunk read is garbage as soon as it is decoded, and the default young heap let
+  it pile up.
+- **glibc maps every allocation of 64 KiB or more by itself** (`MALLOC_MMAP_THRESHOLD_=65536`),
+  and so returns it when freed. Unset, the threshold rises to the largest block freed (up to 32 MiB),
+  and the push's buffers then come from the heap, which keeps them. Thresholds of 32 and 16 KiB held
+  116 to 119 and 110 MiB after workerd's push against 122 to 134; not taken, the peak unchanged.
+
+Tried and not kept: copying the kept bodies into 256 KiB slabs in JavaScript (no change in the peak
+once bodies past the allowance stopped crossing); handing a fetch each shared run whole, 1 MiB a
+piece (V8's heap at the peak of ten clones fell from 60–110 to 25–34 MiB, the process's memory did
+not, each clone holding 1 MiB pieces in flight). A CPU profile of workerd's push on this Mac found no
+JavaScript worth changing: 3.1 s in the core's `feed` (inflating and hashing 2.5 GiB of blobs), 2.6 s
+in SQLite, 0.7 s in the check's answers. A smaller `PUSHED_BODY_BYTES`, with the hand-over and the
+settings: 8 MiB 162 and 166 MiB at 11.1 and 11.3 s and 2,957 statements, 16 MiB 177 and 181 at 10.6
+and 10.7 s, 32 MiB 180 and 182 at 10.2 and 10.4 s, against 64 MiB's 184 to 196 at 9.8 to 10.2 s and
+862 statements: the check's part of the push becomes the peak. Debian 12's jemalloc preloaded in place of
+glibc's allocator: 307 MiB at the peak of workerd's push and 246 held after it.
+
 ## The workspace before and after the layer-2 work, one session (2026-12-06, `4e3c45b` against `50efe88`)
 
 `workspace-actor-bench.ts` (Rivet), then with `--sqlite` (the file), on the Hetzner host of the sections
@@ -590,7 +717,7 @@ answered from memory):
 
 In the order git writes a pack, a delta's base is usually an older object of a chain other objects
 have passed since, so a cache of recently used objects catches few more of them as it grows: 256 MiB
-still reads back 94% of what 32 MiB does. Through the store (`pnpm --filter grove-store bench:push`),
+still reads back 94% of what 32 MiB does. Through the store (`pnpm --filter grove-git bench:push`),
 when the writer held only the 8 MiB batch it had not yet written, storing workerd at 8, 16, 32 and 64
 MiB of cache sliced 3,387, 3,173, 3,146 and 3,141 chunks (with the check's slices, at 16 MiB of kept
 bodies), and the push took 7.8, 7.7, 7.6 and 7.6 s. Express's peak RSS grew 100, 124 and 145 MiB at 8, 16 and 32
@@ -1359,7 +1486,7 @@ two modes within a round, which do not differ in one direction. The runs are in
 
 ## Process admission under 15 concurrent max-size pushes (2026-11-21)
 
-`npx tsx packages/store/scripts/admission-memory.ts` on macOS (`darwin` `arm64`), Node `v26.13.1`,
+`npx tsx packages/git/scripts/admission-memory.ts` on macOS (`darwin` `arm64`), Node `v26.13.1`,
 streaming 15 concurrent 63.01 MiB pushes (about 341 MiB push worst case under Cloudflare's 64 MiB limit)
 into 15 separate file-backed `node:sqlite` repositories in a fresh child process per mode.
 `process.resourceUsage().maxRSS` is reported by Node in **KiB** on macOS and Linux (divided by

@@ -4,11 +4,11 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { after, before, describe, test } from "node:test";
 import type { Batch, Ingested, Kind, PackLimits, PackStream as PackStreamType } from "../../crates/format-napi/index.js";
 import { api as binding, code } from "./binding.js";
-import { bigPack } from "./packs.js";
+import { bigPack, entryHead as headOf, packOf } from "./packs.js";
 import { entryHead } from "../../packages/store/src/packs.js";
 
 const env = {
@@ -375,6 +375,23 @@ describe(`${name}: PackStream`, () => {
 
     assert.equal(whole.feed(pack, MAX).objects.length, repo.objects().size);
     assert.deepEqual(whole.finish(MAX).next, { done: repo.objects().size });
+  });
+
+  test("hands over each commit's, tree's and tag's bytes in pack order as views of one buffer, a blob's never, and every object's kind and size", () => {
+    const [COMMIT, TREE, BLOB] = [1, 2, 3];
+    const bodies: [number, string][] = [[TREE, "aaaaaaaaaa"], [COMMIT, "cccccc"], [TREE, "bbbbb"], [BLOB, "xyz"], [TREE, ""], [TREE, "d"]];
+    const pack = packOf(bodies.map(([kind, text]) => [headOf(kind, text.length), deflateSync(Buffer.from(text))]));
+    const objects = reading().feed(pack, MAX).objects;
+
+    assert.deepEqual(objects.map((o) => ({ kind: o.kind, size: o.size, data: o.data ? Buffer.from(o.data).toString() : null, at: o.data?.byteOffset ?? null })), [
+      { kind: "tree", size: 10, data: "aaaaaaaaaa", at: 0 },
+      { kind: "commit", size: 6, data: "cccccc", at: 10 },
+      { kind: "tree", size: 5, data: "bbbbb", at: 16 },
+      { kind: "blob", size: 3, data: null, at: null },
+      { kind: "tree", size: 0, data: "", at: 21 },
+      { kind: "tree", size: 1, data: "d", at: 21 },
+    ]);
+    assert.equal(new Set(objects.flatMap((o) => (o.data ? [o.data.buffer] : []))).size, 1);
   });
 
   test("charges what it inflates: every object of a pack of whole objects", () => {

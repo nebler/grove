@@ -1,10 +1,14 @@
 import { FIRST_ANSWER_BUFFER_BYTES, RUN_BYTES } from "../limits.js";
-import { OID_HEX_BYTES, type ObjectType, type WalkBodyType } from "./objects.js";
+import type { SpecialFile } from "./addon.js";
+import { OID_HEX_BYTES, type ObjectType, type WalkBodyType, ZERO } from "./objects.js";
+import type { Entry } from "./selected.js";
+
+const latin1Of = (packed: Uint8Array) => Buffer.from(packed.buffer, packed.byteOffset, packed.byteLength).toString("latin1");
 
 export const packIds = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
 
 export function unpackIds(ids: Uint8Array): string[] {
-  const text = Buffer.from(ids.buffer, ids.byteOffset, ids.byteLength).toString("latin1");
+  const text = latin1Of(ids);
   const out: string[] = [];
 
   for (let at = 0; at < text.length; at += OID_HEX_BYTES) out.push(text.slice(at, at + OID_HEX_BYTES));
@@ -18,8 +22,63 @@ const BODY_LENGTH_BYTES = 8;
 const BODY_HEADER_BYTES = ID_AND_CODE_BYTES + BODY_LENGTH_BYTES;
 const HIGH_LENGTH_WORD_OFFSET = ID_AND_CODE_BYTES + 4;
 const UINT32_RANGE = 2 ** 32;
+const PLAN_ENTRY_BYTES = 2 * OID_HEX_BYTES + 1;
 
-export const OBJECT_TYPE_CODE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
+const OBJECT_TYPE_CODE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
+
+export const packStoredObjects = (objects: { oid: string; type: ObjectType }[]) => Buffer.from(objects.map((o) => `${o.oid}${OBJECT_TYPE_CODE[o.type]}`).join(""), "latin1");
+
+function specialFileOf(code: string | undefined): SpecialFile {
+  if (code === "m") return "gitmodules";
+
+  if (code === "a") return "gitattributes";
+
+  throw new Error(`the check named a special file of kind ${JSON.stringify(code)}`);
+}
+
+export function unpackSpecialFiles(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }[] {
+  const text = latin1Of(packedFiles);
+  const out: { oid: string; kind: SpecialFile }[] = [];
+
+  for (let at = 0; at < text.length; at += ID_AND_CODE_BYTES) {
+    const kindAt = at + OID_HEX_BYTES;
+
+    out.push({ oid: text.slice(at, kindAt), kind: specialFileOf(text[kindAt]) });
+  }
+
+  return out;
+}
+
+export function unpackParentPairs(packedPairs: Uint8Array): [oid: string, parent: string | undefined][] {
+  const ids = unpackIds(packedPairs);
+  const out: [string, string | undefined][] = [];
+
+  for (let i = 0; i < ids.length; i += 2) {
+    const oid = ids[i]!;
+    const parent = ids[i + 1]!;
+
+    out.push([oid, oid === parent ? undefined : parent]);
+  }
+
+  return out;
+}
+
+export const packBasePairs = (ids: string[], bases: ReadonlyMap<string, string>) => Buffer.from(ids.map((id) => id + (bases.get(id) ?? ZERO)).join(""), "latin1");
+
+export function unpackPlanEntries(packedEntries: Uint8Array): Entry[] {
+  const text = latin1Of(packedEntries);
+  const out: Entry[] = [];
+
+  for (let at = 0; at < text.length; at += PLAN_ENTRY_BYTES) {
+    const baseAt = at + OID_HEX_BYTES;
+    const flagAt = baseAt + OID_HEX_BYTES;
+    const base = text.slice(baseAt, flagAt);
+
+    out.push({ oid: text.slice(at, baseAt), base: base === ZERO ? undefined : base, isBase: text[flagAt] === "1" });
+  }
+
+  return out;
+}
 
 export class Answers {
   readonly #walk: { answer(bytes: Uint8Array): void };

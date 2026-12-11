@@ -31,7 +31,7 @@ npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's re
 
 grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack ingestion, and graph walks live in the Rust crate `crates/format` (the core), called through its Node addon `crates/format-napi`.
 
-`packages/store/src/format/addon.ts` is the only module in `packages/store/src` that imports `grove-format-napi`. If the addon is missing or cannot load, starting fails at once with one line naming `scripts/build-addon.sh`.
+`packages/store/src/format/addon.ts` is the only module in `packages/store/src` that imports `grove-format-napi`, and `grove-git` (`packages/git`) does not import it: its smart HTTP reaches the request parsers and writers of `format/requests.ts` through the store's `grove-store/transport` entry. If the addon is missing or cannot load, starting fails at once with one line naming `scripts/build-addon.sh`.
 
 | What | Module | Addon entry |
 | --- | --- | --- |
@@ -80,8 +80,8 @@ Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust neve
   - `PlanWalk` has no constructor and is returned only by `SelectWalk.plan(thin)` because napi-rs 2 unwraps class arguments without verifying their runtime class.
   - `crates/format-napi/index.js` guards every byte-taking export with `types.isSharedArrayBuffer` (rejecting shared buffers with `napi.shared_buffer`) and `TypedArray.prototype.keys` (bound directly as an intrinsic so the bounds check runs none of the caller's code) on `Uint8Array` views (rejecting views left out of bounds by a buffer resize, which Node 26 reports to N-API with the same offset and length as an empty view so their bytes would otherwise be read as empty).
   - `catching_panics` wraps `build_js_error` in a second `catch_unwind` and falls back to `Status::PendingException`: in a debug build, if a hostile `Object.prototype.code` setter throws while constructing the panic error, napi-rs's `debug_assert!` on `napi_create_error` panics; returning `PendingException` lets V8 preserve the setter's exception without asking napi-rs's generated glue to build another error (which would panic again outside any catch). If such a setter throws during argument conversion before `catching_panics` runs, napi-rs's debug assertion aborts a debug build (release returns `PendingException`).
-  - Every `Vec<u8>` allocated by the addon and moved to JavaScript via `into_js_uint8_array` is reserved with `try_reserve_exact` (or replaced with `Vec::new()` when cleared) so its capacity equals its length and V8's external-memory accounting leaves no spare bytes unaccounted.
-  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): each transferred non-empty `Vec<u8>` allocates a 16-byte napi box; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
+  - Every `Vec<u8>` the addon hands to JavaScript via `into_js_uint8_array` is copied into an `ArrayBuffer` V8 allocates, and freed as the call returns: V8 frees such a buffer when it collects it, where a vector moved across as an external buffer waited for a finalizer Node runs from the event loop and cost about five small allocations beside its bytes (docs/perf.md, 2026-12-08). A `PackStream` batch's commit, tree and tag bytes are copied into one such buffer, and each object's `data` is a view of it.
+  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): a `Vec<u8>` handed over allocates nothing in Rust; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
 
 ### Addon handles
 
@@ -122,8 +122,8 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 - git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading packs;
 - the checks `git fsck --strict` makes of objects and special files;
 - the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
-- the walk that finds what the refs reach (`walk::Reach`, `Scope::History`), driven by `format/reached.ts`;
-- gc's verdict on each stored object once the walk over everything is done (`walk::Reach`, `Scope::Everything`, and `Reach::mark`), driven by `format/marked.ts`;
+- the walk that finds what the refs reach (`walk::Reach`, made by `Reach::history`), driven by `format/reached.ts`;
+- gc's verdict on each stored object once the walk over everything is done (`walk::Reach`, made by `Reach::everything`, and `Reach::mark`), driven by `format/marked.ts`;
 - the check a push makes before a ref moves (`walk::Check`), driven by `format/checked.ts`;
 - which objects a fetch sends (`walk::Select`) and the plan of its pack (`walk::Plan`), driven by `format/selected.ts`.
 
@@ -147,7 +147,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 
 | Core (`Limits`) | Store |
 | --- | --- |
-| `max_pack_bytes` | `2^53 - 1` (`NO_LIMIT_BYTES`): `receive.ts` counts a push's pack against `Limits.maxPushBytes` as it arrives, and `git-http.ts` the whole body |
+| `max_pack_bytes` | `2^53 - 1` (the addon's `MAX_SIZE`): `receive.ts` counts a push's pack against `Limits.maxPushBytes` as it arrives, and grove-git's `git-http.ts` the whole body |
 | `max_object_bytes` | `PackLimits.maxObjectBytes` (`Limits.maxFileBytes`), clamped to `2^53 - 1` |
 | `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`), clamped to `2^32 - 1` |
 | `max_total_bytes` | what the request's meter (`meter.ts`) has left of `bytes`, clamped to `2^53 - 1` |
@@ -241,7 +241,7 @@ Build the release addon first (`scripts/build-addon.sh --release`). Historical T
 
 - `pnpm --filter grove-format-napi bench`: hashing 100,000 × 1 KiB and 1,000 × 1 MiB blobs through the addon.
 - `pnpm --filter grove-format-napi bench:ingest [repository...]`: reading a repository's whole history as one pack, as git pushes it, through `PackStream` 64 KiB at a time, under base budgets from 8 MiB to none: time, longest call, entries read back and the cache's peak, and the longest event-loop block.
-- `pnpm --filter grove-store bench:push <repository> [--past-the-meter]`: a push of a repository's history as git sends it, 64 KiB at a time through `gitHttp` (or `receive` with a meter of 8 GiB) into a `node:sqlite` file: time, the log's lines, the peak of heap, external and array buffers, and the entries read back while storing.
+- `pnpm --filter grove-git bench:push <repository> [--past-the-meter]`: a push of a repository's history as git sends it, 64 KiB at a time through `gitHttp` (or `receive` with a meter of 8 GiB) into a `node:sqlite` file: time, the log's lines, the peak of heap, external and array buffers, and the entries read back while storing.
 - `pnpm --filter grove-store bench:repack pushes|workspace|amends|branches|large <count>`: what gc's repack does to a `node:sqlite` file after that many small pushes, file-API commits, cycles of five commits pushed and the last amended and force-pushed, pushes of a branch beside main that is then deleted, or one pack of that many MiB live and one more dead: the pages in use, the packs and the bytes dead in them, a clean clone's and a cold file read's time and statements, and each gc's.
 - `pnpm --filter grove-format-napi bench:requests`: v2 fetch with 256 haves, ls-refs with 30,000 prefixes over 30,000 refs, and 100 MiB of side-band packets.
 - `pnpm --filter grove-format-napi memory:hostile`: peak resident memory of a fresh process sent `scripts/e2e.sh`'s hostile requests.

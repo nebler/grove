@@ -107,7 +107,7 @@ client: first byte sent at 0 ms, last byte sent at 3449 ms; answer 200 ok
 handler: entered at 21 ms, first chunk at 22 ms, last at 3468 ms; 1024 chunks, 67108864 bytes
 ```
 Source: `src/client/raw-utils.ts`, `prepareRetryableInit`, buffers streams. `src/registry/native-http.ts`, `buildNativeHttpRequest`, streams actor input. This probe tests the gateway.
-grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/store/src/git-http.ts) chooses to buffer the bounded push body.
+grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/git/src/git-http.ts) chooses to buffer the bounded push body.
 Can the client wrapper send a stream without first buffering it?
 
 ## A failed serve ends the process

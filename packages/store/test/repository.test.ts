@@ -24,17 +24,17 @@ describe("Repository: files", () => {
     await repo.init({ defaultBranch: "refs/heads/main" });
 
     for (const branch of ["refs/tags/v1", "refs/notes/commits"]) {
-      await assert.rejects(repo.commit({ branch, changes: { a: "a" }, message: "m" }), InputError);
+      await assert.rejects(repo.commit({ expect: "any", branch, changes: { a: "a" }, message: "m" }), InputError);
     }
 
-    const first = await repo.commit({ branch: "refs/heads/main", changes: { a: "a" }, message: "m" });
+    const first = await repo.commit({ expect: "any", branch: "refs/heads/main", changes: { a: "a" }, message: "m" });
 
     assert.equal(await repo.resolve("HEAD"), first.commit);
   });
 
   it("commits files and reads them back", async () => {
     const repo = await newRepo();
-    const first = await repo.commit({ changes: { "README.md": "hi\n", "src/a.ts": "a", "src/b/c.ts": new Uint8Array([1, 2]) }, message: "first", author });
+    const first = await repo.commit({ expect: "any", changes: { "README.md": "hi\n", "src/a.ts": "a", "src/b/c.ts": new Uint8Array([1, 2]) }, message: "first", author });
 
     assert.deepEqual(first.moved, { name: "refs/heads/main", from: null, to: first.commit });
     assert.equal(text(await repo.read("main", "README.md")), "hi\n");
@@ -65,9 +65,9 @@ describe("Repository: files", () => {
 
   it("refuses a commit onto a branch that moved, and leaves the branch alone", async () => {
     const repo = await newRepo();
-    const first = await repo.commit({ changes: { a: "1" }, message: "1" });
+    const first = await repo.commit({ expect: "any", changes: { a: "1" }, message: "1" });
 
-    await repo.commit({ changes: { a: "2" }, message: "2" });
+    await repo.commit({ expect: "any", changes: { a: "2" }, message: "2" });
     await assert.rejects(repo.commit({ expect: first.commit, changes: { a: "3" }, message: "3" }), ConflictError);
     await assert.rejects(repo.commit({ expect: null, changes: { a: "3" }, message: "3" }), ConflictError);
     assert.equal(text(await repo.read("main", "a")), "2");
@@ -77,11 +77,11 @@ describe("Repository: files", () => {
     const repo = await newRepo();
 
     for (const path of ["../x", "/abs", "a//b", ".git/config", "a/./b", "bad\ud800", "bad\ud801"]) {
-      await assert.rejects(repo.commit({ changes: { [path]: "x" }, message: "x" }), InputError, path);
+      await assert.rejects(repo.commit({ expect: "any", changes: { [path]: "x" }, message: "x" }), InputError, path);
     }
 
-    await assert.rejects(repo.commit({ changes: { big: new Uint8Array((32 << 20) + 1) }, message: "x" }), LimitError);
-    await assert.rejects(repo.commit({ branch: "bad..name", changes: { a: "x" }, message: "x" }), InputError);
+    await assert.rejects(repo.commit({ expect: "any", changes: { big: new Uint8Array((32 << 20) + 1) }, message: "x" }), LimitError);
+    await assert.rejects(repo.commit({ expect: "any", branch: "bad..name", changes: { a: "x" }, message: "x" }), InputError);
   });
 
   it("finds a path written as a file and a directory among 200,000 others without comparing every pair", () => {
@@ -116,7 +116,7 @@ describe("Repository: files", () => {
 
     try {
       await repo.seal({ readOnly: true, defaultBranchOnly: false });
-      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }), ReadOnlyError);
+      await assert.rejects(repo.commit({ expect: "any", changes: { a: "1" }, message: "1" }), ReadOnlyError);
       await assert.rejects(push(git, repo, ["main"]), ReadOnlyError);
       await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }]), ReadOnlyError);
       assert.deepEqual(await repo.settings(), { defaultBranch: "main", readOnly: true });
@@ -131,7 +131,7 @@ describe("Repository: bundle and unbundle (a clone)", () => {
     const from = await newRepo();
     const to = new Repository(memorySql(), { limits: { ...unlimited, maxPushBytes: 1 << 20 } });
 
-    await from.commit({ changes: { a: "hello" }, message: "initial" });
+    await from.commit({ expect: "any", changes: { a: "hello" }, message: "initial" });
     await to.init({ defaultBranch: "main" });
 
     const bundle = await from.bundle();
@@ -156,7 +156,7 @@ describe("Repository: bundle and unbundle (a clone)", () => {
     const from = await newRepo();
     const to = new Repository(memorySql(), { limits: { ...unlimited, maxPushBytes: 64 << 10 } });
 
-    await from.commit({ changes: { big: randomBytes(100_000) }, message: "100 KB that doesn't compress" });
+    await from.commit({ expect: "any", changes: { big: randomBytes(100_000) }, message: "100 KB that doesn't compress" });
     await to.init({ defaultBranch: "main" });
     await assert.rejects(to.unbundle(await from.bundle()), (e) => e instanceof LimitError && /over the limit of 0.0625 MiB/.test(e.message));
     assert.equal((await to.metrics()).objects, 0);
@@ -170,7 +170,7 @@ describe("Repository: ref names that are not text", () => {
     const from = await newRepo();
     const to = await newRepo();
 
-    await from.commit({ changes: { a: "1" }, message: "one" });
+    await from.commit({ expect: "any", changes: { a: "1" }, message: "one" });
 
     const parts: Buffer[] = [];
 
@@ -188,7 +188,7 @@ describe("Repository: ref names that are not text", () => {
 
   it("finds nothing at a name that is not well-formed, in every read that takes a ref, as at a ref that does not exist, beside a branch named U+FFFD", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { a: "1" }, message: "one" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "one" });
 
     await repo.updateRefs([{ name: "refs/heads/\ufffd", expect: null, to: commit }]);
 
@@ -238,7 +238,7 @@ describe("Repository: clear", () => {
     } });
 
     try {
-      await repo.commit({ changes: { a: "1" }, message: "1" });
+      await repo.commit({ expect: "any", changes: { a: "1" }, message: "1" });
 
       const pushing = push(git, repo, ["side=main"]);
 
@@ -254,10 +254,10 @@ describe("Repository: clear", () => {
 
       const other = await newRepo();
 
-      await other.commit({ changes: { b: "2" }, message: "2" });
+      await other.commit({ expect: "any", changes: { b: "2" }, message: "2" });
 
       const writes: [string, () => Promise<object | void>][] = [
-        ["commit", () => repo.commit({ changes: { a: "1" }, message: "1" })],
+        ["commit", () => repo.commit({ expect: "any", changes: { a: "1" }, message: "1" })],
         ["push", () => push(git, repo, ["main"])],
         ["updateRefs", () => repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }])],
         ["init", () => repo.init({ defaultBranch: "main" })],
@@ -278,8 +278,8 @@ describe("Repository: clear", () => {
 describe("Repository: refs", () => {
   it("creates, moves and deletes branches by compare-and-set, all or each", async () => {
     const repo = await newRepo();
-    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" });
-    const { commit: b } = await repo.commit({ changes: { f: "2" }, message: "2" });
+    const { commit: a } = await repo.commit({ expect: "any", changes: { f: "1" }, message: "1" });
+    const { commit: b } = await repo.commit({ expect: "any", changes: { f: "2" }, message: "2" });
 
     const created = await repo.updateRefs([{ name: "refs/heads/try", expect: null, to: a }]);
 
@@ -424,8 +424,8 @@ it("diff batches only differing trees at each depth and reports each changed pat
   const treeRows: number[] = [];
   const sql = spied(memorySql(), (q, rows) => { if (q.includes("o.type <> 'blob'")) treeRows.push(rows.length); });
   const repo = await newRepo(sql);
-  const first = await repo.commit({ changes: { "a/x": "one", "b/x": "two", "c/x": "same" }, message: "first" });
-  const second = await repo.commit({ changes: { "a/x": "three", "b/y": "four" }, message: "second" });
+  const first = await repo.commit({ expect: "any", changes: { "a/x": "one", "b/x": "two", "c/x": "same" }, message: "first" });
+  const second = await repo.commit({ expect: "any", changes: { "a/x": "three", "b/y": "four" }, message: "second" });
 
   treeRows.length = 0;
 
@@ -440,8 +440,8 @@ it("diff batches only differing trees at each depth and reports each changed pat
 it("a file read takes the branch and its loose commit in one statement, ahead of a same-named tag", async () => {
   const statements: string[] = [];
   const repo = await newRepo(spied(memorySql(), (q) => { statements.push(q); }));
-  const first = await repo.commit({ changes: { file: "branch" }, message: "first" });
-  const tagged = await repo.commit({ branch: "other", changes: { file: "tag" }, message: "tag" });
+  const first = await repo.commit({ expect: "any", changes: { file: "branch" }, message: "first" });
+  const tagged = await repo.commit({ expect: "any", branch: "other", changes: { file: "tag" }, message: "tag" });
 
   await repo.updateRefs([{ name: "refs/tags/main", expect: null, to: tagged.commit }]);
 
@@ -566,7 +566,7 @@ describe("Repository: log", () => {
       if (q.includes("FROM parents") || q.includes("o.type <> 'blob'")) reads.push(rows.length);
     }));
 
-    for (let i = 0; i < 6; i++) await repo.commit({ changes: { file: String(i) }, message: String(i) });
+    for (let i = 0; i < 6; i++) await repo.commit({ expect: "any", changes: { file: String(i) }, message: String(i) });
 
     reads.length = 0;
 

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
-import { hashObject } from "../src/format/addon.js";
+import { hashObject, translated } from "../src/format/addon.js";
 import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, ingestBuffer, pack } from "./packs.js";
-import { clonesWhole, editedVersions, fetchInto, meterOf, newRepo, readsAsGitDoes, served, text } from "./repos.js";
+import { fetchInto, meterOf, newRepo, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -66,43 +66,6 @@ function thinOnFirst(git: Git, content: string) {
   }
 
   return { first, other, thin };
-}
-
-function deepestChainTo(bases: Map<string, string>, dead: string): number {
-  let deepest = 0;
-
-  for (const id of bases.keys()) {
-    let steps = 0;
-
-    for (let at = bases.get(id); at !== undefined; at = bases.get(at)) {
-      steps++;
-
-      if (at === dead) deepest = Math.max(deepest, steps);
-    }
-  }
-
-  return deepest;
-}
-
-function chains(git: Git, packed: Buffer): Map<string, string> {
-  const other = new Git();
-
-  try {
-    other.write("p.pack", packed);
-    other.run("index-pack", `${other.dir}/p.pack`);
-
-    const bases = new Map<string, string>();
-
-    for (const l of other.run("verify-pack", "-v", `${other.dir}/p.idx`).split("\n")) {
-      const [id, , , , , , base] = l.split(/\s+/);
-
-      if (id && base && /^[0-9a-f]{40}$/.test(base)) bases.set(id, base);
-    }
-
-    return bases;
-  } finally {
-    other.remove();
-  }
 }
 
 describe("pushes stored as packs", () => {
@@ -165,37 +128,6 @@ describe("pushes stored as packs", () => {
     }
   });
 
-  it("amended, force-pushed and collected: every live object whose delta chain passes a dead one, however far down, is stored whole first, and git clones and reads all of history", async () => {
-    const work = new Git();
-    const sql = memorySql();
-    const pushed = await served(await newRepo(sql));
-
-    try {
-      editedVersions(work, "big.txt", 12);
-      await work.runAsync("push", "-q", pushed.url, "main");
-
-      const dead = work.run("rev-parse", "main:big.txt");
-
-      work.write("big.txt", "amended\n");
-      work.run("commit", "-q", "-a", "--amend", "-m", "amended");
-      await work.runAsync("push", "-q", "--force", pushed.url, "main");
-
-      const [firstPack] = await storedPacks(sql);
-
-      assert.ok(deepestChainTo(chains(work, firstPack?.bytes ?? Buffer.alloc(0)), dead) >= 2, "git deltified an older version two steps below the amended one");
-
-      const gc = await (await newRepo(sql)).gc();
-
-      assert.ok("deleted" in gc && gc.deleted > 0, JSON.stringify(gc));
-      judged(work, await storedPacks(sql));
-      await readsAsGitDoes(await newRepo(sql), work, "big.txt", 12);
-      await clonesWhole(await newRepo(sql), work.run("rev-parse", "main"));
-    } finally {
-      work.remove();
-      await new Promise((r) => pushed.server.close(r));
-    }
-  });
-
   it("a pack that holds an object twice is refused, as git index-pack --strict refuses it, and leaves nothing a clone sends twice", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
@@ -228,6 +160,44 @@ describe("pushes stored as packs", () => {
     } finally {
       git.remove();
     }
+  });
+
+  const thrownWhileStored = async (error: Error) => {
+    const git = new Git();
+
+    try {
+      git.write("a.txt", "a\n");
+
+      const tip = git.commit("c");
+      const repo = await newRepo(memorySql(), { afterObjectBatch: async () => { throw error; } });
+      const told = await repo.receive(git.pack(["main"]), [{ name: "refs/heads/main", expect: null, to: tip }]).catch((e: Error) => e);
+
+      return { told, refs: await repo.refs() };
+    } finally {
+      git.remove();
+    }
+  };
+
+  const addonError = (blame: string, code: string) => translated(Object.assign(new Error(`${code} on purpose`), { code, blame }));
+
+  for (const [what, make] of [
+    ["a TypeError", () => new TypeError("hooks.after is not a function")],
+    ["an addon error blamed on the host", () => addonError("host", "pack.invariant")],
+    ["the addon's panic", () => addonError("host", "napi.panic")],
+    ["a broken invariant", () => new Error("a new pack got no id")],
+  ] as const) {
+    it(`${what} while a push is stored is thrown to the host unchanged, not told to the pusher as unpack failed, and no ref moves`, async () => {
+      const error = make();
+
+      assert.deepEqual(await thrownWhileStored(error), { told: error, refs: new Map() });
+    });
+  }
+
+  it("an addon error blamed on the input while a push is stored is refused as unpack failed, and no ref moves", async () => {
+    assert.deepEqual(await thrownWhileStored(addonError("input", "pack.bad_header")), {
+      told: { unpack: UNSTORED, results: [{ name: "refs/heads/main", ok: false, reason: "unpack failed" }], moved: [] },
+      refs: new Map(),
+    });
   });
 
   it("a commit refused for lacking its tree waits in its dead pack, and a later push of the tree alone moves a branch to it", async () => {

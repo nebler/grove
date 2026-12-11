@@ -86,9 +86,9 @@ async function failAtEach(make: () => Promise<Case>): Promise<number> {
 
 async function withBig(sql: Sql = memorySql()) {
   const repo = await newRepo(sql);
-  const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
+  const { commit: main } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "main" });
   const changes = Object.fromEntries(Array.from({ length: FILES }, (_, i) => [`f${i}`, `${i}`]));
-  const { commit: big } = await repo.commit({ branch: "big", changes, message: "big" });
+  const { commit: big } = await repo.commit({ expect: "any", branch: "big", changes, message: "big" });
 
   return { repo, main, big };
 }

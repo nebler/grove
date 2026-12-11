@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Registry } from "grove-rivet";
 import type { Change, CommitInfo } from "grove-store";
+import { RivetError } from "rivetkit";
 import type { createClient } from "rivetkit/client";
 import { FORK_PLANS, GOALS, PLANS, type PlanName } from "./agent.js";
 
@@ -161,22 +162,21 @@ export class Session {
 
     if (!(await line.repo.log("main", ALL)).some((c) => c.oid === oid) || made === undefined) throw new Refused(`${oid} is not on the session's line`);
 
-    if (oid === line.tip) throw new Refused(`${oid.slice(0, 7)} is already the session's newest commit`);
+    const tip = line.tip;
+
+    if (tip === null) throw new Refused("the session has no commit yet");
+
+    if (oid === tip) throw new Refused(`${oid.slice(0, 7)} is already the session's newest commit`);
 
     await this.#halt(line);
 
     const saved = `before-rewind-${++this.#rewinds}`;
 
     try {
-      const { results } = await line.repo.updateRefs([
-        { name: `refs/heads/${saved}`, expect: null, to: line.tip },
-        { name: MAIN, expect: line.tip, to: oid },
-      ]);
-
-      for (const r of results) if (!r.ok) throw new DemoError(`${r.name}: ${r.reason}`);
+      await line.repo.rewind(MAIN, { expect: tip, to: oid, keepAs: saved });
     } catch (e) {
       this.#work(line, line.next);
-      throw e;
+      throw RivetError.isRivetError(e) && e.group === "user" ? new DemoError(e.message) : e;
     }
 
     line.tip = oid;

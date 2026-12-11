@@ -69,7 +69,7 @@ async function loaded(from: string) {
 
   await sql.execute("UPDATE packs SET state = 'quarantine' WHERE id = ?", pack.id);
 
-  const pushed = new PushedObjects(Infinity);
+  const pushed = new PushedObjects(Infinity, Infinity);
   const d = new Db(gateOf(sql), unmetered());
   const rows = await sql.execute<{ oid: string }>("SELECT lower(hex(oid)) AS oid FROM located WHERE pack = ? ORDER BY at", pack.id);
 
@@ -87,7 +87,7 @@ async function loaded(from: string) {
 async function moved(from: string, checks: NewChecks): Promise<RefResult[]> {
   const { sql, tip, pushed } = await loaded(from);
 
-  return new Db(gateOf(sql), unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: tip }], pushed, checks));
+  return new Db(gateOf(sql), unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: tip }], { pushed, check: { make: checks } }));
 }
 
 async function held(): Promise<number> {
@@ -108,7 +108,7 @@ async function run(from: string) {
   await held();
 
   const start = performance.now();
-  const results = await new Db(gateOf(sql), unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: tip }], pushed, checks));
+  const results = await new Db(gateOf(sql), unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: tip }], { pushed, check: { make: checks } }));
   const ms = performance.now() - start;
 
   if (!results.every((r) => r.ok)) throw new Error(`the move was refused: ${JSON.stringify(results)}`);
@@ -119,6 +119,7 @@ async function run(from: string) {
     const inner = checks();
 
     return {
+      offer: (oid, type, data) => inner.offer(oid, type, data),
       check: async (store, root, old) => {
         const r = await inner.check(store, root, old);
 
@@ -134,7 +135,7 @@ async function run(from: string) {
   const again = await loaded(from);
   const before = await held();
 
-  await new Db(gateOf(again.sql), unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: again.tip }], again.pushed, measuring));
+  await new Db(gateOf(again.sql), unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: again.tip }], { pushed: again.pushed, check: { make: measuring } }));
 
   console.log(JSON.stringify({ ms: Math.round(ms), objects, heldMiB: Number(((atSettled - before) / MIB).toFixed(1)) }));
 }

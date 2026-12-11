@@ -3,12 +3,10 @@ use super::{Ask, Budget, Found, IdMap, Limits, Read, Scope, WalkError, idmap};
 use crate::object::{ObjectId, ObjectType};
 
 pub struct Reach {
-    scope: Scope,
+    goal: Goal,
     phase: Phase,
     seen: IdMap,
     marks: Marks,
-    targets: Vec<ObjectId>,
-    targets_unmet: usize,
     level: Vec<ObjectId>,
     ranks: Vec<u32>,
     handed: usize,
@@ -19,6 +17,11 @@ pub struct Reach {
     follow: Vec<ObjectId>,
     meet: Vec<ObjectId>,
     work: u64,
+}
+
+enum Goal {
+    Targets { sorted: Vec<ObjectId>, unmet: usize },
+    Everything,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +40,7 @@ enum Next {
 }
 
 impl Reach {
-    pub fn new(targets: &[ObjectId], scope: Scope, limits: Limits) -> Result<Self, WalkError> {
+    pub fn history(targets: &[ObjectId], limits: Limits) -> Result<Self, WalkError> {
         let mut seen = IdMap::new(limits);
         let mut sorted = Vec::new();
 
@@ -46,13 +49,25 @@ impl Reach {
         sorted.sort_unstable();
         sorted.dedup();
 
-        Ok(Self {
-            scope,
+        Ok(Self::toward(
+            Goal::Targets {
+                unmet: sorted.len(),
+                sorted,
+            },
+            seen,
+        ))
+    }
+
+    pub fn everything(limits: Limits) -> Self {
+        Self::toward(Goal::Everything, IdMap::new(limits))
+    }
+
+    fn toward(goal: Goal, seen: IdMap) -> Self {
+        Self {
+            goal,
             phase: Phase::Tips,
             seen,
             marks: Marks(Vec::new()),
-            targets_unmet: sorted.len(),
-            targets: sorted,
             level: Vec::new(),
             ranks: Vec::new(),
             handed: 0,
@@ -63,7 +78,7 @@ impl Reach {
             follow: Vec::new(),
             meet: Vec::new(),
             work: 0,
-        })
+        }
     }
 
     pub fn check_targets(count: usize, limits: Limits) -> Result<(), WalkError> {
@@ -81,9 +96,9 @@ impl Reach {
     }
 
     fn all_met(&self) -> bool {
-        match self.scope {
-            Scope::History => self.targets_unmet == 0,
-            Scope::Everything => false,
+        match self.goal {
+            Goal::Targets { unmet, .. } => unmet == 0,
+            Goal::Everything => false,
         }
     }
 
@@ -170,7 +185,10 @@ impl Reach {
     }
 
     pub(super) fn scope(&self) -> Scope {
-        self.scope
+        match self.goal {
+            Goal::Targets { .. } => Scope::History,
+            Goal::Everything => Scope::Everything,
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -189,8 +207,7 @@ impl Reach {
         meet(
             &mut self.seen,
             &mut self.marks,
-            &self.targets,
-            &mut self.targets_unmet,
+            &mut self.goal,
             page,
             Some((&mut self.level, &mut self.ranks)),
         )?;
@@ -258,7 +275,7 @@ impl Reach {
         self.mark_answered(id)?;
         self.count(1)?;
 
-        match (self.scope, found) {
+        match (self.scope(), found) {
             (
                 Scope::Everything,
                 Found::Spent
@@ -317,7 +334,7 @@ impl Reach {
             id,
             read,
             body,
-            self.scope,
+            self.scope(),
             &mut self.names,
             self.seen.budget(),
         )?;
@@ -347,16 +364,14 @@ impl Reach {
         meet(
             &mut self.seen,
             &mut self.marks,
-            &self.targets,
-            &mut self.targets_unmet,
+            &mut self.goal,
             &self.follow,
             Some((&mut self.next, &mut self.next_ranks)),
         )?;
         meet(
             &mut self.seen,
             &mut self.marks,
-            &self.targets,
-            &mut self.targets_unmet,
+            &mut self.goal,
             &self.meet,
             None,
         )
@@ -375,8 +390,7 @@ impl Reach {
 fn meet(
     seen: &mut IdMap,
     marks: &mut Marks,
-    targets: &[ObjectId],
-    targets_unmet: &mut usize,
+    goal: &mut Goal,
     ids: &[ObjectId],
     queue: Option<(&mut Vec<ObjectId>, &mut Vec<u32>)>,
 ) -> Result<(), WalkError> {
@@ -387,12 +401,19 @@ fn meet(
         seen.budget().reserve(ranks_out, ids.len())?;
     }
 
-    for id in seen.insert(ids)? {
-        if targets.binary_search(id).is_ok() {
-            *targets_unmet = targets_unmet
-                .checked_sub(1)
-                .ok_or(WalkError::Invariant("a target met twice"))?;
+    let fresh = seen.insert(ids)?;
+
+    match goal {
+        Goal::Targets { sorted, unmet } => {
+            for id in fresh {
+                if sorted.binary_search(id).is_ok() {
+                    *unmet = unmet
+                        .checked_sub(1)
+                        .ok_or(WalkError::Invariant("a target met twice"))?;
+                }
+            }
         }
+        Goal::Everything => {}
     }
 
     let len = seen.len();

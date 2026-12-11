@@ -18,11 +18,12 @@ use common::{
 use grove_format::CodedError;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    At, BASE_BYTES, Batch, Content, DeltaBase, IngestError, Ingested, Limits, Next, ReadError,
-    Stream,
+    At, Batch, Content, DeltaBase, IngestError, Ingested, Limits, Next, ReadError, Stream,
 };
 use grove_format::zlib::deflate;
 use std::collections::BTreeMap;
+
+const BASE_BYTES: usize = 16 << 20;
 
 #[test]
 fn reads_an_empty_pack_as_no_objects() {
@@ -796,7 +797,7 @@ fn writes_a_delta_on_an_earlier_base_as_ofs_or_ref_and_reads_it_back_as_written(
 #[test]
 fn a_caller_feeds_the_pack_as_it_comes_and_answers_from_what_it_stored() {
     use grove_format::object::{ObjectType, hash};
-    use grove_format::pack::{BASE_BYTES, Limits, Next, Stream};
+    use grove_format::pack::{Limits, Next, Stream};
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
 

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Sql } from "grove-store";
-import type { Access } from "grove-store/git";
+import type { Access } from "grove-git";
 import type { Scope } from "./input.js";
 
 export interface TokenResult {

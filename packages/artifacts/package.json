@@ -12,9 +12,11 @@
     "test": "tsx --test 'test/**/*.test.ts'"
   },
   "peerDependencies": {
+    "grove-git": "*",
     "grove-store": "*"
   },
   "devDependencies": {
+    "grove-git": "workspace:*",
     "grove-store": "workspace:*"
   }
 }

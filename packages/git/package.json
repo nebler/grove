@@ -1,0 +1,22 @@
+{
+  "name": "grove-git",
+  "version": "0.0.0",
+  "private": true,
+  "description": "git's smart HTTP protocol over grove-store: clone, fetch and push",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "tsx --test 'test/**/*.test.ts'",
+    "bench:push": "node --expose-gc --disable-warning=ExperimentalWarning --import tsx scripts/push-bench.ts",
+    "bench:serve": "node --expose-gc --disable-warning=ExperimentalWarning --import tsx scripts/serve-bench.ts"
+  },
+  "peerDependencies": {
+    "grove-store": "*"
+  },
+  "devDependencies": {
+    "grove-store": "workspace:*"
+  }
+}

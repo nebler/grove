@@ -287,7 +287,7 @@ impl Select {
         }
     }
 
-    fn check_finished(&self) -> Result<(), WalkError> {
+    pub fn check_finished(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Done => Ok(()),
             Phase::Broken => Err(WalkError::Broken),

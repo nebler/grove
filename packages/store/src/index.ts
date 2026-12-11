@@ -16,6 +16,10 @@ export type { SealOptions } from "./seal.js";
 
 export type { RefChange, RefMove, RefResult } from "./refs.js";
 
+export type { ReceiveResult } from "./receive.js";
+
+export type { PackStream, SendOptions } from "./send.js";
+
 export { validRefName } from "./format/requests.js";
 
 export type { GcResult } from "./gc.js";
@@ -26,7 +30,7 @@ export { Admission, minBudget, worstCase } from "./admission.js";
 
 export { ConflictError, BusyError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
 
-export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
+export { type Hooks, type Limits, type Log, defaultLimits, silent, unlimited } from "./seams.js";
 
 export { type Lent, type LentSql, type Row, type Sql, type SqlValue } from "./sql.js";
 

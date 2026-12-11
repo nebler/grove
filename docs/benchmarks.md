@@ -124,9 +124,9 @@ with the engine's data for them; the base images and build caches; sources clone
 exits 1. A run killed with SIGKILL removes nothing.
 
 The three test limits are read only when grove starts, and its log names them. They set a push's
-admission reservation to 320,261,248 bytes instead of 293,061,248 (ten pushes still fit in the
-3 GiB budget), an unbundle's (a fork past depth 16) to 588,696,704 instead of 360,170,112, a
-clone's to 873,909,376 instead of 645,382,784, and a commit's to 201,326,592 instead of 134,217,728.
+admission reservation to 253,152,384 bytes instead of 225,952,384 (ten pushes still fit in the
+3 GiB budget), an unbundle's (a fork past depth 16) to 521,587,840 instead of 293,061,248, a
+clone's to 806,800,512 instead of 578,273,920, and a commit's to 201,326,592 instead of 134,217,728.
 Of the paths below, only those reservations differ from a grove started without them.
 
 **The room check** estimates what the run will use for the workload measured before, scaled by

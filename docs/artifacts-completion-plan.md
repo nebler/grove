@@ -104,7 +104,7 @@ Names, numeric codes, and descriptions above come from [Artifacts errors](https:
 
 ### 3.1. A small smart-HTTP client in the store
 
-Add `packages/store/src/fetch.ts` and a transport seam, separate from server-side `git-http.ts`. Proposed entry point:
+Add `packages/store/src/fetch.ts` and a transport seam, separate from server-side `packages/git/src/git-http.ts`. Proposed entry point:
 
 ```ts
 fetchGit(source: { url: string; branch?: string; depth?: number },

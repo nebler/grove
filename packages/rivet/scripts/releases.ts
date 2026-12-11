@@ -83,7 +83,7 @@ async function run(): Promise<object> {
       return drop();
 
     case "verify": {
-      const repo = await host.open(app, false);
+      const repo = await host.open(app);
       let whole = 0;
       const history = await releases.history(app);
 

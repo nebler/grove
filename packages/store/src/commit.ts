@@ -3,16 +3,16 @@ import { type Meter, editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { PushedObjects } from "./connected.js";
 import { addon, checksOf, hashObject } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
-import type { Tier } from "./admission.js";
+import type { Tier, TierOne } from "./admission.js";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
-import { type Commit, encodeCommit, isOid } from "./format/objects.js";
+import { type Commit, encodeCommit } from "./format/objects.js";
 import { type RefChange, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
 import type { Lent } from "./sql.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
-import { type Content, DIRECTORY_BYTES, type FileMode, type Staged, type StagedFile, type StagedTime, directoriesOf, newStateOf } from "./staged.js";
+import { ANY_TIP, type Content, DIRECTORY_BYTES, type FileMode, type Staged, type StagedFile, type StagedTime, directoriesOf, newStateOf } from "./staged.js";
 import { type Made, editTree, objectsMade, writeTree } from "./trees.js";
 
 export interface Person {
@@ -32,7 +32,7 @@ export interface FileChange {
 
 export interface CommitInput {
   branch?: string;
-  expect?: string | null;
+  expect: string | null;
   changes: Record<string, Uint8Array | string | FileChange | null>;
   message: string;
   author?: Person;
@@ -144,8 +144,6 @@ function checkTime(at: StagedTime | undefined): void {
 const sizeOf = (content: Content | null, max: number) => (content === null ? 0 : "text" in content ? bytesOf(content.text, max) : content.length);
 
 export function checkCommit(c: Staged, limits: Limits): CommitSize {
-  if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
-
   let declared = 0;
   let largest = 0;
   let newState = DIRECTORY_BYTES;
@@ -191,12 +189,14 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
 
 export type Written = Committed | { refused: string };
 
+export type Attempt = { mode: "write"; tier: Tier } | { mode: "measure"; tier: TierOne };
+
 const pathsBytes = (files: StagedFile[]) => files.reduce((n, f) => n + EDITED_ENTRY_BYTES + 3 * Buffer.byteLength(f.path), 0);
 
 const commitBytes = (c: Commit) =>
   46 + 48 * c.parents.length + 8 + Buffer.byteLength(c.author) + 11 + Buffer.byteLength(c.committer) + 1 + Buffer.byteLength(c.message);
 
-const refusalOf = (tier: Tier) => (tier.first ? OverTierOne : LimitError);
+const refusalOf = (tier: Tier) => (tier.name === "one" ? OverTierOne : LimitError);
 
 async function tipTree(tx: Tx, tip: string, tier: Tier): Promise<string> {
   return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter(tier.tipBytes, refusalOf(tier))), tip)).commit.tree;
@@ -217,7 +217,7 @@ function stagedFor(edit: Meter, made: Made, commit: number): Omit<Stored, "oid">
   return { staged: new PushedObjects(ids, made.encoded + commit), kept };
 }
 
-async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, tier: Tier): Promise<Stored> {
+async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, { mode, tier }: Attempt): Promise<Stored> {
   const root = current === null ? null : await tipTree(tx, current, tier);
   const edit = editMeter(tier.edit, refusalOf(tier));
   const reads = tx.metered(treeReadMeter(tier.treeBytes, refusalOf(tier)));
@@ -247,7 +247,7 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
 
   if (bytes > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
 
-  if (!tier.writes) throw new FitsTierOne("the commit's contents need more than its keys' reservation, and its trees fit tier one");
+  if (mode === "measure") throw new FitsTierOne("the commit's contents need more than its keys' reservation, and its trees fit tier one");
 
   const encoded = encodeCommit(commit);
   const kept = stagedFor(edit, objects, bytes);
@@ -263,13 +263,18 @@ async function stored(tx: Tx, current: string | null, c: Staged, max: number, ma
   return { oid, ...kept };
 }
 
-export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, tier: Tier, alongside: Lent<[Committed]> | undefined): Promise<Written> {
+export async function writeCommit(tx: Tx, branch: string, c: Staged, max: number, maxObjects: number, attempt: Attempt, alongside: Lent<[Committed]> | undefined): Promise<Written> {
   const current = await tx.ref(branch);
 
-  if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
+  if (c.expect !== ANY_TIP && c.expect.tip !== current) throw new ConflictError(branch, c.expect.tip, current);
 
-  const { oid, staged, kept } = await stored(tx, current, c, max, maxObjects, tier);
-  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], staged, rustChecks(checksOf(addon), undefined, tier.edit - kept), new Map([[branch, current]]));
+  const { oid, staged, kept } = await stored(tx, current, c, max, maxObjects, attempt);
+
+  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], {
+    pushed: staged,
+    check: { make: rustChecks(checksOf(addon), undefined, attempt.tier.edit - kept) },
+    readInThisTransaction: new Map([[branch, current]]),
+  });
 
   if (result?.ok) {
     const committed = { commit: oid, moved: result.change };

@@ -40,17 +40,17 @@ async function fsckOfRaw(author: string, committer: string): Promise<string> {
 
 describe("a commit's author, committer and time", () => {
   it("are what the caller set, as git log reads them, with git fsck --strict content", async () => {
-    const shown = await inGit({ changes: { a: "a\n" }, message: "m", author: alice, committer: carol, time: { seconds: 1_700_000_000, offset: 330 } }, "%an|%ae|%ad|%cn|%ce|%cd");
+    const shown = await inGit({ expect: "any", changes: { a: "a\n" }, message: "m", author: alice, committer: carol, time: { seconds: 1_700_000_000, offset: 330 } }, "%an|%ae|%ad|%cn|%ce|%cd");
 
     assert.equal(shown, "Alice Author|alice@example.com|Wed Nov 15 03:43:20 2023 +0530|Carol Committer|carol@example.com|Wed Nov 15 03:43:20 2023 +0530");
   });
 
   it("a negative offset is west of UTC, and a committer left out is the author", async () => {
-    assert.equal(await inGit({ changes: { a: "a\n" }, message: "m", author: alice, time: { seconds: 86_400, offset: -480 } }, "%an|%ad|%cn|%cd"), "Alice Author|Thu Jan 1 16:00:00 1970 -0800|Alice Author|Thu Jan 1 16:00:00 1970 -0800");
+    assert.equal(await inGit({ expect: "any", changes: { a: "a\n" }, message: "m", author: alice, time: { seconds: 86_400, offset: -480 } }, "%an|%ad|%cn|%cd"), "Alice Author|Thu Jan 1 16:00:00 1970 -0800|Alice Author|Thu Jan 1 16:00:00 1970 -0800");
   });
 
   it("make the commit git fast-import makes from the same tree, idents and time, so two stores given the same input make the same id", async () => {
-    const input = { changes: { "notes.md": "same\n" }, message: "same\n", author: alice, committer: carol, time: { seconds: 1_234_567_890, offset: -150 } };
+    const input = { expect: "any", changes: { "notes.md": "same\n" }, message: "same\n", author: alice, committer: carol, time: { seconds: 1_234_567_890, offset: -150 } };
     const [one, two] = [await newRepo(), await newRepo()];
     const git = new Git();
 
@@ -67,7 +67,7 @@ describe("a commit's author, committer and time", () => {
     const shown = [];
 
     for (const time of [{ seconds: 0, offset: 5999 }, { seconds: Number.MAX_SAFE_INTEGER, offset: -5999 }]) {
-      shown.push(await inGit({ changes: { a: "a\n" }, message: "m", time }, "%at %ai|%ct %ci"));
+      shown.push(await inGit({ expect: "any", changes: { a: "a\n" }, message: "m", time }, "%at %ai|%ct %ci"));
     }
 
     assert.deepEqual(shown, ["0 1970-01-05 03:59:00 +9959|0 1970-01-05 03:59:00 +9959", "9007199254740991 285428751-11-08 03:37:31 -9959|9007199254740991 285428751-11-08 03:37:31 -9959"]);
@@ -89,7 +89,7 @@ describe("a commit's author, committer and time", () => {
     const verdicts = [];
 
     for (const r of refused) {
-      const store = await repo.commit({ changes: { a: "a\n" }, message: "m", ...r.input }).then(() => "accepted", (e: Error) => (e instanceof InputError ? "refused" : String(e)));
+      const store = await repo.commit({ expect: "any", changes: { a: "a\n" }, message: "m", ...r.input }).then(() => "accepted", (e: Error) => (e instanceof InputError ? "refused" : String(e)));
 
       verdicts.push([await fsckOfRaw(ident(alice, "0", "+0000"), r.git), store]);
     }
@@ -104,7 +104,7 @@ describe("a commit's author, committer and time", () => {
 
     for (const time of times) {
       // SAFETY: the test hands the store values a caller's JavaScript could, which the types would refuse.
-      outcomes.push(await repo.commit({ changes: { a: "a\n" }, message: "m", time } as CommitInput).then(() => "landed", (e: Error) => (e instanceof InputError ? "InputError" : String(e))));
+      outcomes.push(await repo.commit({ expect: "any", changes: { a: "a\n" }, message: "m", time } as CommitInput).then(() => "landed", (e: Error) => (e instanceof InputError ? "InputError" : String(e))));
     }
 
     assert.deepEqual(outcomes, times.map(() => "InputError"));

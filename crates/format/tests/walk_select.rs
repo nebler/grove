@@ -149,6 +149,7 @@ fn answers_in_any_order_make_the_same_selection() {
         out.extend(ask.ids().iter().map(|id| (ask.clone(), *id)));
     }
 
+    assert_eq!(select.check_finished(), Ok(()));
     assert_eq!(
         set(select.selected().unwrap()),
         set(&[l.c[2], l.c[1], l.t[2], l.t[1], l.b[2], l.b[1]])
@@ -550,6 +551,7 @@ fn what_was_selected_is_said_only_once_done_and_never_after_an_error() {
     let l = line();
     let select = begun(&l);
 
+    assert_eq!(select.check_finished(), Err(WalkError::Unfinished));
     assert_eq!(select.selected(), Err(WalkError::Unfinished));
     assert!(matches!(select.known(), Err(WalkError::Unfinished)));
     assert!(matches!(select.plan(false), Err(WalkError::Unfinished)));
@@ -558,6 +560,7 @@ fn what_was_selected_is_said_only_once_done_and_never_after_an_error() {
 
     select.answer(l.c[2], Found::Spent).unwrap_err();
 
+    assert_eq!(select.check_finished(), Err(WalkError::Broken));
     assert_eq!(select.selected(), Err(WalkError::Broken));
     assert!(matches!(select.known(), Err(WalkError::Broken)));
     assert_eq!(select.page(Page::Last(&[])), Err(WalkError::Broken));

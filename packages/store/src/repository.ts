@@ -1,6 +1,6 @@
 import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
 import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
-import { type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, ConflictError, InputError, ReadOnlyError } from "./errors.js";
@@ -16,13 +16,14 @@ import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } fr
 import { type ReceiveResult, bytesOf, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, type LogOptions, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
 import { type Observed, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, observedMoves, overBytes } from "./refs.js";
-import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
+import { type Hooks, type Limits, type Log, defaultLimits, silent } from "./seams.js";
 import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import { type Gate, gateOf } from "./sql.js";
+import { META } from "./statements.js";
 import {
-  type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, readWritable, setMeta,
+  HEADS, type Metrics, type Settings, clearAll, fullRef, headOf, initSettings, metricsOf, migrate, readSettings, readWritable, setMeta,
 } from "./storage.js";
 
 export type GcOutcome = GcResult | { deferred: string };
@@ -36,7 +37,7 @@ export interface RepositoryOptions {
 }
 
 async function checkNotDeleted(d: Db) {
-  if ((await d.meta("emptied")) !== null) throw new ReadOnlyError("repository was deleted");
+  if ((await d.meta(META.emptied)) !== null) throw new ReadOnlyError("repository was deleted");
 }
 
 async function checkWritable(d: Db): Promise<Settings> {
@@ -81,13 +82,25 @@ function checkOids(oids: string[], meter: Meter) {
   }
 }
 
+function firstRefusal(moves: RefMove[], observed: Observed[]): Error | null {
+  for (const [i, m] of moves.entries()) {
+    const o = observed[i];
+
+    if (o === undefined) return new Error("a ref move returned no result");
+
+    if (o.result.ok) continue;
+
+    return o.current === m.expect ? new InputError(`${m.name}: ${o.result.reason}`) : new ConflictError(m.name, m.expect, o.current);
+  }
+
+  return null;
+}
+
 function wholeNumber(n: number, what: string, min: number, max: number): number {
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new InputError(`${what} must be a whole number from ${min} to ${max}`);
 
   return n;
 }
-
-const HEADS = "refs/heads/";
 
 function branchRef(branch: string): string {
   checkRef(branch);
@@ -100,7 +113,7 @@ function branchRef(branch: string): string {
 }
 
 interface Again {
-  tier: "one" | "two";
+  tier: Tier["name"];
   reserve: number;
 }
 
@@ -119,7 +132,7 @@ export class Repository {
     this.#log = opts.log ?? silent;
     this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
     this.#hooks = opts.hooks ?? {};
-    this.limits = opts.limits ?? unlimited;
+    this.limits = opts.limits ?? defaultLimits;
 
     if (opts.admission) checkAdmissionLimits(this.limits);
 
@@ -203,12 +216,12 @@ export class Repository {
   }
 
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
-    const results = (await this.#observedMoves(moves)).map((o) => o.result);
+    const results = (await this.#observedMoves(moves, "each")).map((o) => o.result);
 
     return { results, moved: changesOf(results) };
   }
 
-  async #observedMoves(moves: RefMove[]): Promise<Observed[]> {
+  async #observedMoves(moves: RefMove[], landing: "each" | "all"): Promise<Observed[]> {
     checkMoves(moves, this.limits.maxRefBytes);
 
     const entering = this.#enter("updateRefs");
@@ -218,7 +231,12 @@ export class Repository {
       return await this.#request(callMeter(), (d) => d.transaction(async (tx) => {
         await checkWritable(tx);
 
-        return observedMoves(tx, moves);
+        const observed = await observedMoves(tx, moves);
+        const refused = landing === "all" ? firstRefusal(moves, observed) : null;
+
+        if (refused !== null) throw refused;
+
+        return observed;
       }));
     } finally {
       admit?.();
@@ -243,19 +261,33 @@ export class Repository {
     return this.#moveBranch(name, expect, null);
   }
 
-  async #moveBranch(name: string, expect: string | null, to: string | null): Promise<RefChange> {
+  moveBranch(name: string, move: { expect: string; to: string }): Promise<RefChange> {
+    return this.#moveBranch(name, move.expect, move.to);
+  }
+
+  async rewind(name: string, move: { expect: string; to: string; keepAs: string }): Promise<{ kept: RefChange; moved: RefChange }> {
     const ref = branchRef(name);
-    const [observed] = await this.#observedMoves([{ name: ref, expect, to }]);
+    const keep = branchRef(move.keepAs);
 
-    if (observed === undefined) throw new Error("a move of one branch returned no result");
+    if (keep === ref) throw new InputError(`${ref}: the branch to keep the tip on is the branch that moves`);
 
-    const { result, current } = observed;
+    const [kept, moved] = await this.#branchMoves([{ name: keep, expect: null, to: move.expect }, { name: ref, expect: move.expect, to: move.to }]);
 
-    if (result.ok) return result.change;
+    if (kept === undefined || moved === undefined) throw new Error("a rewind that landed returned no change");
 
-    if (current !== expect) throw new ConflictError(ref, expect, current);
+    return { kept, moved };
+  }
 
-    throw new InputError(`${ref}: ${result.reason}`);
+  async #moveBranch(name: string, expect: string | null, to: string | null): Promise<RefChange> {
+    const [change] = await this.#branchMoves([{ name: branchRef(name), expect, to }]);
+
+    if (change === undefined) throw new Error("a move of one branch returned no result");
+
+    return change;
+  }
+
+  async #branchMoves(moves: RefMove[]): Promise<RefChange[]> {
+    return (await this.#observedMoves(moves, "all")).flatMap(({ result }) => (result.ok ? [result.change] : []));
   }
 
   async seal(opts: SealOptions): Promise<void> {
@@ -359,37 +391,37 @@ export class Repository {
     if (c.branch !== undefined) checkRef(c.branch);
 
     const size = checkCommit(c, this.limits);
-    const [one, two] = commitTiers(size, this.limits);
-    const tier = again === "two" ? two : one;
+    const tiers = commitTiers(size, this.limits);
+    const tier = tiers[again ?? "one"];
     const fits = !this.admission || tierReservation(size, this.limits, tier) <= reserved;
     const changed = new BusyError("the commit's contents or the trees on its paths changed while it waited for admission: try again");
 
     if (again !== undefined && !fits) throw changed;
 
     try {
-      return await this.#committed(c, opts, { ...tier, writes: fits });
+      return await this.#committed(c, opts, fits ? { mode: "write", tier } : { mode: "measure", tier: tiers.one });
     } catch (e) {
       if (again !== undefined && (e instanceof FitsTierOne || e instanceof OverTierOne)) throw changed;
 
-      if (e instanceof FitsTierOne) return { tier: "one", reserve: attemptReservation(size, this.limits, one) };
+      if (e instanceof FitsTierOne) return { tier: "one", reserve: attemptReservation(size, this.limits, tiers.one) };
 
-      if (e instanceof OverTierOne) return { tier: "two", reserve: attemptReservation(size, this.limits, two) };
+      if (e instanceof OverTierOne) return { tier: "two", reserve: attemptReservation(size, this.limits, tiers.two) };
 
       throw e;
     }
   }
 
-  async #committed(c: Staged, opts: CommitOptions, tier: Tier): Promise<Committed> {
+  async #committed(c: Staged, opts: CommitOptions, attempt: Attempt): Promise<Committed> {
     return this.#request(callMeter(), async (d) => {
       const { defaultBranch } = await checkWritable(d);
 
-      if (c.branch === undefined && !fullRef(defaultBranch).startsWith("refs/heads/")) {
+      if (c.branch === undefined && !headOf(defaultBranch).isBranch) {
         throw new InputError("HEAD does not name a branch; specify a branch to commit to");
       }
 
       const branch = branchRef(c.branch ?? defaultBranch);
 
-      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, tier, opts.alongside));
+      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, attempt, opts.alongside));
 
       if ("refused" in written) throw new InputError(written.refused);
 
@@ -583,7 +615,7 @@ export class Repository {
   }
 
   clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, "emptied", "1")));
+    return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1")));
   }
 
   metrics(): Promise<Metrics> {

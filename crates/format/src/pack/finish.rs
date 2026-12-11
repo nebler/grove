@@ -1,7 +1,7 @@
 use super::cache::{Held, Key};
 use super::errors::{At, IngestError, ReadError, no_room_for_one_more, out_of_memory};
 use super::rebuild::Rebuild;
-use super::stream::{Asked, Base, Entry, Named, Next, Open, Out, bytes_of};
+use super::stream::{Asked, Base, Entry, Named, Next, Open, Out, Stored, bytes_of};
 use crate::object::ObjectId;
 
 pub(super) struct Finish {
@@ -31,10 +31,15 @@ impl Finish {
             .map_err(|_| out_of_memory::<Waiter>(deferred.len(), None))?;
 
         for &entry in &deferred {
-            let key = match open.entry(entry)?.base {
-                Base::Entry(base) => Key::Entry(base),
-                Base::Id(id) => Key::Id(id),
-                Base::Whole => return Err(ReadError::Invariant("a whole entry deferred")),
+            let key = match open.entry(entry)?.stored {
+                Stored::Delta {
+                    base: Base::Entry(base),
+                    ..
+                } => Key::Entry(base),
+                Stored::Delta {
+                    base: Base::Id(id), ..
+                } => Key::Id(id),
+                Stored::Whole(_) => return Err(ReadError::Invariant("a whole entry deferred")),
             };
 
             waiters.push(Waiter {
@@ -59,13 +64,13 @@ impl Finish {
                 continue;
             };
             let base = match key {
-                Key::Entry(base) if open.entry(base)?.kind.is_some() => Some(base),
+                Key::Entry(base) if open.entry(base)?.kind().is_some() => Some(base),
                 Key::Id(id) => found(&open.ids, id),
                 Key::Entry(_) => None,
             };
 
             if let Some(base) = base {
-                open.entry_mut(entry)?.base = Base::Entry(base);
+                open.entry_mut(entry)?.rebase(base)?;
                 finish.make_ready(entry)?;
             }
         }
@@ -102,8 +107,11 @@ impl Finish {
     fn next_outside(&mut self, entries: &[Entry]) -> Result<Option<ObjectId>, ReadError> {
         while let Some(&entry) = self.order.get(self.cursor) {
             if let Some(Entry {
-                kind: None,
-                base: Base::Id(id),
+                stored:
+                    Stored::Delta {
+                        base: Base::Id(id),
+                        resolved: None,
+                    },
                 ..
             }) = usize::try_from(entry).ok().and_then(|at| entries.get(at))
                 && self
@@ -147,7 +155,7 @@ fn unresolved(entries: &[Entry], entry: u32) -> bool {
     usize::try_from(entry)
         .ok()
         .and_then(|entry| entries.get(entry))
-        .is_some_and(|e| e.kind.is_none())
+        .is_some_and(|e| e.kind().is_none())
 }
 
 impl Open {
@@ -179,7 +187,7 @@ impl Open {
             }
 
             if let Some(id) = finish.next_outside(&self.entries)? {
-                self.asked = Some(Asked::Base(id));
+                self.asked = Some(Asked::FinishBase(id));
 
                 return Ok(Next::NeedBase(id));
             }
@@ -208,7 +216,7 @@ impl Open {
         woken.sort_unstable_by(|a, b| b.cmp(a));
 
         for w in woken {
-            self.entry_mut(w)?.base = Base::Entry(entry);
+            self.entry_mut(w)?.rebase(entry)?;
 
             if let Some(finish) = self.finish.as_mut() {
                 finish.make_ready(w)?;
@@ -270,7 +278,7 @@ impl Open {
         for w in &finish.waiters {
             let e = self.entry(w.entry)?;
 
-            if e.kind.is_none() {
+            if e.kind().is_none() {
                 deltas = deltas
                     .checked_add(1)
                     .ok_or(ReadError::Invariant("more deltas than the address space"))?;

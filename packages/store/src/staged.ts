@@ -2,6 +2,7 @@ import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES } from "./limits.
 import { types } from "node:util";
 import type { Person } from "./commit.js";
 import { InputError } from "./errors.js";
+import { isOid } from "./format/objects.js";
 
 export type Content = { text: string } | { bytes: Uint8Array; length: number };
 
@@ -18,9 +19,13 @@ export interface StagedTime {
   offset: number;
 }
 
+export const ANY_TIP = "any";
+
+export type ExpectedTip = typeof ANY_TIP | { tip: string | null };
+
 export interface Staged {
   branch: string | undefined;
-  expect: string | null | undefined;
+  expect: ExpectedTip;
   message: string;
   author: Person | undefined;
   committer: Person | undefined;
@@ -118,8 +123,18 @@ function stagedTime(time: unknown): StagedTime | undefined {
   return { seconds: numberOf(seconds, "a commit's seconds"), offset: offset === undefined ? 0 : numberOf(offset, "a commit's time zone offset") };
 }
 
-function stagedExpect(expect: unknown): string | null | undefined {
-  return expect === null ? null : optionalText(expect, "expect");
+function stagedExpect(expect: unknown): ExpectedTip {
+  if (expect === undefined) throw new InputError(`a commit names the commit it expects at the branch's tip: its id, null where the branch is not there yet, or "${ANY_TIP}"`);
+
+  if (expect === null) return { tip: null };
+
+  const tip = text(expect, "expect");
+
+  if (tip === ANY_TIP) return ANY_TIP;
+
+  if (!isOid(tip)) throw new InputError(`expect must be a commit id, null or "${ANY_TIP}"`);
+
+  return { tip };
 }
 
 const PATH_ID_BYTES = 2 * EDITED_ID_BYTES;

@@ -44,7 +44,7 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
         const pushed = await push(git, await newRepo(), ["main"]);
 
         assert.match(pushed.results[0]?.ok === false ? pushed.results[0].reason : "landed", /disallowed submodule name/);
-        await assert.rejects((await newRepo()).commit({ changes: files, message: "m" }), /disallowed submodule name/);
+        await assert.rejects((await newRepo()).commit({ expect: "any", changes: files, message: "m" }), /disallowed submodule name/);
       } finally {
         git.remove();
       }
@@ -61,7 +61,7 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
       git.commit("a plain file");
       assert.equal(await gitAccepts(git), true);
       assert.ok((await push(git, repo, ["main"])).results[0]?.ok);
-      await other.commit({ changes: { "notes.txt": BAD_MODULES }, message: "a plain file" });
+      await other.commit({ expect: "any", changes: { "notes.txt": BAD_MODULES }, message: "a plain file" });
 
       git.write(".gitmodules", BAD_MODULES);
       git.commit("the same blob as .gitmodules");
@@ -71,7 +71,7 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
       const { results } = await repo.receive(git.pack(["main", "^main~1"]), [{ name: "refs/heads/main", expect: git.run("rev-parse", "main~1"), to: main }]);
 
       assert.match(results[0]?.ok === false ? results[0].reason : "landed", /disallowed submodule name/);
-      await assert.rejects(other.commit({ changes: { ".gitmodules": BAD_MODULES }, message: "m" }), /disallowed submodule name/);
+      await assert.rejects(other.commit({ expect: "any", changes: { ".gitmodules": BAD_MODULES }, message: "m" }), /disallowed submodule name/);
     } finally {
       git.remove();
     }

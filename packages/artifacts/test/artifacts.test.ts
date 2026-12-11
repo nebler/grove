@@ -148,7 +148,7 @@ describe("fork", () => {
     const repo = new Repository(sql);
 
     await repo.init({ defaultBranch: "main" });
-    const { commit } = await repo.commit({ changes: { a: "one" }, message: "initial" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "one" }, message: "initial" });
 
     await repo.updateRefs([{ name: defaultBranch, expect: null, to: commit }]);
     await sql.execute("UPDATE meta SET v = ? WHERE k = 'defaultBranch'", defaultBranch);
@@ -164,8 +164,8 @@ describe("fork", () => {
       assert.equal(child.mode, mode);
       assert.equal(child.repo.default_branch, defaultBranch);
       assert.equal(await copy.resolve("HEAD"), commit);
-      await assert.rejects(copy.commit({ changes: {}, message: "implicit" }), /specify a branch/);
-      const written = await copy.commit({ branch: "topic", changes: { b: "two" }, message: "explicit" });
+      await assert.rejects(copy.commit({ expect: "any", changes: {}, message: "implicit" }), /specify a branch/);
+      const written = await copy.commit({ expect: "any", branch: "topic", changes: { b: "two" }, message: "explicit" });
 
       assert.equal(await copy.resolve("topic"), written.commit);
       assert.equal(await copy.resolve("HEAD"), commit);

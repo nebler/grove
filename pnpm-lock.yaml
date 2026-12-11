@@ -43,6 +43,15 @@ importers:
 
   packages/artifacts:
     devDependencies:
+      grove-git:
+        specifier: workspace:*
+        version: link:../git
+      grove-store:
+        specifier: workspace:*
+        version: link:../store
+
+  packages/git:
+    devDependencies:
       grove-store:
         specifier: workspace:*
         version: link:../store
@@ -58,6 +67,9 @@ importers:
       grove-artifacts:
         specifier: workspace:*
         version: link:../artifacts
+      grove-git:
+        specifier: workspace:*
+        version: link:../git
       grove-releases:
         specifier: workspace:*
         version: link:../releases

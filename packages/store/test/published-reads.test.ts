@@ -16,7 +16,7 @@ describe("reads by id and by log", () => {
     const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "hidden\n" };
     const commit = await stored(sql, "commit", encodeCommit(c));
 
-    await repo.commit({ changes: { a: "a" }, message: "a" });
+    await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
     assert.deepEqual(
       [await repo.readBlob(blob), await repo.readTree(tree), await repo.readCommit(commit), await repo.read(commit, "x")],
@@ -30,7 +30,7 @@ describe("reads by id and by log", () => {
     let statements = 0;
     const repo = await newRepo(spied(sql, () => void statements++));
 
-    for (let i = 0; i < 30; i++) await repo.commit({ changes: { f: String(i) }, message: String(i), time: { seconds: 1_700_000_000 + i } });
+    for (let i = 0; i < 30; i++) await repo.commit({ expect: "any", changes: { f: String(i) }, message: String(i), time: { seconds: 1_700_000_000 + i } });
 
     const indexed = await repo.log("main", { limit: 20 });
 

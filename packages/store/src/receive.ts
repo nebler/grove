@@ -1,11 +1,12 @@
 import { LOCATED_INSERT_ROWS } from "./limits.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
-import type { Db } from "./db.js";
-import { LimitError, TooLargeError } from "./errors.js";
+import type { Db, Tx } from "./db.js";
+import { InputError, LimitError, TooLargeError } from "./errors.js";
+import { withHandle } from "./format/addon.js";
 import { parseBundle } from "./format/bundle.js";
+import { type Checks, checks } from "./format/checked.js";
 import { ingestPack } from "./format/ingest.js";
-import { BodyTimeoutError } from "./http-body.js";
 import { type NewEntry, PackWriter, putLocated } from "./packs.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
@@ -22,7 +23,7 @@ interface Context {
   limits: Limits;
 }
 
-async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects): Promise<void> {
+async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects, graph: Checks): Promise<void> {
   const t = performance.now();
   const writer = new PackWriter(d);
   let batches = 0;
@@ -42,7 +43,9 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
 
   try {
     const read = await ingestPack(body, writer, (oid) => d.publishedObject(oid), async (o, data) => {
-      pushed.add(o.oid, o.type, data);
+      if (!pushed.has(o.oid) && o.type !== "blob" && data !== undefined && graph.offer(o.oid, o.type, data)) d.meter.charge("bytes", data.length);
+
+      pushed.add(o.oid, o.type, undefined);
       batch.push(o);
 
       if (batch.length >= LOCATED_INSERT_ROWS) await flush();
@@ -91,19 +94,32 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
   return refused(moves, why, why);
 }
 
+function movedAndClosed(tx: Tx, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefResult[]> {
+  return withHandle(() => graph.close(), () => moveRefs(tx, moves, { pushed, check: { lent: graph } }));
+}
+
 export async function receive(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, moves: RefMove[]): Promise<ReceiveResult> {
-  const pushed = new PushedObjects(ctx.limits.maxObjects);
+  const pushed = new PushedObjects(ctx.limits.maxObjects, 0);
+  const graph = checks();
 
   try {
-    await storePack(d, ctx, within(pack, ctx.limits.maxPushBytes), pushed);
-  } catch (e) {
-    if (e instanceof BodyTimeoutError) throw e;
+    return await received(d, ctx, pack, moves, pushed, graph);
+  } finally {
+    graph.close();
+  }
+}
 
+async function received(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<ReceiveResult> {
+  try {
+    await storePack(d, ctx, within(pack, ctx.limits.maxPushBytes), pushed, graph);
+  } catch (e) {
     if (e instanceof TooLargeError) return tooLargePush(moves, e.max);
 
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
-    ctx.log.warn("push refused", { reason: (e instanceof Error ? e.message : String(e)).slice(0, 300) });
+    if (!(e instanceof InputError)) throw e;
+
+    ctx.log.warn("push refused", { reason: e.message.slice(0, 300) });
 
     return refused(moves, UNSTORED, "unpack failed");
   }
@@ -111,7 +127,7 @@ export async function receive(d: Db, ctx: Context, pack: AsyncIterable<Uint8Arra
   await ctx.hooks.beforeRefUpdate?.();
 
   const t = performance.now();
-  const results = await d.transaction((tx) => moveRefs(tx, moves, pushed));
+  const results = await d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
 
   ctx.log.info("push checked", { refs: moves.length, ms: Math.round(performance.now() - t) });
 
@@ -135,10 +151,20 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
   const moves = [...refs].map(([name, to]) => ({ name, expect: null, to }));
 
   checkMoves(moves, ctx.limits.maxRefBytes);
-  const pushed = new PushedObjects(ctx.limits.maxObjects);
+  const pushed = new PushedObjects(ctx.limits.maxObjects, 0);
+  const graph = checks();
 
-  await storePack(d, ctx, bytesOf(pack), pushed);
-  const results = await d.transaction((tx) => moveRefs(tx, moves, pushed));
+  try {
+    await storePack(d, ctx, bytesOf(pack), pushed, graph);
+
+    return await bundleMoved(d, moves, pushed, graph);
+  } finally {
+    graph.close();
+  }
+}
+
+async function bundleMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefChange[]> {
+  const results = await d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
   const refused = results.find((r) => !r.ok);
 
   if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);

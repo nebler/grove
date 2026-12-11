@@ -2,12 +2,9 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
-import { Admission, worstCase } from "../src/admission.js";
+import { Admission } from "../src/admission.js";
 import { hashObject } from "../src/format/addon.js";
-import { FLUSH, pkt } from "../src/format/requests.js";
-import { gitHttp } from "../src/git-http.js";
 import { Meter } from "../src/meter.js";
-import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import type { Limits } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -18,32 +15,8 @@ import { memorySql } from "./sqlite.js";
 
 const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 
-const RW = { read: true, write: true };
-
 async function* inPieces(bytes: Buffer, size: number): AsyncGenerator<Uint8Array> {
   for (let at = 0; at < bytes.length; at += size) yield bytes.subarray(at, at + size);
-}
-
-function commands(to: string, ref = "refs/heads/main"): Buffer {
-  return Buffer.concat([pkt(`${"0".repeat(40)} ${to} ${ref}\0report-status\n`), FLUSH]);
-}
-
-function bodyThatStops(body: Buffer, after: number, how: "stalls" | "ends"): ReadableStream<Uint8Array> {
-  let at = 0;
-
-  return new ReadableStream<Uint8Array>({
-    async pull(ctl) {
-      if (at >= after) {
-        if (how === "ends") ctl.close();
-        else await new Promise<never>(() => {});
-
-        return;
-      }
-
-      ctl.enqueue(new Uint8Array(body.subarray(at, Math.min(after, at + (64 << 10)))));
-      at += 64 << 10;
-    },
-  });
 }
 
 async function repoOn(sql: Sql, opts: { admission?: Admission; limits?: Limits } = {}): Promise<Repository> {
@@ -139,29 +112,6 @@ describe("a push read as it arrives", () => {
       git.remove();
     }
   });
-
-  for (const how of ["stalls", "ends"] as const) {
-    it(`whose body ${how} after 10 MiB of a pack is refused, its written chunks deleted, and a fresh repository finds nothing of it`, async () => {
-      const git = new Git();
-      const sql = memorySql();
-      const admission = new Admission(worstCase("push", LIMITS), { pushIdleMs: 50 });
-      const repo = await repoOn(sql, { admission });
-
-      try {
-        const tip = bigHistory(git);
-        const body = Buffer.concat([commands(tip), git.pack(["main"], "--delta-base-offset")]);
-        // SAFETY: Node supports duplex: "half" for streaming request bodies.
-        const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: bodyThatStops(body, 10 << 20, how), duplex: "half" } as RequestInit);
-        const { response, push } = await gitHttp(repo, request, RW);
-
-        assert.deepEqual([response.status, push?.unpack], how === "stalls" ? [408, undefined] : [200, UNSTORED]);
-        assert.deepEqual(await left(sql), NOTHING);
-        assert.equal(admission.used, 0);
-      } finally {
-        git.remove();
-      }
-    });
-  }
 
   it("refused at a limit as its bytes arrive: a count over the limit before anything is stored, a file, the inflated total and the body after 10 MiB, and none leaves anything", async () => {
     const git = new Git();

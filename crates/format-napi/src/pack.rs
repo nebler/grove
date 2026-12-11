@@ -6,11 +6,12 @@ use super::handle::{
 };
 use super::values::{index, js_number, js_size, key, kind_of, whole};
 use super::walk::ID_HEX_LEN;
-use grove_format::pack::{
-    Batch, Content, Counts, DeltaBase, IngestError, Ingested, Limits, Next, Stream,
-};
+use grove_format::pack::{Batch, Counts, DeltaBase, IngestError, Ingested, Limits, Next, Stream};
 use napi::bindgen_prelude::ObjectFinalize;
-use napi::{Env, Error, JsNumber, JsObject, JsString, JsTypedArray, Result};
+use napi::{
+    Env, Error, JsArrayBuffer, JsNumber, JsObject, JsString, JsTypedArray, Ref, Result,
+    TypedArrayType,
+};
 use napi_derive::napi;
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -317,11 +318,12 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
         Next::Done(count) => next.set_property(key(env, "done")?, env.create_uint32(count)?)?,
     }
 
-    let mut objects = env.create_empty_array()?;
+    let mut bodies = Bodies::of(env, &batch.objects)?;
+    let objects = js_objects(env, &keys, &mut bodies, &batch.objects);
+    let released = bodies.release(env);
+    let objects = objects?;
 
-    for (at, o) in batch.objects.into_iter().enumerate() {
-        objects.set_element(index(env, at)?, js_ingested(env, &keys, o)?)?;
-    }
+    released?;
 
     let used = js_size(batch.used, "used").map_err(|e| thrown(env, &e))?;
     let mut out = env.create_object()?;
@@ -331,6 +333,21 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
     out.set_property(key(env, "next")?, next)?;
 
     Ok(out)
+}
+
+fn js_objects(
+    env: Env,
+    keys: &IngestedKeys,
+    bodies: &mut Bodies,
+    ingested: &[Ingested],
+) -> Result<JsObject> {
+    let mut objects = env.create_empty_array()?;
+
+    for (at, o) in ingested.iter().enumerate() {
+        objects.set_element(index(env, at)?, js_ingested(env, keys, bodies, o)?)?;
+    }
+
+    Ok(objects)
 }
 
 struct IngestedKeys {
@@ -397,8 +414,73 @@ pub(crate) fn object_metadata(o: &Ingested) -> StdResult<ObjectMetadata, Fault> 
     })
 }
 
-fn js_ingested(env: Env, keys: &IngestedKeys, o: Ingested) -> Result<JsObject> {
-    let meta = object_metadata(&o).map_err(|e| thrown(env, &e))?;
+struct Bodies {
+    shared: Option<(Ref<()>, usize)>,
+}
+
+impl Bodies {
+    fn of(env: Env, objects: &[Ingested]) -> Result<Self> {
+        let lost = || thrown(env, &Fault::BadNumber { name: "bodies" });
+        let mut total = 0_usize;
+
+        for data in objects.iter().filter_map(|o| o.content.data()) {
+            total = total.checked_add(data.len()).ok_or_else(lost)?;
+        }
+
+        if total == 0 {
+            return Ok(Self { shared: None });
+        }
+
+        let mut buffer = env.create_arraybuffer(total)?;
+        let mut at = 0_usize;
+
+        for data in objects.iter().filter_map(|o| o.content.data()) {
+            let end = at.checked_add(data.len()).ok_or_else(lost)?;
+
+            buffer
+                .as_mut()
+                .get_mut(at..end)
+                .ok_or_else(lost)?
+                .copy_from_slice(data);
+            at = end;
+        }
+
+        Ok(Self {
+            shared: Some((env.create_reference(buffer.into_raw())?, 0)),
+        })
+    }
+
+    fn next(&mut self, env: Env, len: usize) -> Result<JsTypedArray> {
+        match &mut self.shared {
+            None => into_js_uint8_array(env, Vec::new()),
+            Some((buffer, at)) => {
+                let start = *at;
+
+                *at = start
+                    .checked_add(len)
+                    .ok_or_else(|| thrown(env, &Fault::BadNumber { name: "bodies" }))?;
+
+                env.get_reference_value::<JsArrayBuffer>(buffer)?
+                    .into_typedarray(TypedArrayType::Uint8, len, start)
+            }
+        }
+    }
+
+    fn release(self, env: Env) -> Result<()> {
+        match self.shared {
+            None => Ok(()),
+            Some((mut buffer, _)) => buffer.unref(env).map(|_| ()),
+        }
+    }
+}
+
+fn js_ingested(
+    env: Env,
+    keys: &IngestedKeys,
+    bodies: &mut Bodies,
+    o: &Ingested,
+) -> Result<JsObject> {
+    let meta = object_metadata(o).map_err(|e| thrown(env, &e))?;
     let mut out = env.create_object()?;
 
     out.set_property(keys.id, env.create_string_latin1(&meta.id)?)?;
@@ -415,11 +497,8 @@ fn js_ingested(env: Env, keys: &IngestedKeys, o: Ingested) -> Result<JsObject> {
         None => {}
     }
 
-    match o.content {
-        Content::Blob => {}
-        Content::Commit(data) | Content::Tree(data) | Content::Tag(data) => {
-            out.set_property(keys.data, into_js_uint8_array(env, data)?)?;
-        }
+    if let Some(data) = o.content.data() {
+        out.set_property(keys.data, bodies.next(env, data.len())?)?;
     }
 
     Ok(out)

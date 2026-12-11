@@ -78,6 +78,10 @@ export class Meter {
     return this.#left[c];
   }
 
+  scratch(): Meter {
+    return new Meter({ bytes: this.#left.bytes, items: this.#left.items, reach: 0 });
+  }
+
   exhausted(c: Counter, cause: Error): LimitError {
     return new LimitError(this.#say[c](this.#limit[c]), { cause });
   }

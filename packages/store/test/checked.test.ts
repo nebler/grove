@@ -55,7 +55,7 @@ const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
 async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
   const sql = memorySql();
   const d = new Db(gateOf(sql), meterOf());
-  const pushed = new PushedObjects(Infinity, most);
+  const pushed = new PushedObjects(Infinity, most ?? Infinity);
 
   await migrate(d);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
@@ -120,7 +120,7 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
   let threw: string | null = null;
 
   try {
-    results = await d.transaction((tx) => moveRefs(tx, moves, pushed, checks));
+    results = await d.transaction((tx) => moveRefs(tx, moves, { pushed, check: { make: checks } }));
   } catch (e) {
     threw = e instanceof Error ? e.message : String(e);
   }
@@ -175,6 +175,73 @@ it("keeps each pushed body once without copying it", () => {
 
   assert.equal(pushed.get(nothing(1))?.data, first);
   assert.equal(pushed.get(nothing(2))?.data, second);
+});
+
+it("hands a pushed body to the check once, then holds its kind alone and has the body's room for another", () => {
+  const first = Buffer.from("first");
+  const second = Buffer.from("other");
+  const pushed = new PushedObjects(Infinity, first.length);
+
+  pushed.add(nothing(1), "commit", first);
+
+  assert.deepEqual(pushed.handOver(nothing(1)), { type: "commit", data: first });
+  assert.deepEqual(pushed.handOver(nothing(1)), { type: "commit" });
+
+  pushed.add(nothing(2), "tree", second);
+
+  assert.deepEqual([pushed.get(nothing(1)), pushed.get(nothing(2)), pushed.handOver(nothing(3))], [{ type: "commit" }, { type: "tree", data: second }, undefined]);
+});
+
+const readsNaming = (r: Run, oid: string) => r.reads.filter(([, ...params]) => params.some((v) => String(v).includes(oid))).length;
+
+it("a push offered to the check as it was read is checked without one commit or tree read back, and lands as the same push read back does", async () => {
+  const o = new Objects();
+  const blob = o.blob("a\n");
+  const sub = o.tree([["100644", "b", blob]]);
+  const tree = o.tree([["100644", "a", blob], ["40000", "sub", sub]]);
+  const commit = o.commit(tree);
+  const base = await database(o, 0);
+  const moves = [branch("main", commit)];
+
+  const offering: NewChecks = () => {
+    const graph = rustChecks(checksOf(addon))();
+
+    for (const [oid, x] of o.all) if (x.type !== "blob") assert.equal(graph.offer(oid, x.type, x.data), true);
+
+    return graph;
+  };
+
+  const offered = await run(base, moves, offering);
+  const readBack = await run(base, moves, rustChecks(checksOf(addon)));
+
+  assert.deepEqual([told(offered), offered.quarantine, offered.refs], [["refs/heads/main ok"], [], [["refs/heads/main", commit]]]);
+  assert.deepEqual([told(readBack), readBack.quarantine, readBack.refs], [["refs/heads/main ok"], [], [["refs/heads/main", commit]]]);
+  assert.deepEqual([commit, tree, sub].map((oid) => [readsNaming(offered, oid), readsNaming(readBack, oid)]), [[2, 3], [1, 2], [1, 2]]);
+});
+
+it("offers past the check's limit are dropped with the graph they built when they reach it, and the push is checked by reading it back", async () => {
+  const o = new Objects();
+  const blob = o.blob("a\n");
+  const tree = o.tree([["100644", "a", blob]]);
+  const commit = o.commit(tree);
+  const junk = encodeTree(Array.from({ length: 5000 }, (_, i) => ({ mode: "100644", name: Buffer.from(`f${String(i).padStart(4, "0")}`), oid: nothing(1 + (i % 250)) })));
+  const base = await database(o, 0);
+  const taken: boolean[] = [];
+
+  const offering: NewChecks = () => {
+    const graph = rustChecks(checksOf(addon), undefined, 16 << 10)();
+
+    taken.push(graph.offer(commit, "commit", o.all.get(commit)?.data ?? Buffer.alloc(0)));
+    taken.push(graph.offer(nothing(252), "tree", junk));
+    taken.push(graph.offer(tree, "tree", o.all.get(tree)?.data ?? Buffer.alloc(0)));
+
+    return graph;
+  };
+
+  const r = await run(base, [branch("main", commit)], offering);
+
+  assert.deepEqual(taken, [true, true, true]);
+  assert.deepEqual([told(r), r.quarantine, readsNaming(r, tree)], [["refs/heads/main ok"], [], 2]);
 });
 
 describe("a push's check", () => {
@@ -325,7 +392,7 @@ describe("a push's check", () => {
 
     assert.deepEqual([first.reads.length, asks.length], [3, 0]);
 
-    const pushed = new PushedObjects(Infinity);
+    const pushed = new PushedObjects(Infinity, Infinity);
 
     pushed.add(blob, "blob", modules);
     await new Db(gateOf(sql), meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
@@ -551,6 +618,7 @@ function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefine
       root: (id, mustBe) => (at("root"), check.root(id, mustBe)),
       step: (maxIds) => (at("step"), check.step(maxIds)),
       answer: (answers) => (at("answer"), check.answer(answers)),
+      offer: (bodies) => (at("offer"), check.offer(bodies)),
       specials: () => (at("specials"), check.specials()),
       kept: (id, kind, problem) => (at("kept"), check.kept(id, kind, problem)),
       judge: (id, kind, blob) => (at("judge"), check.judge(id, kind, blob)),
@@ -705,7 +773,7 @@ describe("the check fails closed", () => {
     let results: RefResult[] = [];
 
     try {
-      results = await d.transaction((tx) => moveRefs(tx, asked, base.pushed, checks));
+      results = await d.transaction((tx) => moveRefs(tx, asked, { pushed: base.pushed, check: { make: checks } }));
     } catch (e) {
       threw = e instanceof Error ? e.message : String(e);
     }

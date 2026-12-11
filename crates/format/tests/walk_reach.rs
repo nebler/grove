@@ -74,7 +74,10 @@ impl Caller<'_> {
     }
 
     fn walk(mut self, targets: &[ObjectId]) -> Walked {
-        let mut reach = Reach::new(targets, self.scope, NO_LIMIT).unwrap();
+        let mut reach = match self.scope {
+            Scope::History => Reach::history(targets, NO_LIMIT).unwrap(),
+            Scope::Everything => Reach::everything(NO_LIMIT),
+        };
 
         for page in self.refs.chunks(2) {
             let all = reach.tips(page).unwrap();

@@ -1,63 +1,10 @@
 import assert from "node:assert/strict";
-import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Meter } from "../src/meter.js";
 import { Gate, type LentSql, type Row, type Sql, type SqlValue, gateOf } from "../src/sql.js";
-import { type Compiled, compiled, each, lineOf, optionsOf } from "./source-types.js";
-
-const inType = (n: ts.Node): boolean => n.parent !== undefined && (ts.isTypeNode(n.parent) || inType(n.parent));
-
-function holdsRaw(c: Compiled, n: ts.Node, raw: ts.Type): boolean {
-  if (ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) {
-    const alias = c.checker.getSymbolAtLocation(n.name);
-    const symbol = alias && c.checker.getAliasedSymbol(alias);
-
-    if (!symbol) return true;
-
-    const types = [
-      ...(symbol.flags & ts.SymbolFlags.Type ? [c.checker.getDeclaredTypeOfSymbol(symbol)] : []),
-      ...(symbol.flags & ts.SymbolFlags.Value ? [c.checker.getTypeOfSymbol(symbol)] : []),
-    ];
-
-    return types.length === 0 || types.some((t) => c.checker.isTypeAssignableTo(t, raw));
-  }
-
-  const value = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)
-    || (ts.isIdentifier(n) && !inType(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !ts.isImportSpecifier(n.parent) && !ts.isExportSpecifier(n.parent) && !ts.isImportClause(n.parent));
-
-  const type = value ? c.checker.getTypeAtLocation(n) : undefined;
-
-  return type !== undefined && !(type.flags & ts.TypeFlags.Never) && c.checker.isTypeAssignableTo(type, raw);
-}
-
-function rawHandles(c: Compiled): string[] {
-  const gate = c.files.find((f) => f.path === "sql.ts")?.file;
-  const module = gate && c.checker.getSymbolAtLocation(gate);
-  const sql = module && c.checker.getExportsOfModule(module).find((s) => s.name === "Sql");
-
-  if (!sql) throw new Error("sql.ts exports no Sql");
-
-  const raw = c.checker.getDeclaredTypeOfSymbol(sql);
-  const out = new Set<string>();
-
-  const handedToTheGate = (n: ts.Node): boolean =>
-    ts.isConstructorDeclaration(n) ? ts.isClassDeclaration(n.parent) && n.parent.name?.text === "Repository" : n.parent !== undefined && handedToTheGate(n.parent);
-
-  for (const { path, file } of c.files) {
-    if (path === "sql.ts" || path === "index.ts") continue;
-
-    each(file, (n) => {
-      const sqlite = ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && n.moduleSpecifier.text === "node:sqlite";
-      const named = (ts.isIdentifier(n) && n.text === "execute") || (ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) && n.argumentExpression.text === "execute");
-      const typed = holdsRaw(c, n, raw) && !(path === "repository.ts" && handedToTheGate(n));
-
-      if (sqlite || named || typed) out.add(`${path}:${lineOf(file, n)}`);
-    });
-  }
-
-  return [...out];
-}
+import { compiled, optionsOf } from "./source-types.js";
+import { rawHandles } from "./source-guards.js";
 
 interface Host {
   sql: Sql;
@@ -140,7 +87,7 @@ describe("the gate is the only way to SQLite", () => {
 
 describe("the gate checks what a host returns against the statement's declaration", () => {
   it("a fixed read whose value is wider than its column declares is refused: a body under a name that should hold a short value", async () => {
-    assert.equal(await kind(gateOf(host([{ v: "z".repeat(4097) }]).sql).fixed("meta", "k")), "Error");
+    assert.equal(await kind(gateOf(host([{ v: "z".repeat(4097) }]).sql).fixed("meta", "clean")), "Error");
   });
 
   it("a fixed read with a column it does not declare is refused: a SELECT * that would bring the body", async () => {
@@ -165,7 +112,7 @@ describe("the gate checks what a host returns against the statement's declaratio
   });
 
   it("a write that returns rows is refused", async () => {
-    assert.equal(await kind(gateOf(host([{ one: 1 }]).sql).write("setMeta", "k", "v")), "Error");
+    assert.equal(await kind(gateOf(host([{ one: 1 }]).sql).write("setMeta", "clean", "v")), "Error");
   });
 
   it("a write of a value wider than the column a fixed read returns it from runs nothing: a million-character meta value, a ref name past 4,096, an id list with a longer id, an object whose id is not 40 characters", async () => {
@@ -173,7 +120,7 @@ describe("the gate checks what a host returns against the statement's declaratio
     const gate = gateOf(h.sql);
 
     const outcomes = [
-      await kind(gate.write("setMeta", "k", "x".repeat(1_000_000))),
+      await kind(gate.write("setMeta", "clean", "x".repeat(1_000_000))),
       await kind(gate.write("setRef", "r".repeat(4097), "a".repeat(40))),
       await kind(gate.write("quarantineIds", ["a".repeat(40), "b".repeat(41)])),
       await kind(gate.write("putObjects", [["a".repeat(41), "blob", 1, new Uint8Array(1)]])),

@@ -5,7 +5,7 @@ import {
 import {
   Admission, BusyError, type CommitInput, LimitError, type Limits, type RefMove, Repository, type Sql, worstCase,
 } from "grove-store";
-import { type Access, gitHttp } from "grove-store/git";
+import { type Access, gitHttp } from "grove-git";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
@@ -242,6 +242,15 @@ export function repoActor(admission: Admission, limits: Limits = LIMITS) {
 
         return result;
       }),
+      rewind: (c, name: string, move: { expect: string; to: string; keepAs: string }) => action(async () => {
+        const repo = repoFor(c);
+        const rewound = await repo.rewind(name, move);
+
+        announce(c, [rewound.kept, rewound.moved]);
+        await gcAfterWrite(c, repo, actorLog(c.key));
+
+        return rewound;
+      }),
       read: (c, ref: string, path: string) => action(() => encoded(repoFor(c).read(ref, path))),
       stat: (c, ref: string, path: string) => action(() => repoFor(c).stat(ref, path)),
       list: (c, ref: string, path?: string) => action(() => repoFor(c).list(ref, path ?? "")),
@@ -282,7 +291,7 @@ export function repoActor(admission: Admission, limits: Limits = LIMITS) {
   });
 }
 
-function asyncGeneratorToReadableStream(chunks: AsyncGenerator<Buffer>): ReadableStream<Uint8Array> {
+export function asyncGeneratorToReadableStream(chunks: AsyncGenerator<Uint8Array>): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     async pull(ctl) {
       const { value, done } = await chunks.next();

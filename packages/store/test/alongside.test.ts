@@ -153,7 +153,7 @@ describe("a commit inside the host's transaction", () => {
     admission.tryEnter = (bytes) => (granted.push(bytes), tryEnter(bytes));
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: { "a.txt": "a\n" }, message: "hosted" }, { alongside: async () => void (during = admission.used) });
+    await repo.commit({ expect: "any", changes: { "a.txt": "a\n" }, message: "hosted" }, { alongside: async () => void (during = admission.used) });
 
     assert.deepEqual({ during, after: admission.used }, { during: granted.reduce((a, b) => a + b, 0), after: 0 });
     assert.equal(granted.length, 1);

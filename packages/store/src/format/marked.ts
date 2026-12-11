@@ -4,7 +4,7 @@ import type { Db } from "../db.js";
 import { addon, walksOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { type NewWalk } from "./reached.js";
-import { Answers, OBJECT_TYPE_CODE, packIds, unpackIds } from "./walk-wire.js";
+import { Answers, packIds, packStoredObjects, unpackIds } from "./walk-wire.js";
 
 export type Verdict = "live" | "dead";
 
@@ -85,7 +85,7 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
       keepOpen();
 
       return {
-        objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${OBJECT_TYPE_CODE[o.type]}`).join(""), "latin1")), page.length),
+        objects: (page) => verdictsOf(walk.mark(packStoredObjects(page)), page.length),
         ids: (oids) => verdictsOf(walk.reached(packIds(oids)), oids.length),
         close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
       };

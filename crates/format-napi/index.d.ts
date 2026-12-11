@@ -143,6 +143,7 @@ export class CheckWalk {
   root(packedRootOid: PackedHexOids, mustBeKind?: Kind): void;
   step(maxIds: number): PackedHexOids | "wait" | "special" | "settled";
   answer(packedAnswers: PackedAnswers): void;
+  offer(packedBodyAnswers: PackedAnswers): void;
   specials(): PackedSpecialFiles;
   kept(packedBlobOid: PackedHexOids, specialFile: SpecialFile, problemUtf8Bytes?: Uint8Array | null): void;
   judge(packedBlobOid: PackedHexOids, specialFile: SpecialFile, blobBytes: Uint8Array): string | null;

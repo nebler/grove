@@ -1,13 +1,11 @@
 import { type Change, type CommitInfo, type CommitInput, ConflictError, type FileMode, LimitError, type RefChange, type RefMove, type RefResult } from "grove-store";
-import type { Host, ReleaseRepository, Watch } from "grove-releases";
+import { ACTIVE_BRANCH, type Host, type ReleaseRepository, type Watch } from "grove-releases";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import { LIMITS, STORE_CODES, STORE_ERRORS, type WireCommit } from "./app.js";
+import { APP_LIMITS, type AppRefs, type ConflictMetadata, STORE_CODES, STORE_ERRORS, type WireCommit } from "./app.js";
 import { retryingOverload } from "./overload.js";
 import type { Registry } from "./registry.js";
 import type { BranchMoved } from "./upkeep.js";
-
-const ACTIVE_BRANCH = "refs/heads/active";
 
 const RIVET_MAX_FORK_DEPTH = 16;
 
@@ -19,7 +17,7 @@ interface AppHandle {
   resolve(): Promise<string>;
   connect(): AppConn;
   resolveRef(ref: string): Promise<string | null>;
-  appRefs(): Promise<(string | null)[]>;
+  appRefs(): Promise<AppRefs>;
   commit(input: WireCommit): Promise<{ commit: string; moved: RefChange }>;
   updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }>;
   read(ref: string, path: string): Promise<string | null>;
@@ -53,8 +51,8 @@ async function unwrapStoreError<T>(pendingAction: Promise<T>): Promise<T> {
     if (!RivetError.isRivetError(e)) throw e;
 
     if (e.code === "conflict") {
-      // SAFETY: app.ts sends a conflict's metadata in this shape.
-      const meta = e.metadata as { ref: string; expected: string | null; current: string | null };
+      // SAFETY: conflictUserError, which every actor sends a conflict through, gives its metadata this shape.
+      const meta = e.metadata as ConflictMetadata;
 
       throw new ConflictError(meta.ref, meta.expected, meta.current);
     }
@@ -117,20 +115,22 @@ async function actorExists(handle: AppHandle): Promise<boolean> {
   }
 }
 
-function readAppRefs(handle: AppHandle): Promise<(string | null)[]> {
+function readAppRefs(handle: AppHandle): Promise<AppRefs> {
   return unwrapStoreError(handle.appRefs());
 }
 
-async function targetMatchesRefs(handle: AppHandle, expectedRefs: (string | null)[]): Promise<boolean> {
+async function targetMatchesRefs(handle: AppHandle, expected: AppRefs): Promise<boolean> {
   try {
-    return (await readAppRefs(handle)).every((ref, i) => ref === expectedRefs[i]);
+    const found = await readAppRefs(handle);
+
+    return found.source === expected.source && found.releases === expected.releases && found.active === expected.active;
   } catch {
     return false;
   }
 }
 
 export class RivetHost implements Host {
-  readonly maxArtifactBytes = LIMITS.maxFileBytes;
+  readonly maxArtifactBytes = APP_LIMITS.maxFileBytes;
   readonly #apps: AppActors;
   readonly #existingAppIds = new Set<string>();
 
@@ -138,9 +138,11 @@ export class RivetHost implements Host {
     this.#apps = apps;
   }
 
-  async open(appId: string, create: boolean): Promise<ReleaseRepository | null> {
-    if (create) return actorReleaseRepository(this.#apps.getOrCreate([appId]));
+  async create(appId: string): Promise<ReleaseRepository> {
+    return actorReleaseRepository(this.#apps.getOrCreate([appId]));
+  }
 
+  async open(appId: string): Promise<ReleaseRepository | null> {
     if (!this.#existingAppIds.has(appId)) {
       if (!(await actorExists(this.#apps.get([appId])))) return null;
 

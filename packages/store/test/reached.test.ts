@@ -162,7 +162,7 @@ describe("the walk past its memory", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 300; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const small = rustReached(walksOf(addon), () => {}, 4096);
 
@@ -181,12 +181,12 @@ describe("the driver closes its walk", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 300; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const bad = memorySql();
     const badRepo = await newRepo(bad);
 
-    await badRepo.commit({ changes: { a: "a" }, message: "a" });
+    await badRepo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
     await bad.execute("INSERT INTO refs (name, oid) VALUES ('refs/tags/bad', ?)", await stored(bad, "tag", Buffer.from("tag v\n\nm\n")));
 
     let open = 0;
@@ -350,10 +350,10 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
   async function withBad(type: "tag" | "commit", body: Buffer) {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit: first } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit: first } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
-    await repo.commit({ changes: { a: "b" }, message: "b" });
-    await repo.commit({ changes: { a: "c" }, message: "c" });
+    await repo.commit({ expect: "any", changes: { a: "b" }, message: "b" });
+    await repo.commit({ expect: "any", changes: { a: "c" }, message: "c" });
 
     const bad = await stored(sql, type, body);
 
@@ -458,7 +458,7 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
     async function upper(type: "tag" | "commit", bodyOf: (commit: string) => Buffer) {
       const sql = memorySql();
       const repo = await newRepo(sql);
-      const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+      const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
       const bad = await stored(sql, type, bodyOf(commit));
 
       await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }]);

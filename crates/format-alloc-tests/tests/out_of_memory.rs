@@ -15,18 +15,18 @@ use grove_format::object::{
     Commit, Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash,
     parse_commit, parse_tree,
 };
-use grove_format::pack::{
-    self, At, BASE_BYTES, Batch, IngestError, Limits, Next, ReadError, Stream,
-};
+use grove_format::pack::{self, At, Batch, IngestError, Limits, Next, ReadError, Stream};
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
 use grove_format::walk::{
     Ask, Check, CheckStep, Found, IdMap, Limits as WalkLimits, Page, Plan, PlanStep, Reach, Read,
-    Scope, Select, SelectStep, SpecialFound, WalkError,
+    Select, SelectStep, SpecialFound, WalkError,
 };
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
 use test_pack::{Entry as PackEntry, write_pack};
+
+const BASE_BYTES: usize = 16 << 20;
 
 const NO_LIMITS: Limits = Limits {
     max_pack_bytes: usize::MAX,
@@ -1168,7 +1168,7 @@ fn a_walk_reads_a_commits_parents_within_its_limit() {
     let parents = format!("parent {}\n", ObjectId([1; 20])).repeat(10_000);
     let commit = format!("tree {}\n{parents}\n", ObjectId([2; 20]));
     let tip = ObjectId([3; 20]);
-    let mut reach = Reach::new(&[], Scope::Everything, WalkLimits { max_bytes }).unwrap();
+    let mut reach = Reach::everything(WalkLimits { max_bytes });
 
     reach.tips(&[tip]).unwrap();
     assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
@@ -1189,7 +1189,7 @@ fn a_walk_near_its_limit_grows_a_vector_at_most_once_more_before_it_is_refused()
     let parents = format!("parent {}\n", ObjectId([1; 20])).repeat(10_000);
     let commit = format!("tree {}\n{parents}\n", ObjectId([2; 20]));
     let tip = ObjectId([3; 20]);
-    let mut reach = Reach::new(&[], Scope::Everything, WalkLimits { max_bytes }).unwrap();
+    let mut reach = Reach::everything(WalkLimits { max_bytes });
 
     reach.tips(&[tip]).unwrap();
     assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
@@ -1514,6 +1514,39 @@ fn an_answer_refused_memory_at_any_allocation_is_out_of_memory() {
     });
 
     assert!(refused >= 8, "{refused}");
+}
+
+fn check_with_no_root() -> Check {
+    Check::new(WalkLimits {
+        max_bytes: usize::MAX,
+    })
+}
+
+#[test]
+fn an_offer_refused_memory_at_any_allocation_is_out_of_memory() {
+    let body = wide(3000);
+    let tip = ObjectId([3; 20]);
+    let refused = refused_in_turn(1, check_with_no_root, |check| {
+        check.offer(tip, Read::Tree, &body)
+    });
+
+    assert!(refused >= 8, "{refused}");
+}
+
+#[test]
+fn a_step_that_reaches_an_offered_tree_refused_memory_at_any_allocation_is_out_of_memory() {
+    let body = wide(3000);
+    let tip = ObjectId([3; 20]);
+    let offered = || {
+        let mut check = check_with_no_root();
+
+        check.offer(tip, Read::Tree, &body).unwrap();
+        check.root(tip, None).unwrap();
+        check
+    };
+    let refused = refused_in_turn(1, offered, |check| check.step(4000).map(|_| ()));
+
+    assert!(refused >= 4, "{refused}");
 }
 
 fn ready_to_settle(whole: bool) -> Check {

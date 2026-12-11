@@ -28,7 +28,7 @@ async function symlinkVerdicts(names: string[]): Promise<{ name: string; git: st
     const git = symlinkInGit(name);
 
     try {
-      const store = await (await newRepo()).commit({ changes: { [name]: { mode: "120000", content: "README.md" } }, message: "m" }).then(() => "accepted", (e: Error) => (e instanceof InputError ? "refused" : e.message));
+      const store = await (await newRepo()).commit({ expect: "any", changes: { [name]: { mode: "120000", content: "README.md" } }, message: "m" }).then(() => "accepted", (e: Error) => (e instanceof InputError ? "refused" : e.message));
 
       verdicts.push({ name, git: (await gitAccepts(git)) ? "accepted" : "refused", store });
     } finally {
@@ -43,7 +43,7 @@ describe("a commit's file modes", () => {
   it("an executable and a symbolic link are checked out by git as such, beside a regular file", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { "run.sh": { mode: "100755", content: "#!/bin/sh\necho hi\n" }, "docs/link": { mode: "120000", content: "../run.sh" }, "plain.txt": "plain\n" }, message: "modes" });
+    await repo.commit({ expect: "any", changes: { "run.sh": { mode: "100755", content: "#!/bin/sh\necho hi\n" }, "docs/link": { mode: "120000", content: "../run.sh" }, "plain.txt": "plain\n" }, message: "modes" });
 
     const git = await copiedIntoGit(repo);
 
@@ -77,15 +77,15 @@ describe("a commit's file modes", () => {
     const repo = await newRepo();
     const modes = async () => Promise.all(["x", "l", "y"].map(async (p) => (await repo.stat("main", p))?.mode));
 
-    await repo.commit({ changes: { x: { mode: "100755", content: "1" }, l: { mode: "120000", content: "x" }, y: "1" }, message: "set" });
+    await repo.commit({ expect: "any", changes: { x: { mode: "100755", content: "1" }, l: { mode: "120000", content: "x" }, y: "1" }, message: "set" });
 
     const set = await modes();
 
-    await repo.commit({ changes: { x: "2", l: "now a file", y: { mode: "100755", content: "2" } }, message: "plain" });
+    await repo.commit({ expect: "any", changes: { x: "2", l: "now a file", y: { mode: "100755", content: "2" } }, message: "plain" });
 
     const plain = await modes();
 
-    await repo.commit({ changes: { x: { mode: "100644", content: "3" } }, message: "cleared" });
+    await repo.commit({ expect: "any", changes: { x: { mode: "100644", content: "3" } }, message: "cleared" });
 
     assert.deepEqual({ set, plain, cleared: await modes() }, {
       set: ["100755", "120000", "100644"],
@@ -114,7 +114,7 @@ describe("a commit's file modes", () => {
 
     for (const change of changes) {
       // SAFETY: the test hands the store values a caller's JavaScript could, which the types would refuse.
-      const input = { changes: { f: change }, message: "m" } as CommitInput;
+      const input = { expect: "any", changes: { f: change }, message: "m" } as CommitInput;
 
       outcomes.push(await repo.commit(input).then(() => "landed", (e: Error) => (e instanceof InputError ? "InputError" : e.message)));
     }

@@ -74,8 +74,16 @@ pub(crate) fn try_copy_bytes(bytes: &[u8]) -> StdResult<Vec<u8>, Fault> {
 
 pub(crate) fn into_js_uint8_array(env: Env, data: Vec<u8>) -> Result<JsTypedArray> {
     let len = data.len();
+    let mut buffer = env.create_arraybuffer(len)?;
+    let copy = buffer.as_mut();
 
-    env.create_arraybuffer_with_data(data)?
+    if copy.len() != len {
+        return Err(invalid_arg("an ArrayBuffer of another length than asked"));
+    }
+
+    copy.copy_from_slice(&data);
+
+    buffer
         .into_raw()
         .into_typedarray(TypedArrayType::Uint8, len, 0)
 }

@@ -11,6 +11,7 @@ import { deletePack } from "./packs.js";
 import { repack } from "./repack.js";
 import type { Log } from "./seams.js";
 import { type Gate, chunks } from "./sql.js";
+import { META } from "./statements.js";
 import { deleteMeta, forgetClean, markCleanIfSo, markGcNeeded } from "./storage.js";
 
 export interface GcResult {
@@ -310,7 +311,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
   const plan = await planCollection(d, chosen, maxPlanBytes);
   const { reachable, deleted, dead, live } = plan;
 
-  if ((await d.meta("clean")) !== null) await d.transaction(forgetClean);
+  if ((await d.meta(META.clean)) !== null) await d.transaction(forgetClean);
   await rematerialize(d, plan.doomed.all());
 
   for (const batch of deleteBatches(plan.copies)) await d.transaction((tx) => deleteEntries(tx, batch));
@@ -339,11 +340,11 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
     for (const { id } of empty) await deletePack(d, id);
   }
 
-  const repacked = await repack(d, (bytes) => plan.spend(bytes), Number(await d.meta("forkedAt") ?? 0));
+  const repacked = await repack(d, (bytes) => plan.spend(bytes), Number(await d.meta(META.forkedAt) ?? 0));
 
   await d.transaction(async (tx) => {
     if (repacked.more) await markGcNeeded(tx);
-    else await deleteMeta(tx, "gcNeeded");
+    else await deleteMeta(tx, META.gcNeeded);
 
     await markCleanIfSo(tx);
   });

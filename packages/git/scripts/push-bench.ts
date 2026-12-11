@@ -3,13 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LIMITS } from "../../artifacts/src/limits.js";
-import { FLUSH, pkt } from "../src/format/requests.js";
+import { type Log, Repository, type Row, type Sql, type SqlValue } from "grove-store";
+import { Meter } from "grove-store/testing";
+import { FLUSH, pkt } from "grove-store/transport";
 import { gitHttp } from "../src/git-http.js";
-import { Meter } from "../src/meter.js";
-import { Repository } from "../src/repository.js";
-import type { Log } from "../src/seams.js";
-import type { Row, Sql, SqlValue } from "../src/sql.js";
+import { LIMITS } from "../../artifacts/src/limits.js";
 
 const [repository, flag] = process.argv.slice(2);
 

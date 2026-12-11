@@ -1,14 +1,8 @@
-import { MAX_PKT_LINE_BYTES, MAX_PKT_LINE_PAYLOAD_BYTES, NEGOTIATION_BYTES, PREFIX_FIRST_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_IDLE_TIMEOUT_MS, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
-import { type Release, worstCase } from "./admission.js";
-import { InputError, LimitError, TooLargeError } from "./errors.js";
-import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type Push, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
-import { type BodyDeadline, BodyTimeoutError, PushBody, discardBody, readBody } from "./http-body.js";
-import { Meter, fetchMeter, pushMeter } from "./meter.js";
-import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
-import type { RefMove } from "./refs.js";
-import type { Repository } from "./repository.js";
-import type { PackStream, SendOptions } from "./send.js";
-import { fullRef } from "./storage.js";
+import { type PackStream, type ReceiveResult, type RefMove, type Repository, type SendOptions, fullRef, worstCase } from "grove-store";
+import { BodyTimeoutError, InputError, LimitError, TooLargeError } from "grove-store/errors";
+import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type Meter, NEGOTIATION_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_IDLE_TIMEOUT_MS, type Push, type PushCommand, type Release, advertisement, fetchMeter, pkt, pushMeter, readFetchV1, readFetchV2, readPush, refused, sideband, tooLargePush } from "grove-store/transport";
+import { type BodyDeadline, PushBody, discardBody, readBody } from "./http-body.js";
+import { MAX_PKT_LINE_BYTES, MAX_PKT_LINE_PAYLOAD_BYTES, PREFIX_FIRST_BYTES, SIDEBAND_ALONE_BYTES, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
 
 export interface Access {
   read: boolean;
@@ -236,14 +230,20 @@ async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<B
   let size = 0;
 
   for await (const chunk of pack.chunks) {
-    buf.push(chunk);
-    size += chunk.length;
+    const alone = chunk.length >= SIDEBAND_ALONE_BYTES;
 
-    if (size >= SIDEBAND_BATCH_BYTES) {
+    if (!alone) {
+      buf.push(chunk);
+      size += chunk.length;
+    }
+
+    if (size && (alone || size >= SIDEBAND_BATCH_BYTES)) {
       yield* sideband(1, Buffer.concat(buf), packet);
       buf = [];
       size = 0;
     }
+
+    if (alone) yield* sideband(1, chunk, packet);
   }
 
   if (size) yield* sideband(1, Buffer.concat(buf), packet);
@@ -289,11 +289,9 @@ const NEEDS_MORE = new Set(["pktline.truncated", "request.unflushed"]);
 
 const needsMore = (e: Error) => e instanceof InputError && "code" in e && NEEDS_MORE.has(String(e.code));
 
-const scratchOf = (meter: Meter) => new Meter({ bytes: meter.left("bytes"), items: meter.left("items"), reach: 0 });
-
 function cutShort(bytes: Uint8Array, meter: Meter, maxRefBytes: number): boolean {
   try {
-    readPush(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), scratchOf(meter), maxRefBytes);
+    readPush(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), meter.scratch(), maxRefBytes);
 
     return false;
   } catch (e) {

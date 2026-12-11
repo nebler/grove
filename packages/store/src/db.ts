@@ -6,7 +6,7 @@ import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Gate, chunks } from "./sql.js";
-import { type CandidateRow, PARENT_INDEX_ID_COST_BYTES, inflatedCost } from "./statements.js";
+import { type CandidateRow, type MetaKey, PARENT_INDEX_ID_COST_BYTES, inflatedCost } from "./statements.js";
 import { storedObject } from "./storage.js";
 
 export const ROOT_COMMIT_PARENT = "";
@@ -603,7 +603,7 @@ export class Db {
     return out;
   }
 
-  async meta(k: string): Promise<string | null> {
+  async meta(k: MetaKey): Promise<string | null> {
     const [r] = await this.sql.fixed("meta", k);
 
     return r?.v ?? null;

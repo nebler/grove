@@ -42,7 +42,7 @@ pub(super) enum AnswerTag {
 }
 
 impl AnswerTag {
-    pub(super) fn from_byte(byte: u8) -> Option<Self> {
+    fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             TAG_MISSING => Some(Self::Missing),
             TAG_SPENT => Some(Self::Spent),
@@ -229,7 +229,10 @@ fn build_reach(targets: &[u8], limits: Limits, scope: Scope) -> StdResult<Reach,
 
     let ids = ids_of(targets).map_err(Refusal::Addon)?;
 
-    Reach::new(&ids, scope, limits).map_err(Refusal::Walk)
+    match scope {
+        Scope::History => Reach::history(&ids, limits).map_err(Refusal::Walk),
+        Scope::Everything => Ok(Reach::everything(limits)),
+    }
 }
 
 fn scope_of(name: Option<&str>) -> StdResult<Scope, Fault> {
@@ -283,7 +286,7 @@ fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
 fn answer_all(reach: &mut Reach, packed: &[u8]) -> StdResult<(), Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
-    read_answers(packed, parse_answer, |id, found| reach.answer(id, found))
+    read_answers(packed, answer_accepts, |id, found| reach.answer(id, found))
 }
 
 fn reached_flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
@@ -354,14 +357,14 @@ fn object_type_from_byte(byte: u8) -> Option<ObjectType> {
     }
 }
 
-pub(super) fn read_object_type(rest: &[u8]) -> StdResult<(ObjectType, &[u8]), Fault> {
+fn read_object_type(rest: &[u8]) -> StdResult<(ObjectType, &[u8]), Fault> {
     let (&kind, remaining) = rest.split_first().ok_or(Fault::BadAnswers)?;
     let kind = object_type_from_byte(kind).ok_or(Fault::BadAnswers)?;
 
     Ok((kind, remaining))
 }
 
-pub(super) fn read_body_answer(read: Read, rest: &[u8]) -> StdResult<(Found<'_>, &[u8]), Fault> {
+fn read_body_answer(read: Read, rest: &[u8]) -> StdResult<(Found<'_>, &[u8]), Fault> {
     let (len, rest) = rest
         .split_first_chunk::<BODY_LEN_BYTES>()
         .ok_or(Fault::BadAnswers)?;
@@ -386,21 +389,21 @@ pub(super) struct Answer<'a> {
     pub(super) found: Found<'a>,
 }
 
-pub(super) struct ParsedAnswer<'a> {
-    pub(super) answer: Answer<'a>,
-    pub(super) remaining: &'a [u8],
+struct ParsedAnswer<'a> {
+    answer: Answer<'a>,
+    remaining: &'a [u8],
 }
 
-type ReadAnswer = fn(&[u8]) -> StdResult<ParsedAnswer<'_>, Fault>;
+pub(super) type Accepts = fn(AnswerTag) -> bool;
 
 pub(super) struct Answers<'a> {
     packed: &'a [u8],
-    parse: ReadAnswer,
+    accepts: Accepts,
 }
 
 impl<'a> Answers<'a> {
-    pub(super) fn new(packed: &'a [u8], parse: ReadAnswer) -> Self {
-        Self { packed, parse }
+    pub(super) fn new(packed: &'a [u8], accepts: Accepts) -> Self {
+        Self { packed, accepts }
     }
 }
 
@@ -412,7 +415,7 @@ impl<'a> Iterator for Answers<'a> {
             return None;
         }
 
-        match (self.parse)(self.packed) {
+        match parse_answer(self.packed, self.accepts) {
             Ok(ParsedAnswer { answer, remaining }) => {
                 self.packed = remaining;
                 Some(Ok(answer))
@@ -427,16 +430,16 @@ impl<'a> Iterator for Answers<'a> {
 
 pub(super) fn read_answers(
     packed: &[u8],
-    parse: ReadAnswer,
+    accepts: Accepts,
     mut give: impl FnMut(ObjectId, Found<'_>) -> StdResult<(), WalkError>,
 ) -> StdResult<(), Refusal> {
-    for answer in Answers::new(packed, parse) {
+    for answer in Answers::new(packed, accepts) {
         if !valid_hex(answer?.id_hex) {
             return Err(Fault::BadAnswers.into());
         }
     }
 
-    for answer in Answers::new(packed, parse) {
+    for answer in Answers::new(packed, accepts) {
         let Answer { id_hex, found } = answer?;
 
         give(ObjectId::from_hex(id_hex).ok_or(Fault::BadAnswers)?, found)?;
@@ -449,16 +452,43 @@ pub(super) fn valid_hex(hex: &[u8]) -> bool {
     hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
+fn answer_accepts(tag: AnswerTag) -> bool {
+    match tag {
+        AnswerTag::Missing
+        | AnswerTag::Spent
+        | AnswerTag::UnreadBlob
+        | AnswerTag::CommitBody
+        | AnswerTag::TreeBody
+        | AnswerTag::TagBody => true,
+        AnswerTag::UnreadTyped | AnswerTag::WholeTyped => false,
+    }
+}
+
+fn parse_answer(packed: &[u8], accepts: Accepts) -> StdResult<ParsedAnswer<'_>, Fault> {
     let (id_hex, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
     let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
+    let tag = AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)?;
+
+    if !accepts(tag) {
+        return Err(Fault::BadAnswers);
+    }
+
+    let (found, remaining) = match tag {
         AnswerTag::Missing => (Found::Missing, rest),
         AnswerTag::Spent => (Found::Spent, rest),
         AnswerTag::UnreadBlob => (Found::Unread(ObjectType::Blob), rest),
-        AnswerTag::UnreadTyped | AnswerTag::WholeTyped => return Err(Fault::BadAnswers),
+        AnswerTag::UnreadTyped => {
+            let (kind, remaining) = read_object_type(rest)?;
+
+            (Found::Unread(kind), remaining)
+        }
+        AnswerTag::WholeTyped => {
+            let (kind, remaining) = read_object_type(rest)?;
+
+            (Found::Whole(kind), remaining)
+        }
         AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
         AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
         AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
@@ -495,7 +525,7 @@ mod tests {
     }
 
     fn open() -> HandleState<Reach> {
-        HandleState::Open(Reach::new(&[B], Scope::History, Limits { max_bytes: 1 << 20 }).unwrap())
+        HandleState::Open(Reach::history(&[B], Limits { max_bytes: 1 << 20 }).unwrap())
     }
 
     #[test]
@@ -536,7 +566,7 @@ mod tests {
             body(B, b'r', b"100644 x"),
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, parse_answer)
+        let read: Vec<_> = Answers::new(&packed, answer_accepts)
             .map(|answer| {
                 answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
             })
@@ -561,6 +591,8 @@ mod tests {
         let cases = [
             [good.clone(), hex(B)].concat(),
             [good.clone(), hex(B), vec![b'x']].concat(),
+            [good.clone(), hex(B), vec![b'u', b'b']].concat(),
+            [good.clone(), hex(B), vec![b'w', b'c']].concat(),
             [good.clone(), body(B, b'c', b"abc")[..50].to_vec()].concat(),
             [
                 good.clone(),
@@ -573,8 +605,7 @@ mod tests {
         ];
 
         for packed in cases {
-            let mut reach =
-                Reach::new(&[B], Scope::History, Limits { max_bytes: 1 << 20 }).unwrap();
+            let mut reach = Reach::history(&[B], Limits { max_bytes: 1 << 20 }).unwrap();
             let reach = &mut reach;
 
             reach.tips(&[A]).unwrap();

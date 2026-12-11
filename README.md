@@ -2,7 +2,7 @@
 
 A file store with history that lives in one SQLite database. An agent writes files, commits them, reads any earlier version, sees the log and what changed, moves back to an old commit, and forks the whole store by forking its database. Everything is kept in git's formats, so any git client can clone it and push to it, but nothing needs git to use it.
 
-On [RivetKit](https://rivet.dev) the database is an actor's own: a workspace per actor, forked with the actor, asleep when idle.
+On [RivetKit](https://rivet.dev) the database is an actor's own: a workspace per actor ([`grove-rivet`](packages/rivet/src/workspace.ts)'s `workspace` actor, keyed by the workspace's name), forked with the actor, asleep when idle.
 
 ```sh
 pnpm install && scripts/build-addon.sh && pnpm --dir demo/workspace start    # then open http://127.0.0.1:8790
@@ -58,6 +58,7 @@ On an Apple M4 Pro shared with other work, with a project of 10,000 files (79 Mi
 Here grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
 Forking express took the server 146 ms on 2026-11-22; with 8 forks at once a fork's whole call took 239 ms at the median on 2026-11-23 ([earlier runs](docs/benchmarks.md#earlier-runs)).
 
+- [`grove-git`](packages/git/src/index.ts) serves git's smart HTTP (clone, fetch, push) over the store.
 - [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
 - [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
 

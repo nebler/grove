@@ -13,7 +13,7 @@ const oidOf = async (repo: Repository, dir: string, name: string) => (await repo
 async function based(changes: Record<string, string>) {
   const sql = memorySql();
   const repo = await newRepo(sql);
-  const base = await repo.commit({ changes, message: "base" });
+  const base = await repo.commit({ expect: "any", changes, message: "base" });
 
   return { sql, repo, base };
 }
@@ -26,7 +26,7 @@ function idsIn(json: string): string[] {
   return ids.map(String).toSorted();
 }
 
-const refusal = (sql: Sql, changes: Record<string, string>) => new Repository(sql).commit({ changes, message: "on a broken graph" }).then(() => "landed", (e: Error) => e.message);
+const refusal = (sql: Sql, changes: Record<string, string>) => new Repository(sql).commit({ expect: "any", changes, message: "on a broken graph" }).then(() => "landed", (e: Error) => e.message);
 
 describe("a commit's check", () => {
   it("reads back none of the objects the commit wrote: it looks up its parent and the entries it inherits, in one statement", async () => {
@@ -47,7 +47,7 @@ describe("a commit's check", () => {
       transaction: (fn) => s.transaction((tx) => fn(ids(tx))),
     });
 
-    await new Repository(ids(watched)).commit({ changes: { "d/y": "3" }, message: "one more" });
+    await new Repository(ids(watched)).commit({ expect: "any", changes: { "d/y": "3" }, message: "one more" });
 
     assert.deepEqual(lookedUp, [[base.commit, await oidOf(repo, "", "a"), await oidOf(repo, "d", "x")].toSorted()]);
   });
@@ -117,7 +117,7 @@ describe("a commit's check", () => {
     const nameOf = (q: string) => Object.entries(STATEMENTS).flatMap(([name, d]) => (runs(q, d.text) ? [name] : [])).join(" or ");
     const ran: string[] = [];
 
-    await new Repository(spied(sql, (q) => void ran.push(nameOf(q)))).commit({ changes: { "d/y": "3" }, message: "one more" });
+    await new Repository(spied(sql, (q) => void ran.push(nameOf(q)))).commit({ expect: "any", changes: { "d/y": "3" }, message: "one more" });
 
     assert.deepEqual(ran, ["writable", "refByName", "commitPrefix", "candidates", "candidates", "storedAlready", "quarantineNew", "putObjects", "checkCandidates", "putParents", "forgetQuarantine or publishIds", "setRef"]);
   });
@@ -137,7 +137,7 @@ describe("a commit's check of an object the store already held under an id the c
     }
   };
 
-  const first = (sql: Sql) => new Repository(sql).commit({ changes: { f: "hello" }, message: "first" }).then(() => "landed", (e: Error) => e.message);
+  const first = (sql: Sql) => new Repository(sql).commit({ expect: "any", changes: { f: "hello" }, message: "first" }).then(() => "landed", (e: Error) => e.message);
 
   it("refuses the commit when the loose row under its blob's id is of another type, and no branch moves", async () => {
     const sql = memorySql();

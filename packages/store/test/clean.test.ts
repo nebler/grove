@@ -7,7 +7,7 @@ import type { Hooks, Log } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { LimitError } from "../src/errors.js";
-import { clonesWhole, dbOf, fetchInto, meterOf, push } from "./repos.js";
+import { dbOf, fetchInto, meterOf, push } from "./repos.js";
 import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -55,19 +55,6 @@ function history(git: Git, commits: number, from = 0) {
     git.write(`dir${i % 3}/f${i}.txt`, `${i}\n`);
     git.commit(`c${i}`);
   }
-}
-
-async function storedBodies(sql: Sql): Promise<Buffer> {
-  const packs = await sql.execute<{ id: number }>("SELECT id FROM packs WHERE state = 'live' ORDER BY id");
-  const bodies: Buffer[] = [];
-
-  for (const p of packs) {
-    const chunks = await sql.execute<{ hex: string }>("SELECT hex(z) AS hex FROM pack_chunks WHERE pack = ? ORDER BY seq", p.id);
-
-    bodies.push(Buffer.concat(chunks.map((c) => Buffer.from(c.hex, "hex"))).subarray(12, -20));
-  }
-
-  return Buffer.concat(bodies);
 }
 
 function killable() {
@@ -134,34 +121,6 @@ function deltaBases(pack: Buffer, ids: string[]): (string | undefined)[] {
 }
 
 describe("a clean clone: the stored packs as they are", () => {
-  it("a clone of what two pushes stored is their packs' entries byte for byte under a new header, and git clones it over HTTP whole", async () => {
-    const git = new Git();
-    const w = await watched();
-
-    try {
-      history(git, 6);
-
-      const first = git.run("rev-parse", "HEAD");
-
-      assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-      history(git, 4, 6);
-
-      const tip = git.run("rev-parse", "HEAD");
-      const thin = git.pack([tip, `^${first}`], "--thin", "--delta-base-offset");
-
-      assert.equal((await w.repo.receive(thin, [{ name: "refs/heads/main", expect: first, to: tip }])).unpack, "ok");
-
-      const { objects, pack } = await fetchInto(w.repo, [tip]);
-
-      assert.deepEqual({ path: w.paths.at(-1), objects, count: pack.readUInt32BE(8), body: pack.subarray(12, -20).equals(await storedBodies(w.sql)) },
-        { path: "stored", objects: reach(git, tip), count: reach(git, tip), body: true });
-      await clonesWhole(w.repo, tip);
-      assert.equal(w.paths.at(-1), "stored");
-    } finally {
-      git.remove();
-    }
-  });
-
   it("a file-API commit keeps the repository clean: its three loose objects follow the packs", async () => {
     const git = new Git();
     const w = await watched();
@@ -169,7 +128,7 @@ describe("a clean clone: the stored packs as they are", () => {
     try {
       history(git, 5);
       assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-      await w.repo.commit({ changes: { "new.txt": "new\n" }, message: "by the file API" });
+      await w.repo.commit({ expect: "any", changes: { "new.txt": "new\n" }, message: "by the file API" });
 
       const n = reach(git, "main") + 3;
 
@@ -237,7 +196,7 @@ describe("a clean clone: the stored packs as they are", () => {
     {
       what: "a file-API commit the check refuses",
       tips: (git) => [git.run("rev-parse", "main"), git.run("rev-parse", "side")],
-      event: (w) => assert.rejects(w.repo.commit({ changes: { ".gitmodules": BAD_MODULES }, message: "bad" })),
+      event: (w) => assert.rejects(w.repo.commit({ expect: "any", changes: { ".gitmodules": BAD_MODULES }, message: "bad" })),
     },
   ];
 
@@ -294,7 +253,7 @@ describe("a clean clone: the stored packs as they are", () => {
     try {
       history(git, 5);
       assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-      await w.repo.commit({ changes: { "before.txt": "before\n" }, message: "before the clone" });
+      await w.repo.commit({ expect: "any", changes: { "before.txt": "before\n" }, message: "before the clone" });
 
       const refs = await w.repo.refs();
       const stream = await w.repo.send([...refs.values()], [], { ofs: true, thin: false });
@@ -302,7 +261,7 @@ describe("a clean clone: the stored packs as they are", () => {
 
       for await (const c of stream.chunks) {
         if (!parts.length) {
-          await w.repo.commit({ changes: { "during.txt": "during\n" }, message: "during the clone" });
+          await w.repo.commit({ expect: "any", changes: { "during.txt": "during\n" }, message: "during the clone" });
           git.run("checkout", "-q", "-b", "other");
           git.write("other.txt", "other\n");
           assert.equal((await w.repo.receive(git.pack([git.commit("other"), "^main"], "--delta-base-offset"), [{ name: "refs/heads/other", expect: null, to: git.run("rev-parse", "other") }])).unpack, "ok");

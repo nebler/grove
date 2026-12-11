@@ -6,7 +6,7 @@ import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { OID_HEX_BYTES, ZERO, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
-import { markGcNeeded, settleClean } from "./storage.js";
+import { HEADS, markGcNeeded, settleClean } from "./storage.js";
 
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
@@ -52,7 +52,7 @@ async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: Pus
     if (clash !== null) return { ok: false, reason: `conflicts with ${clash}` };
   }
 
-  return graph.check(storeOf(tx, pushed, unpublished), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
+  return graph.check(storeOf(tx, pushed, unpublished), { oid: m.to, type: m.name.startsWith(HEADS) ? "commit" : null }, current);
 }
 
 export interface Observed {
@@ -60,20 +60,35 @@ export interface Observed {
   current: string | null;
 }
 
-export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks, readInThisTransaction: ReadonlyMap<string, string | null> = new Map()): Promise<RefResult[]> {
-  return (await observedMoves(tx, moves, pushed, newChecks, readInThisTransaction)).map((o) => o.result);
+export type MoveCheck = { make: NewChecks } | { lent: Checks };
+
+export interface MoveOptions {
+  pushed?: PushedObjects | undefined;
+  check?: MoveCheck;
+  readInThisTransaction?: ReadonlyMap<string, string | null>;
 }
 
-export async function observedMoves(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks, readInThisTransaction: ReadonlyMap<string, string | null> = new Map()): Promise<Observed[]> {
+function withCheck(check: MoveCheck, use: (graph: Checks) => Promise<void>): Promise<void> {
+  if ("lent" in check) return use(check.lent);
+
+  const graph = check.make();
+
+  return withHandle(() => graph.close(), () => use(graph));
+}
+
+export async function moveRefs(tx: Tx, moves: RefMove[], options: MoveOptions = {}): Promise<RefResult[]> {
+  return (await observedMoves(tx, moves, options)).map((o) => o.result);
+}
+
+export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = { make: checks }, readInThisTransaction }: MoveOptions = {}): Promise<Observed[]> {
   const results = new Map<RefMove, Observed>();
-  const graph = newChecks();
   const checked: string[] = [];
   const unpublished = new Map<string, number>();
   let orphans = false;
 
-  await withHandle(() => graph.close(), async () => {
+  await withCheck(check, async (graph) => {
     for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
-      const known = readInThisTransaction.get(m.name);
+      const known = readInThisTransaction?.get(m.name);
       const current = known === undefined ? await tx.ref(m.name) : known;
       const r = await checkMove(tx, m, current, pushed, graph, unpublished);
 

@@ -5,7 +5,7 @@ import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, isOid, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
 import { chunks } from "./sql.js";
-import { fullRef } from "./storage.js";
+import { HEADS, fullRef, readHead } from "./storage.js";
 
 export type PathKey = string;
 
@@ -75,13 +75,13 @@ export async function peel(d: Db, oid: string): Promise<string | null> {
 }
 
 async function namedRef(d: Db, ref: string, withCommit: boolean) {
-  const name = ref === "HEAD" ? fullRef((await d.meta("defaultBranch")) ?? "main") : ref;
+  const name = ref === "HEAD" ? (await readHead(d)).ref : ref;
 
   return d.namedReadRef(fullRef(name), name, withCommit);
 }
 
 async function refTarget(d: Db, name: string, oid: string): Promise<string> {
-  return name.startsWith("refs/heads/") ? oid : ((await peel(d, oid)) ?? oid);
+  return name.startsWith(HEADS) ? oid : ((await peel(d, oid)) ?? oid);
 }
 
 export async function resolve(d: Db, ref: string): Promise<string | null> {

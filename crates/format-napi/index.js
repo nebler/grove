@@ -141,6 +141,10 @@ export class CheckWalk extends addon.CheckWalk {
     return super.answer(unsharedInBounds(answers));
   }
 
+  offer(bodies) {
+    return super.offer(unsharedInBounds(bodies));
+  }
+
   kept(id, kind, problem) {
     return super.kept(unsharedInBounds(id), kind, unsharedInBounds(problem));
   }

@@ -58,7 +58,7 @@ it("bulk reads batch sibling trees and keep each operation's file order", async 
     if (q.includes("o.type <> 'blob'") && rows.every((r) => r.type === "tree")) treeBatches.push(rows.length);
   }));
 
-  await repo.commit({ changes: { "a/x": "one", "b/x": "two", "c/x": "three", "z": "four" }, message: "files" });
+  await repo.commit({ expect: "any", changes: { "a/x": "one", "b/x": "two", "c/x": "three", "z": "four" }, message: "files" });
 
   treeBatches.length = 0;
 
@@ -77,7 +77,7 @@ describe("readMany", () => {
   it("reads each path as read does, in the order asked: a missing path, a directory and a path below a file are null", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: CHANGES, message: "m" });
+    await repo.commit({ expect: "any", changes: CHANGES, message: "m" });
 
     const paths = ["src/deep/b.ts", "README.md", "missing", "src", "README.md/x", "bin/link", "src//a.ts"];
 
@@ -86,7 +86,7 @@ describe("readMany", () => {
 
   it("reads every path at the one commit the ref named when it began, though a commit lands while it reads", async () => {
     const sql = memorySql();
-    const first = await (await newRepo(sql)).commit({ changes: { "a.txt": "a1\n", "b.txt": "b1\n" }, message: "one" });
+    const first = await (await newRepo(sql)).commit({ expect: "any", changes: { "a.txt": "a1\n", "b.txt": "b1\n" }, message: "one" });
     const blobOfB = (await (await newRepo(sql)).stat(first.commit, "b.txt"))?.oid ?? "";
     const paused = gated(sql, (_, params) => params.some((p: SqlValue) => String(p).includes(blobOfB)));
     const repo = new Repository(paused.sql, { limits: LIMITS });
@@ -105,7 +105,7 @@ describe("readMany", () => {
     const repo = await newRepo(sql);
     const names = Array.from({ length: 50 }, (_, i) => `a/b/c/d/f${i}`);
 
-    await repo.commit({ changes: Object.fromEntries(names.map((n) => [n, `${n}\n`])), message: "m" });
+    await repo.commit({ expect: "any", changes: Object.fromEntries(names.map((n) => [n, `${n}\n`])), message: "m" });
 
     const trees = await Promise.all(["a", "a/b", "a/b/c", "a/b/c/d"].map(async (p) => (await repo.stat("main", p))?.oid ?? ""));
     const reads = new Map<string, number>();
@@ -131,7 +131,7 @@ describe("readMany", () => {
     const big = (n: number) => Buffer.alloc(30 << 20, n);
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: { x: big(1), y: big(2), z: big(3) }, message: "big" });
+    await repo.commit({ expect: "any", changes: { x: big(1), y: big(2), z: big(3) }, message: "big" });
 
     const one = await repo.readMany("main", ["x"]);
 
@@ -142,7 +142,7 @@ describe("readMany", () => {
   it("reads the paths as the array held them when it was called: a path of 4,097 bytes appended after is neither read nor refused", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { a: "a\n" }, message: "m" });
+    await repo.commit({ expect: "any", changes: { a: "a\n" }, message: "m" });
 
     const paths = ["a"];
     const reading = repo.readMany("main", paths);
@@ -156,7 +156,7 @@ describe("readMany", () => {
     const repo = await newRepo();
     const deep = Array.from({ length: 2048 }, () => "a").join("/");
 
-    await repo.commit({ changes: { a: "a\n" }, message: "m" });
+    await repo.commit({ expect: "any", changes: { a: "a\n" }, message: "m" });
 
     await assert.rejects(repo.readMany("main", Array.from({ length: 128 }, () => deep)), (e: Error) => e instanceof LimitError && e.message === "over 262144 pkt-lines, refs, tree entries or commits");
     assert.deepEqual((await repo.readMany("main", Array.from({ length: 127 }, () => deep))).length, 127);
@@ -165,7 +165,7 @@ describe("readMany", () => {
   it("charges each path's bytes: 16,385 paths of 4,096 bytes are over its 64 MiB", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { a: "a\n" }, message: "m" });
+    await repo.commit({ expect: "any", changes: { a: "a\n" }, message: "m" });
 
     await assert.rejects(repo.readMany("main", Array.from({ length: 16_385 }, () => "x".repeat(4096))), (e: Error) => e instanceof LimitError && e.message === "the request inflates to over 64 MiB");
   });
@@ -173,7 +173,7 @@ describe("readMany", () => {
   it("returns independently editable bytes even for two paths to the same loose blob", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { a: Uint8Array.of(0, 128, 255), b: Uint8Array.of(0, 128, 255) }, message: "binary" });
+    await repo.commit({ expect: "any", changes: { a: Uint8Array.of(0, 128, 255), b: Uint8Array.of(0, 128, 255) }, message: "binary" });
 
     const [a, b] = await repo.readMany("main", ["a", "b"]);
 
@@ -227,7 +227,7 @@ describe("exportFiles", () => {
   it("yields paths relative to the directory's canonical spelling: a leading, doubled or trailing slash names the same directory and no path starts with one", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: CHANGES, message: "m" });
+    await repo.commit({ expect: "any", changes: CHANGES, message: "m" });
 
     const expected = [["src/a.ts", "100644", "a\n"], ["src/deep/b.ts", "100644", "b\n"]];
 
@@ -252,7 +252,7 @@ describe("exportFiles", () => {
     const repo = new Repository(memorySql(), { limits: LIMITS });
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: { x: Buffer.alloc(30 << 20, 1), y: Buffer.alloc(30 << 20, 2), z: Buffer.alloc(30 << 20, 3) }, message: "big" });
+    await repo.commit({ expect: "any", changes: { x: Buffer.alloc(30 << 20, 1), y: Buffer.alloc(30 << 20, 2), z: Buffer.alloc(30 << 20, 3) }, message: "big" });
 
     const sizes: [string, number][] = [];
 
@@ -266,7 +266,7 @@ describe("exportFiles", () => {
       const repo = new Repository(memorySql(), { limits: LIMITS, streamIdleMs });
 
       await repo.init({ defaultBranch: "main" });
-      await repo.commit({ changes: CHANGES, message: "m" });
+      await repo.commit({ expect: "any", changes: CHANGES, message: "m" });
 
       return repo;
     };
@@ -302,7 +302,7 @@ describe("exportFiles", () => {
 
   it("exports the commit its ref named when it opened, and returns that commit's id: a commit that lands before the first read is not exported", async () => {
     const repo = await newRepo();
-    const first = await repo.commit({ changes: { a: "1\n" }, message: "one" });
+    const first = await repo.commit({ expect: "any", changes: { a: "1\n" }, message: "one" });
     const opened = await repo.exportFiles("main");
 
     await repo.commit({ expect: first.commit, changes: { a: "2\n" }, message: "two" });
@@ -312,7 +312,7 @@ describe("exportFiles", () => {
 
   it("closed while its read of a file is paused frees its share within the idle limit, so a gc runs, and the paused read ends with nothing", async () => {
     const sql = memorySql();
-    const { commit } = await (await newRepo(sql)).commit({ changes: { a: "a\n" }, message: "m" });
+    const { commit } = await (await newRepo(sql)).commit({ expect: "any", changes: { a: "a\n" }, message: "m" });
     const blob = (await (await newRepo(sql)).stat(commit, "a"))?.oid ?? "";
     const paused = gated(sql, (_, params) => params.some((p: SqlValue) => String(p).includes(blob)));
     const repo = new Repository(paused.sql, { limits: LIMITS, streamIdleMs: 50 });

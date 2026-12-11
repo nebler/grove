@@ -16,7 +16,6 @@ export const WALK_BYTES = 64 << 20;
 export const SELECT_BYTES = 256 << 20;
 export const GC_WALK_BYTES = 256 << 20;
 export const GC_PLAN_BYTES = 256 << 20;
-export const PUSHED_BODY_BYTES = 64 << 20;
 export const FIRST_ANSWER_BUFFER_BYTES = 64 << 10;
 export const SINGLE_BODY_BUFFER_BYTES = 64 << 20;
 
@@ -67,6 +66,7 @@ export const CHAIN_ROWS_PER_ENTRY = 16;
 export const CHAIN_ROW_BYTES = 256;
 export const SEND_WINDOW_OBJECTS = 1 << 16;
 export const STREAM_READ_CHUNKS = 4;
+export const STREAM_CACHE_BYTES = 4 << 20;
 export const LOCATED_INSERT_ROWS = 2000;
 export const LOCATED_PAGE_ROWS = 2000;
 export const INLINE_OBJECT_BYTES = Math.floor(RUN_BYTES / READ_BATCH_IDS);
@@ -97,12 +97,5 @@ export const MAX_REF_NAME_BYTES = 4096;
 
 export const NEGOTIATION_BYTES = 8 << 20;
 export const MAX_HAVE_IDS = 256;
-export const MAX_PKT_LINE_PAYLOAD_BYTES = 65516;
-export const MAX_PKT_LINE_BYTES = 65520;
-export const PREFIX_FIRST_BYTES = 4 << 10;
-export const SIDEBAND_BATCH_BYTES = 1 << 20;
-export const STATUS_REASON_CHARS = 4096;
-export const UPLOAD_ERROR_CHARS = 1000;
 
-export const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
 export const NO_LIMIT_OBJECTS = 2 ** 32 - 1;

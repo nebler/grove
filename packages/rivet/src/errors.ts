@@ -1,11 +1,12 @@
 import { ConflictError, ReadOnlyError } from "grove-store";
 import { toArtifactsError } from "grove-artifacts";
 import { UserError } from "rivetkit";
+import { conflictUserError } from "./app.js";
 
 function userError(e: Error): UserError {
   if (e instanceof UserError) return e;
 
-  if (e instanceof ConflictError) return new UserError(e.message, { code: "conflict", metadata: { current: e.current } });
+  if (e instanceof ConflictError) return conflictUserError(e);
 
   if (e instanceof ReadOnlyError) return new UserError(e.message, { code: "read_only" });
 

@@ -32,6 +32,8 @@ export class NotFoundError extends Error {}
 
 export class InputError extends Error {}
 
+export class BodyTimeoutError extends Error {}
+
 export class MissingObject extends Error {}
 
 export class AddonLoadError extends Error {}
