@@ -1874,6 +1874,35 @@ fn a_selection_refused_memory_at_any_allocation_is_out_of_memory() {
 }
 
 #[test]
+fn planning_releases_selection_storage_before_reserving_the_plan() {
+    let (f, first, last) = fetched();
+
+    for common in [&[][..], &[first][..]] {
+        let (select, before) = counting(|| {
+            let mut select = Select::new(
+                &[last],
+                common,
+                true,
+                WalkLimits {
+                    max_bytes: usize::MAX,
+                },
+            )
+            .unwrap();
+            drive_select(&mut select, &f).unwrap();
+            select
+        });
+        let held = before.allocated - before.freed;
+        let (plan, transition) = counting(|| select.plan(true).unwrap());
+        let after = held + transition.allocated - transition.freed;
+
+        assert_eq!(
+            (held + transition.peak, plan.bytes()),
+            (held.max(after), after)
+        );
+    }
+}
+
+#[test]
 fn a_plan_refused_memory_at_any_allocation_is_out_of_memory() {
     let (f, first, last) = fetched();
 

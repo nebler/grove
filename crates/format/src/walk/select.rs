@@ -51,6 +51,7 @@ enum Phase {
     Broken,
 }
 
+#[derive(Default)]
 struct History {
     commits: Vec<CommitRecord>,
     parents: Vec<Rank>,
@@ -62,15 +63,8 @@ struct History {
     stack: Vec<Rank>,
     absent: Vec<Rank>,
     parent_ids: Vec<ObjectId>,
-    any_had: bool,
-    wants: WantsWalk,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WantsWalk {
-    Going,
-    EndedSending { oldest_sent: u64 },
-    EndedSendingNoCommit,
+    expand: bool,
+    oldest_sent: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +138,10 @@ impl Select {
             phase: Phase::Round,
             include_tag,
             graph: Graph::new(limits),
-            history: History::new(),
+            history: History {
+                expand: common.is_empty(),
+                ..History::default()
+            },
             level: Vec::new(),
             handed: 0,
             unanswered: 0,
@@ -256,7 +253,7 @@ impl Select {
             work,
         } = graph.into_plan_parts();
 
-        for (place, &f) in places.iter_mut().zip(&flags) {
+        for (place, f) in places.iter_mut().zip(flags) {
             *place = if f.has(KNOWN) {
                 SendPlace::ClientHas
             } else {
@@ -417,46 +414,31 @@ impl Select {
         g.once(&h.want_next, HAD | MET_BY_WANTS, &mut h.want_round)?;
         h.want_next.clear();
 
-        if h.want_round.is_empty() && h.wants == WantsWalk::Going {
-            h.wants = match h.oldest_sent(g)? {
-                Some(oldest_sent) => WantsWalk::EndedSending { oldest_sent },
-                None => WantsWalk::EndedSendingNoCommit,
-            };
-        }
-
-        h.have_round.clear();
-
-        match h.wants {
-            WantsWalk::Going | WantsWalk::EndedSending { .. } => {
-                std::mem::swap(&mut h.have_round, &mut h.have_next);
+        if h.want_round.is_empty() {
+            if h.have_next.is_empty() {
+                return self.end_history();
             }
-            WantsWalk::EndedSendingNoCommit => {}
+            if h.oldest_sent.is_none() {
+                let Some(cutoff) = h.oldest_sent_time(g)? else {
+                    return self.end_history();
+                };
+                h.oldest_sent = Some(cutoff);
+            }
         }
 
+        std::mem::swap(&mut h.have_round, &mut h.have_next);
         h.have_next.clear();
-
-        if h.want_round.is_empty() && h.have_round.is_empty() {
-            return self.end_history();
-        }
-
         self.level.clear();
 
         for &r in h.have_round.iter().chain(&h.want_round) {
-            if !g.flags(r)?.has_any(COMMIT_READ | LISTED) {
-                g.set(r, LISTED)?;
+            if !g.flags(r)?.has(COMMIT_READ) {
                 g.budget().reserve(&mut self.level, 1)?;
                 self.level.push(g.id(r)?);
             }
         }
 
-        for &r in h.have_round.iter().chain(&h.want_round) {
-            g.unset(r, LISTED)?;
-        }
-
-        let no_common_commit_yet = !h.any_had;
-
         self.next.clear();
-        self.phase = if no_common_commit_yet && !self.level.is_empty() {
+        self.phase = if h.expand && !self.level.is_empty() {
             Phase::Expand { asked: false }
         } else {
             Phase::Round
@@ -473,7 +455,7 @@ impl Select {
         let (g, h) = (&mut self.graph, &mut self.history);
 
         g.count(h.met.len())?;
-        std::mem::replace(h, History::new()).free(g.budget())?;
+        std::mem::take(h).free(g.budget())?;
         g.forget_ids()?;
         self.phase = Phase::Border;
 
@@ -1004,23 +986,6 @@ impl TreePaths {
 }
 
 impl History {
-    fn new() -> Self {
-        Self {
-            commits: Vec::new(),
-            parents: Vec::new(),
-            want_next: Vec::new(),
-            have_next: Vec::new(),
-            want_round: Vec::new(),
-            have_round: Vec::new(),
-            met: Vec::new(),
-            stack: Vec::new(),
-            absent: Vec::new(),
-            parent_ids: Vec::new(),
-            any_had: false,
-            wants: WantsWalk::Going,
-        }
-    }
-
     fn free(self, budget: &mut Budget) -> Result<(), WalkError> {
         budget.free(self.commits)?;
         budget.free(self.parent_ids)?;
@@ -1062,7 +1027,7 @@ impl History {
     }
 
     fn haves_all_older_than_what_is_sent(&self, g: &Graph) -> Result<bool, WalkError> {
-        let WantsWalk::EndedSending { oldest_sent } = self.wants else {
+        let Some(oldest_sent) = self.oldest_sent else {
             return Ok(false);
         };
 
@@ -1151,7 +1116,6 @@ impl History {
             }
 
             g.set(c, HAD)?;
-            self.any_had = true;
 
             if !flags.has(COMMIT_READ) {
                 g.budget().reserve(&mut self.have_next, 1)?;
@@ -1168,7 +1132,7 @@ impl History {
         Ok(())
     }
 
-    fn oldest_sent(&self, g: &mut Graph) -> Result<Option<u64>, WalkError> {
+    fn oldest_sent_time(&self, g: &mut Graph) -> Result<Option<u64>, WalkError> {
         let mut oldest: Option<u64> = None;
 
         for &o in &self.met {
