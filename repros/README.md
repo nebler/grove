@@ -622,6 +622,8 @@ scripts/build-addon.sh --release
 repros/11-native-http-clones.sh /path/to/workerd.git
 ```
 
+For the [five-round run](../docs/perf.md#five-rounds-with-the-rivetkit-response-pump-2026-12-12)
+at `a83f33d`, use `repros/11-native-http-clones.sh /path/to/workerd.git 5`.
 The [runner](11-native-http-clones.sh) checks both RivetKit hashes and uses a temporary copy
 of the install. It pushes `main` once to a local engine on loopback. Set `RIVET_RUN_ENGINE_PORT`
 if port 39587 is busy. Allow disk space for the dependencies, engine data and four bare clones.

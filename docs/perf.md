@@ -9,6 +9,35 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Five rounds with the RivetKit response pump (2026-12-12)
+
+With grove's buffer reuse switched off, the [candidate patch](../repros/11-native-http.patch)
+reduced the median peak of ArrayBuffers by 76.2% and process RSS by 42.7%. With reuse on,
+the RSS medians differed by 1.3 MiB and the ranges overlapped. Keep reuse enabled in grove.
+
+Each cell gives the median of five runs and the full range in parentheses. Memory is in MiB
+and covers grove's process. Each run cloned workerd four times concurrently.
+
+| RivetKit 3.1.1 | Buffer reuse | Peak ArrayBuffers | Peak RSS | Four clones, ms |
+|---|---|---:|---:|---:|
+| Original | Off | 309.9 (306.0–313.0) | 578.7 (571.0–584.4) | 16,344 (16,222–16,889) |
+| Patched | Off | 73.8 (65.0–78.8) | 331.9 (323.7–335.4) | 15,838 (15,702–16,215) |
+| Original | On | 79.8 (74.3–84.9) | 333.2 (329.4–351.3) | 16,004 (15,875–16,182) |
+| Patched | On | 74.0 (66.8–79.4) | 331.9 (328.7–343.2) | 15,992 (15,686–16,126) |
+
+The [raw readings](response-pump-2026-12-12.json) preserve trial order, starting and peak
+memory in bytes, elapsed milliseconds, pump calls, both Git revisions, tool versions and file
+hashes. The host was a four-vCPU Linux arm64 machine with Node 24.22.0 and Git 2.53.0.
+The first round used the table order. Each subsequent round reversed the previous order.
+The timing covers cloning only. This experiment measured memory on one host.
+
+To repeat it, use grove `a83f33d30db9f63e910f37f44d23b4a2c9cc9dd1` and the
+[same workerd revision and setup](../repros/README.md#repeat-the-four-clone-experiment)
+as the earlier run. After building the release addon, run
+`repros/11-native-http-clones.sh /path/to/workerd.git 5`. The [method below](#four-workerd-clones-through-the-rivetkit-response-pump-2026-12-11)
+is unchanged apart from the number of rounds. All 20 runs made exactly 12 pump calls each.
+All 80 clones used the stored pack, matched the source tip and passed `git fsck --full --strict`.
+
 ## Four workerd clones through the RivetKit response pump (2026-12-11)
 
 [Rerun the eight measurements](../repros/README.md#repeat-the-four-clone-experiment) with
