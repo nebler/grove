@@ -1217,9 +1217,10 @@ ref as a file; a tree entry's name of at most 4,096 (`max_tree_entry_len`); a `.
 line under 2,048 bytes and a file of at most 100 MiB (`ATTR_MAX_LINE_LENGTH`,
 `ATTR_MAX_FILE_SIZE`); a delta of at least 4 bytes (`DELTA_SIZE_MIN`); a sent delta chain of at
 most 50 (`pack.depth`); and a tag chain of 100. A pack entry's header may take 9 bytes, the most
-git's object reader (`unpack_object_header_buffer`) reads back, though `index-pack` takes more;
-an ofs-delta's distance 8, which already reach past 2^49; a delta's size 10, so that its two
-sizes fit the 20 bytes `get_size_from_delta` reads.
+git's object reader (`unpack_object_header_buffer`) reads back. For headers padded to 10 or 12
+bytes, Git 2.53.0 builds the index but `cat-file` fails. Git 2.56.1 refuses them in `index-pack`
+(`pack_read.rs`). An ofs-delta's distance may take 8 bytes, which already reach past 2^49.
+A delta's size may take 10 bytes so that its two sizes fit the 20 bytes `get_size_from_delta` reads.
 
 What a pusher names cannot choose the core's cost: maps keyed by an id are `BTreeMap`s or the
 walks' `IdMap`, never a `HashMap`, so lookups stay logarithmic whatever the ids. A walk's records
