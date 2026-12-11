@@ -308,3 +308,151 @@ impl Store {
         Ok(asked)
     }
 }
+
+const CASES: &[u8] = include_bytes!("../select-vectors.bin");
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> u8 {
+        let (&b, rest) = self.0.split_first().unwrap();
+
+        self.0 = rest;
+        b
+    }
+
+    fn count(&mut self) -> usize {
+        let (n, rest) = self.0.split_at(4);
+
+        self.0 = rest;
+        u32::from_le_bytes(n.try_into().unwrap()) as usize
+    }
+
+    fn bytes(&mut self) -> &'a [u8] {
+        let n = self.count();
+        let (b, rest) = self.0.split_at(n);
+
+        self.0 = rest;
+        b
+    }
+
+    fn id(&mut self) -> ObjectId {
+        ObjectId::from_hex(self.bytes()).unwrap()
+    }
+
+    fn maybe_id(&mut self) -> Option<ObjectId> {
+        let hex = self.bytes();
+
+        (!hex.is_empty()).then(|| ObjectId::from_hex(hex).unwrap())
+    }
+
+    fn ids(&mut self) -> Vec<ObjectId> {
+        (0..self.count()).map(|_| self.id()).collect()
+    }
+}
+
+pub(crate) struct Case {
+    pub(crate) what: String,
+    pub(crate) store: Store,
+    pub(crate) wants: Vec<ObjectId>,
+    pub(crate) common: Vec<ObjectId>,
+    pub(crate) include_tag: bool,
+    pub(crate) thin: bool,
+    pub(crate) expected: Expected,
+}
+
+pub(crate) enum Expected {
+    Git {
+        sparse: BTreeSet<ObjectId>,
+        haves: BTreeSet<ObjectId>,
+    },
+    Recorded {
+        selected: Vec<ObjectId>,
+        known: Vec<ObjectId>,
+        plan: Vec<Entry>,
+        deltas: usize,
+        lookups: Vec<(u8, Vec<ObjectId>)>,
+    },
+}
+
+pub(crate) fn vector_cases() -> Vec<Case> {
+    let mut r = Reader(CASES);
+    let mut cases = Vec::new();
+
+    while !r.0.is_empty() {
+        let what = String::from_utf8(r.bytes().to_vec()).unwrap();
+        let mut store = Store {
+            by_id: true,
+            ..Store::default()
+        };
+
+        for _ in 0..r.count() {
+            let kind = [
+                ObjectType::Commit,
+                ObjectType::Tree,
+                ObjectType::Blob,
+                ObjectType::Tag,
+            ][r.byte() as usize];
+
+            store.put(kind, r.bytes().to_vec());
+        }
+
+        store.tag_refs = r.ids();
+
+        for _ in 0..r.count() {
+            let (id, base) = (r.id(), r.id());
+
+            store.bases.insert(id, base);
+        }
+
+        let wants = r.ids();
+        let common = r.ids();
+        let (include_tag, thin) = (r.byte() == 1, r.byte() == 1);
+        let expected = match r.byte() {
+            0 => {
+                let selected = r.ids();
+                let known = r.ids();
+                let mut plan: Vec<_> = (0..r.count())
+                    .map(|_| Entry {
+                        id: r.id(),
+                        base: r.maybe_id(),
+                        is_base: false,
+                    })
+                    .collect();
+                let bases: BTreeSet<_> = plan.iter().filter_map(|entry| entry.base).collect();
+
+                for entry in &mut plan {
+                    entry.is_base = bases.contains(&entry.id);
+                }
+
+                let deltas = r.count();
+                let lookups = (0..r.count()).map(|_| (r.byte(), r.ids())).collect();
+
+                Expected::Recorded {
+                    selected,
+                    known,
+                    plan,
+                    deltas,
+                    lookups,
+                }
+            }
+            1 => Expected::Git {
+                sparse: r.ids().into_iter().collect(),
+                haves: r.ids().into_iter().collect(),
+            },
+            other => panic!("unknown vector format {other}"),
+        };
+
+        cases.push(Case {
+            what,
+            store,
+            wants,
+            common,
+            include_tag,
+            thin,
+            expected,
+        });
+    }
+
+    cases
+}

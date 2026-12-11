@@ -90,6 +90,9 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     writeFileSync(join(dir, "bin", "curl"), `#!/bin/sh\nfor url; do :; done\nexec "${process.execPath}" -e 'fetch(process.argv[1]).then(() => process.exit(0), () => process.exit(7))' "$url"\n`);
     writeFileSync(join(dir, "bin", "bash-without-its-clock"), `#!/bin/sh\nexec bash -c 'unset EPOCHREALTIME; . "$0"' "$@"\n`);
     chmodSync(join(dir, "bin", "curl"), 0o755);
+    mkdirSync(join(dir, "logged-sleep"));
+    writeFileSync(join(dir, "logged-sleep", "sleep"), `#!/bin/sh\necho "sleep $*" >> "$FAKE_LOG"\nexec ${spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim()} "$@"\n`);
+    chmodSync(join(dir, "logged-sleep", "sleep"), 0o755);
     chmodSync(join(dir, "bin", "bash-without-its-clock"), 0o755);
 
     if (spawnSync("sh", ["-c", "command -v pgrep"]).status !== 0) {
@@ -163,7 +166,10 @@ describe("benchmark scripts own what they remove and report what failed", () => 
   };
 
   const removals = (calls: string[]) => calls.filter((c) => /^(rm|rmi|container rm|image rm)\b/.test(c));
-  const churn = (env: Record<string, string> = {}) => run("sessions.sh", ["churn"], { SESSIONS: "1", COMMITS: "1", IDLE: "60", SESS_OUT: join(dir, `sess-${runs + 1}`), ...env }, /many\.ts create/);
+
+  const churn = (env: Record<string, string> = {}) => run("sessions.sh", ["churn"], {
+    PATH: onPath(join(dir, "logged-sleep")), SESSIONS: "1", COMMITS: "1", IDLE: "60", SESS_OUT: join(dir, `sess-${runs + 1}`), ...env,
+  }, /^sleep 60$/m);
 
   it("perf.sh stops before touching a plain git container it did not create", async () => {
     const { status, stderr, calls } = await run("perf.sh", ["measure"], { PERF_REPO: join(dir, "src"), PERF_OUT: join(dir, "perf-out") });
@@ -308,7 +314,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(readFileSync(join(dir, "dev-start-log"), "utf8"), "");
   });
 
-  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, the engine's block cache capped, the server's allocator and young heap bounded, and a removal that fails stopping the restart", () => {
+  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, the server's allocator and young heap bounded, and a removal that fails stopping the restart", () => {
     const bin = join(dir, "dev-sh-bin");
     const log = join(dir, "dev-sh-log");
     const main = join(dir, "dev-sh-main", "scripts", "dev.sh");
@@ -340,18 +346,17 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       .replace(/(npx tsx src\/server\.ts >\/dev\/null) &&(\s+)(for i in )/, '$1 ||$2{ echo "grove-perf was not restarted: the install, the removal of the old container or the start failed" >&2; exit 1; };$2$3')
       .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 ")
       .replace("-e MALLOC_ARENA_MAX=2 ", "-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=65536 ")
-      .replace("npx tsx src/server.ts", "npx tsx --max-semi-space-size=4 src/server.ts")
-      .replace(/(-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024(?: -e RIVETKIT_SQLITE_OPT_\S+)*) /, "$1 -e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 "));
+      .replace("npx tsx src/server.ts", "npx tsx --max-semi-space-size=4 src/server.ts"));
 
     assert.equal(onMain.length, 26);
     assert.equal(onMain.filter((l, k) => l !== edited[k]).length, 4);
     assert.deepEqual(issued(join(ROOT, "scripts", "dev.sh")), edited);
   });
 
-  it("dev.sh restart and start cap the embedded engine's block cache and no other of its budgets, and GROVE_ENGINE_DEFAULTS=1 leaves it out", () => {
+  it("dev.sh restart and start set none of the engine's budgets, which startGrove caps, and pass GROVE_ENGINE_DEFAULTS=1 on to the server", () => {
     const bin = join(dir, "dev-caps-bin");
     const log = join(dir, "dev-caps-log");
-    const cap = "-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432 ";
+    const cap = " -e GROVE_ENGINE_DEFAULTS=1 ";
 
     mkdirSync(bin, { recursive: true });
 
@@ -369,7 +374,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => [l.split(cap).length - 1, l.split("RIVET__").length - 1]);
     };
 
-    assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[1, 1]], [[1, 1]], [[0, 0]], [[0, 0]]]);
+    assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[0, 0]], [[0, 0]], [[1, 0]], [[1, 0]]]);
   });
 
   it("dev.sh restart and start give the server a fixed mmap threshold of 64 KiB and a young heap of 4 MiB a half, and GROVE_NODE_DEFAULTS=1 leaves both out", () => {

@@ -364,3 +364,43 @@ describe("gitHttp, with git as the client", () => {
     }
   });
 });
+
+it("a commit that renames a directory and changes a file in it: git fetches it, the clone passes fsck, and the pack holds the objects git's own sparse pack holds, the unchanged file among them", async () => {
+  const repo = new Repository(memorySql());
+  const server = createServer((req, res) => void requestOf(req, "http://localhost").then((r) => gitHttp(repo, r, { read: true, write: true })).then((result) => answer(res, result)));
+  const [work, clone] = [new Git(), new Git()];
+
+  await repo.init({ defaultBranch: "main" });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+
+  // SAFETY: a TCP server's address is an AddressInfo once it listens.
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/ns/repo.git`;
+
+  try {
+    work.write("before/same.txt", "same\n");
+    work.write("before/changed.txt", "old\n");
+    work.commit("a directory");
+    await work.runAsync("push", "-q", url, "main");
+    await clone.runAsync("fetch", "-q", url, "main:refs/remotes/origin/main");
+    work.run("mv", "before", "after");
+    work.write("after/changed.txt", "new\n");
+    work.commit("renamed and changed");
+    await work.runAsync("push", "-q", url, "main");
+    await clone.runAsync("fetch", "-q", url, "main:refs/remotes/origin/main");
+    clone.run("fsck", "--full", "--strict");
+
+    const [tip, had] = [work.run("rev-parse", "main"), work.run("rev-parse", "main~1")];
+    const gitsPack = work.bytes(Buffer.from(`${tip}\n^${had}\n`), "pack-objects", "--revs", "--sparse", "--stdout", "-q");
+    const sent = await repo.send([tip], await repo.have([had]), { ofs: true, thin: true });
+
+    await sent.chunks.return(undefined);
+    assert.deepEqual(
+      { tip: clone.run("rev-parse", "origin/main"), files: clone.run("ls-tree", "-r", "--name-only", "origin/main").split("\n"), sent: sent.objects, git: gitsPack.readUInt32BE(8) },
+      { tip, files: ["after/changed.txt", "after/same.txt"], sent: 5, git: 5 },
+    );
+  } finally {
+    work.remove();
+    clone.remove();
+    await new Promise((r) => server.close(r));
+  }
+});

@@ -131,6 +131,7 @@ export class Admission {
   readonly pushIdleMs: number;
   #used = 0;
   readonly #queue: Waiter[] = [];
+  readonly #held = new WeakMap<Release, { bytes: number }>();
 
   constructor(budgetBytes: number, opts: AdmissionOptions = {}) {
     if (!Number.isFinite(budgetBytes) || budgetBytes < 0) throw new RangeError(`invalid admission budget: ${budgetBytes}`);
@@ -196,6 +197,16 @@ export class Admission {
     });
   }
 
+  shrink(release: Release, bytes: number): void {
+    const held = this.#held.get(release);
+
+    if (held === undefined || !Number.isFinite(bytes) || bytes < 0 || bytes > held.bytes) throw new RangeError(`a reservation can shrink only while held, and only to fewer bytes: ${bytes}`);
+
+    this.#used -= held.bytes - bytes;
+    held.bytes = bytes;
+    this.#serve();
+  }
+
   #serve() {
     while (this.#queue.length > 0) {
       const next = this.#queue[0];
@@ -209,14 +220,17 @@ export class Admission {
   }
 
   #releaser(bytes: number): Release {
-    let held = true;
+    const held = { bytes };
 
-    return () => {
-      if (!held) return;
+    const release = () => {
+      if (!this.#held.delete(release)) return;
 
-      held = false;
-      this.#used -= bytes;
+      this.#used -= held.bytes;
       this.#serve();
     };
+
+    this.#held.set(release, held);
+
+    return release;
   }
 }

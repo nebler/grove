@@ -18,6 +18,7 @@ api() { podman exec -e TIMES=${TIMES:-1} -e B64=${B64:-0} -w /w/packages/rivet $
 logline() { podman logs --since 30s $C 2>&1 | grep "msg=\"$1\"" | tail -1; }
 logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
+after_push() { for _ in $(seq 1 20); do OUT=$(api "${@:2}"); [ "$(echo "$OUT" | field lastPushAt)" != "$1" ] && break; sleep 0.5; done; }
 url() { echo "http://x:$1@127.0.0.1:$P/$NS/$2.git"; }
 ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
@@ -252,10 +253,11 @@ wait $WP
 check "branchMoved event received with the new commit" 'grep -q "branchMoved" ev.log && grep -q "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" ev.log'
 watch ev2.log & WP=$!
 sleep 4
+BEFORE=$(api $NS get $R-fork | field lastPushAt)
 (cd f1 && git pull -q origin main && echo pushed > pushed.txt && git add -A && git commit -qm "for the watcher, by git" && git push -q origin main 2>&1 | tail -1)
 wait $WP
 check "branchMoved event received for a git push" 'grep -q "\"from\":\"$(git -C f1 rev-parse HEAD~1)\"" ev2.log && grep -q "$(git -C f1 rev-parse HEAD)" ev2.log'
-OUT=$(api $NS get $R-fork)
+after_push "$BEFORE" $NS get $R-fork
 check "get shows when a push last moved the repo" 'echo "$OUT" | grep -q "\"lastPushAt\": \"20"'
 GOT=$(echo "$OUT" | field lastPushAt); LISTED=$(api $NS list '{"limit":200}' | tr -d '\n ' | grep -o "\"name\":\"$R-fork\"[^}]*" | sed -n 's/.*"lastPushAt":"\([^"]*\)".*/\1/p')
 check "list gives the same lastPushAt as get" '[ -n "$GOT" ] && [ "$GOT" = "$LISTED" ]'
@@ -526,7 +528,7 @@ cd cfr && echo refused > refused.txt && git add -A && git commit -qm refused && 
 check "a refused push's commit, tree and blob (stored, in quarantine) stay hidden from readCommit, readTree, readBlob and readFile" 'grep -q "conflicts with refs/heads/main" rf.log && [ "$(api $NS/$RR artifactsReadCommit $RF)" = null ] && [ "$(api $NS/$RR artifactsReadTree $RFT)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $RFB)" = null ] && [ "$(readfile $RF refused.txt)" = null ]'
 FRT=$(api $NS fork $RR $RR-fork | field token)
 check "a fork that kept only main can't read the dropped branch's commit; its source can" '[ -n "$FRT" ] && [ "$(api $NS/$RR-fork artifactsReadCommit $SIDE)" = null ] && api $NS/$RR artifactsReadCommit $SIDE | grep -q "\"hash\": \"$SIDE\""'
-OLD=$(api $NS repoId $RR | tr -d '"'); OUT=$(api $NS info $RR $OLD)
+OLD=$(api $NS repoId $RR | tr -d '"'); after_push null $NS info $RR $OLD
 check "info: a fresh lookup with Cloudflare's fields, lastPushAt set by the push" 'has "$OUT" "\"id\":" "\"name\":" "\"description\":" "\"defaultBranch\":" "\"createdAt\":" "\"updatedAt\":" "\"lastPushAt\":" "\"source\":" "\"readOnly\":" "\"remote\":" && echo "$OUT" | grep -q "\"id\": \"$OLD\"" && ! echo "$OUT" | grep -q "\"lastPushAt\": null"'
 api $NS delete $RR >/dev/null; RRT=$(api $NS create $RR | field token); NEW=$(api $NS repoId $RR | tr -d '"')
 cd cfr && git checkout -q --orphan fresh && git rm -rqf . && echo new > new.txt && git add -A && git commit -qm "the new repo" && git push -q "$(url $RRT $RR)" fresh:main 2>&1 | tail -1; FRESH=$(git rev-parse HEAD); git checkout -q main; cd "$W"

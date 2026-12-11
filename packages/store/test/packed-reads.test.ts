@@ -182,6 +182,68 @@ describe("reads of packed objects", () => {
     }
   });
 
+  it("a fetch streaming a stored pack of 12 MiB after another streamed it reads no chunk again, and is charged the pack's bytes as the first was", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const reads: string[] = [];
+    const watched = spied(sql, (q) => void (q.includes("FROM pack_chunks") && reads.push(q)));
+
+    try {
+      git.write("f", randomBytes(12 << 20));
+      await push(git, await newRepo(sql), [git.commit("c")]);
+
+      const sent = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset");
+      const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+      const cache = new PackCache();
+      const streamed: { whole: boolean; reads: number; left: number }[] = [];
+
+      for (let fetch = 0; fetch < 2; fetch++) {
+        const meter = meterOf({ bytes: 16 << 20 });
+        const pieces: Buffer[] = [];
+        const before = reads.length;
+
+        for await (const piece of new Db(gateOf(watched), meter, cache).storedBytes(id, 0, sent.length)) pieces.push(piece);
+
+        streamed.push({ whole: Buffer.concat(pieces).equals(sent), reads: reads.length - before, left: meter.left("bytes") + sent.length });
+      }
+
+      assert.deepEqual({ chunks: Math.ceil(sent.length / (256 << 10)), streamed }, {
+        chunks: 49,
+        streamed: [{ whole: true, reads: 13, left: 16 << 20 }, { whole: true, reads: 0, left: 16 << 20 }],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a repository keeps no more than 16 MiB of the runs its fetches streamed: of a stored pack of 20 MiB, the last sixteen of its twenty-one runs", async () => {
+    const git = new Git();
+    const sql = memorySql();
+
+    try {
+      git.write("f", randomBytes(20 << 20));
+      await push(git, await newRepo(sql), [git.commit("c")]);
+
+      const sent = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset");
+      const [{ id = 0 } = {}] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+      const cache = new PackCache();
+      const chunks = Math.ceil(sent.length / (256 << 10));
+      const pieces: Buffer[] = [];
+
+      for await (const piece of new Db(gateOf(sql), meterOf({ bytes: 32 << 20 }), cache).storedBytes(id, 0, sent.length)) pieces.push(piece);
+
+      const kept = Array.from({ length: Math.ceil(chunks / 4) }, (_, run) => cache.streamed.get(`${id}:${run * 4}:${Math.min(chunks - 1, run * 4 + 3)}`)?.length ?? 0);
+
+      assert.deepEqual({ chunks, whole: Buffer.concat(pieces).equals(sent), kept }, {
+        chunks: 81,
+        whole: true,
+        kept: [0, 0, 0, 0, 0, ...Array.from({ length: 15 }, () => 1 << 20), sent.length - (20 << 20)],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a caller can edit a file it was given without changing what the next read gives", async () => {
     const git = new Git();
     const repo = await newRepo();

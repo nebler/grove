@@ -1,6 +1,8 @@
-import { LIMITS } from "grove-artifacts";
-import type { Limits } from "grove-store";
-import { ConfigError } from "./admission.js";
+import { type Limits, defaultLimits } from "grove-store";
+
+export class ConfigError extends Error {}
+
+export const APP_LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
 
 const TEST_LIMITS = [
   ["GROVE_TEST_MAX_PUSH_BYTES", "maxPushBytes"],
@@ -9,7 +11,7 @@ const TEST_LIMITS = [
 ] as const;
 
 export function limitsFrom(env: NodeJS.ProcessEnv): Limits {
-  const limits: Limits = { ...LIMITS };
+  const limits: Limits = { ...defaultLimits };
 
   for (const [name, key] of TEST_LIMITS) {
     const text = env[name];

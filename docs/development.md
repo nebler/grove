@@ -12,6 +12,8 @@ scripts/build-addon.sh
 cd packages/rivet && npx tsx src/server.ts            # git on http://localhost:8787/<namespace>/<repo>.git
 ```
 
+The workspace demo uses `startWorkspaces(endpoint, port, host)` from `grove-rivet/start`. It registers only the workspace actor and opens its read-only git route. Use `createClient<WorkspaceRegistry>(grove.engine)` with its result. Both startup functions return the same `Grove` handle.
+
 `src/server.ts` runs `startGrove(endpoint, port, host)` from `grove-rivet/start`. It starts grove's registry on the engine `endpoint` names (with none, outside production, on the local engine RivetKit spawns), waits until the registry has registered, listens for git on `host:port`, and gives the registry, its client and the git front door that one engine; if the registry does not become ready or the port is taken, it shuts down what it started and rejects, and `close()` frees the port and shuts the registry down, stopping a local engine. RivetKit also acts on its own in three ways `startGrove` cannot prevent: when its serve fails (an engine that answers `/health` but refuses the node pool, say) it calls `process.exit(1)`, sometimes before `startGrove` settles; on SIGINT and SIGTERM it drains and ends the process; and after its registry shuts down, the process can stay alive, for seconds or until killed ([notes](rivet-notes.md#a-failed-serve-ends-the-process)).
 
 `GROVE_REQUEST_MEMORY_MIB` sets the process-wide request admission budget (`packages/store/src/admission.ts`, `packages/rivet/src/admission.ts`); it defaults to `3072` (3 GiB) on an 8 GB host.
@@ -96,7 +98,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
   - Real git is the oracle for hostile objects, names and trees. The `git` on the path must be recent: the suite passes with git 2.47.3 (Debian trixie) and 2.50.1 (macOS), and fails with 2.39 (Debian bookworm), whose fsck lacks rules the checks follow and which cannot keep refs in a table.
   - The unit tests include the addon interface suite (`test/bindings`) and `crates/format-napi/test`. The allocation count test (`crates/format-napi/test/allocations.test.ts`) skips until `scripts/build-addon.sh --counting` has built its addon.
   - `pnpm --filter grove-format-napi test` runs `test/bindings` and `crates/format-napi/test` alone.
-- **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests.
+- **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests. The 74 cases in `select-vectors.bin` have two kinds of expectations. A byte of 0 after the input identifies the 42 unchanged TypeScript recordings with exact order, plan, counts and lookups. A 1 identifies 32 cases with two sorted sets of ids from git, the pack from `git pack-objects --revs --sparse` (with `--include-tag` when requested) and `git rev-list --objects` of the haves. `walk_select_git.rs` checks both sets against git on every native run. `select_vectors.rs` checks the selection and planned ids against the pack plus three explicit ids from the old recordings that grove also sends in seeded 34 and 49.
   - `crates/format-alloc-tests` refuses allocations on request, through the one `unsafe` in grove's Rust, its `GlobalAlloc`. It is sound because every allocation it makes is the system allocator's, with the layout it was asked for, or none (a null pointer, which `alloc` may return to say it failed), and every deallocation goes back to the system allocator with the layout it was made with; the default `realloc` and `alloc_zeroed` call `alloc`, so they are refused alike. Its counts add with `wrapping_add`: an allocator must not panic, and a count that wrapped would fail its test, not the process.
 - **32 bits and the lints:**
   - `cargo fmt --check` checks formatting across all crates.
@@ -181,14 +183,14 @@ Every core error carries `blame` (`CodedError`):
 
 1. No walk and no ref read for no targets.
 2. Pages of refs (2,000 a query), until the walk reports every target reached.
-3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
+3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags` together with the nearest ancestors the parents index names (`nearestAncestors`, 32 doubling to 400 ids, their bodies kept within 1 MiB for the steps that ask them), those asked charged to `reach` in order up to the first that does not fit and those read ahead charged as they are read, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
 4. Bounded by `WALK_BYTES` (64 MiB: 2.51M ids in a line, 1.27M with 8 parents each, 1.02M refs). Past it, `walk.too_large` refuses the fetch as a `LimitError`.
 
 ### A fetch's selection and plan (`format/selected.ts`)
 
 `selected` drives `SelectWalk` and `PlanWalk` (`walk.plan(thin)` takes the finished selection):
 
-1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
+1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees` (with common commits, the client's trees and the trees to send of one depth in one step), `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
 2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack. The pack writer keeps offsets only for entries flagged as bases and only when the client accepts offset deltas.
 3. `send` wraps the stream in `closeOnStreamEnd` (`stream.ts`) so the plan is closed on completion, error, early return, or idle abort.
 4. Bounded by `SELECT_BYTES` (256 MiB). Corrupt or inconsistent stored data refuses the fetch (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`, `walk.absent`, `walk.file_and_tree`, `walk.partial`).

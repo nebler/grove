@@ -28,7 +28,7 @@ describe("grove-git's source, read by the store's guards", () => {
     assert.deepEqual(rawHandles(compiled([], SRC)), []);
   });
 
-  it("grove-git exports the git transport: gitHttp, what it is given and returns, a push's result, a fetch's pack and options, and the bound on a negotiation", () => {
-    assert.deepEqual(exportsOf("index.ts", SRC), ["Access", "GitHttpResult", "NEGOTIATION_BYTES", "PackStream", "ReceiveResult", "SendOptions", "gitHttp"]);
+  it("grove-git exports the git transport: gitHttp, what it is given and returns, protocol 2's capability advertisement, and its reading of a request's body within a size and a deadline, which the workspace's /read-many shares", () => {
+    assert.deepEqual(exportsOf("index.ts", SRC), ["Access", "GitHttpResult", "gitHttp", "readBody", "uploadPackV2Advertisement"]);
   });
 });

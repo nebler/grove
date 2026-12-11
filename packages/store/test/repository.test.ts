@@ -126,6 +126,28 @@ describe("Repository: files", () => {
   });
 });
 
+describe("Repository: a seal's transactions", () => {
+  it("a seal with no ref to drop records the packs it inherited and its settings in one transaction", async () => {
+    const git = new Git();
+    const commits: number[] = [];
+    const sql = memorySql({ committed: (rows) => void commits.push(rows) });
+    const repo = await newRepo(sql);
+
+    try {
+      git.write("a.txt", "a\n");
+      git.commit("a");
+      await push(git, repo, ["main"]);
+      commits.length = 0;
+      await repo.seal({ readOnly: true, defaultBranchOnly: true });
+      const meta = await sql.execute<{ k: string; v: string }>("SELECT k, v FROM meta WHERE k IN ('forkedAt', 'readOnly') ORDER BY k");
+
+      assert.deepEqual({ commits, meta: meta.map((r) => [r.k, r.v]) }, { commits: [2], meta: [["forkedAt", "1"], ["readOnly", "1"]] });
+    } finally {
+      git.remove();
+    }
+  });
+});
+
 describe("Repository: bundle and unbundle (a clone)", () => {
   it("reads a bundle from a producer that reuses its chunk buffer", async () => {
     const from = await newRepo();

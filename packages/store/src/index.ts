@@ -34,6 +34,8 @@ export { type Hooks, type Limits, type Log, defaultLimits, silent, unlimited } f
 
 export { type Lent, type LentSql, type Row, type Sql, type SqlValue } from "./sql.js";
 
+export { closeOnStreamEnd } from "./stream.js";
+
 export { fullRef } from "./storage.js";
 
-export { MAX_PATH_BYTES as MAX_PATH } from "./limits.js";
+export { DEFAULT_METER_ITEMS as MAX_READ_PATHS, ERROR_TEXT_LIMIT, fileLimit, MAX_PATH_BYTES as MAX_PATH, READ_BYTES as MAX_READ_BYTES, READ_HELD_PER_BYTE, STREAM_IDLE_MS } from "./limits.js";

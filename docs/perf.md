@@ -9,6 +9,365 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Workspace actor on Apple M4 Pro (2026-12-11)
+
+One warm run per host on this Mac, Node 24.23.0, RivetKit 3.1.1 and the release addon,
+with the client in a separate process. The working tree was based on `afde0a4`.
+Each run started a fresh local engine with a 32 MiB block cache. The workspace ran first.
+The two columns measure different APIs on the same code. They do not measure a speedup
+from the memory fixes.
+
+| Operation | Samples | Repository actor, ms | Workspace actor, ms |
+|---|---:|---:|---:|
+| First tree, 10,000 files | 3 | 750.30 | 799.76 |
+| Commit 1–5 files | 1,000 | 11.11 | 10.91 |
+| Read a small file at the tip | 50 | 1.55 | 2.37 |
+| Read 4 MiB at the tip | 10 | 24.46 | 16.67 |
+| Log 50 commits | 20 | 2.42 | 2.22 |
+| Diff 100 commits, 308 paths | 20 | 15.85 | 15.65 |
+| Fork | 5 | 163.40 | 51.49 |
+| First commit on the fork | 5 | 141.19 | 165.07 |
+
+All times are medians. The same seeded workload wrote 16,848,035 bytes in the first
+tree and changed 3,062 files over the next 1,000 commits. The workspace resolves the ref
+and checks file size before reserving room and streaming bytes. The repository returns
+base64 in an action. Fork timings include the namespace operation for the repository
+and the native actor fork through `forkWorkspace` for the workspace. Five observations
+give little evidence about tails.
+
+Build with `scripts/build-addon.sh --release`. For the workspace, start the demo with
+`pnpm --dir demo/workspace start`. In another terminal run
+`pnpm --filter grove-rivet bench:workspace --warm-only`. For the other column stop the
+demo, run `pnpm --filter grove-rivet start` with fresh engine storage and add
+`--repository` to the benchmark command. Set `RIVETKIT_STORAGE_PATH` to a new temporary
+directory for each server. Both commands use the default local engine endpoint unless
+`RIVET_ENDPOINT` is set. The benchmark removes the actors created for its own run.
+
+## Round 4 merged: index rows 10,000 a transaction after the first 2,000, the pumped response, the `thinned` mark, offers a MiB at a time (2026-12-10, the round-3 tree against the merge; the Hetzner server, grove on Rivet beside plain git)
+
+Small operations on expressjs/express, one run: `SCORE time 1.075 cpu 1.741` (clone 634 / 631 ms,
+fetch 71 / 60, ls-remote 37 / 35, push 67 / 63; server CPU 245 / 111, 56 / 31, 26 / 18, 59 / 37);
+guard: grove's RSS 5 s after the push 218 MiB, push peak 333 MiB, 10 clones peak 345 MiB, whole
+push 2,017 ms, idle clone 829 ms.
+
+cloudflare/workerd, one run a column:
+
+| | round-3 tree | merge, run 1 | merge, run 2 |
+|---|---|---|---|
+| push, whole repository | 14,771 ms | 12,469 ms | 12,249 ms |
+| push: storing objects (log) | 12,247 ms | 10,067 ms | 9,866 ms |
+| push, whole repository: server CPU | 23,281 ms | 17,595 ms | 17,259 ms |
+| push: container anon peak | 654 MiB | 529 MiB | 523 MiB |
+| 5 s after: container anon | 519 MiB | 415 MiB | 425 MiB |
+| 5 s after: grove's process RSS | 332 MiB | 310 MiB | 318 MiB |
+| 5 s after: the engine's RSS | 240 MiB | 156 MiB | 160 MiB |
+| 4 clones at once: container anon peak | 699 MiB | 430 MiB | 423 MiB |
+| 4 clones at once: server CPU | 7,821 ms | 7,472 ms | 7,310 ms |
+| 4 clones at once: total | 16,080 ms | 15,820 ms | 16,000 ms |
+| clone, awake | 6,525 ms | 6,520 ms | 6,495 ms |
+| clone, awake: server CPU | 2,416 ms | 2,988 ms | 2,393 ms |
+| fetch, one new commit | 86 ms | 87 ms | 82 ms |
+| fetch, one new commit: server CPU | 73 ms | 79 ms | 78 ms |
+
+Forks on express, one run (round-3 tree in brackets): first push to a fork, 4 at once, p50 / p99
+623 / 682 ms (690 / 724); a fork's own time p50 158 ms (181); a fork's call, 8 at once, p50 /
+slowest 222 / 486 ms (246 / 621); clone of a fork 858 ms (1,066).
+
+## A push's index rows 10,000 a transaction, where they were 2,000 (2026-12-10, the round-3 tree against the change; the Hetzner server, grove on Rivet beside plain git)
+
+Each `located` row adds an entry at a random place in the index on `oid`, so every transaction of
+rows rewrote most of that index's pages. On a local engine, workerd's push (140,304 objects) spent
+3.0 s in 71 transactions of rows and 1.0 s in 15; the engine's CPU fell from 4.7 to 2.2 s. On the
+server, one run each:
+
+| workerd, whole push | before | after, run 1 | after, run 2 |
+|---|---|---|---|
+| push, wall | 14,771 ms | 12,569 ms | 12,844 ms |
+| storing objects (log) | 12,247 ms | 10,106 ms | 10,327 ms |
+| server CPU | 23,281 ms | 17,809 ms | 18,246 ms |
+| container anon peak | 654 MiB | 555 MiB | 538 MiB |
+
+In the merge, the first 2,000 rows still go in a transaction of their own while the pack is
+unwritten, so a small push's one transaction keeps its bound of 2,000 objects (it also writes
+`quarantine` and `parents` rows and their index pages, which a larger one could take toward Rivet's
+limit on a transaction's changed pages); rows after it go 10,000 a transaction.
+
+## What grove's process holds at the end of storing a workerd push (2026-12-10, the round-3 tree; a local engine on this Mac)
+
+Near the end of storing cloudflare/workerd's `main` (141,381 objects), by `malloc_history` of the
+process with stack logging, one run, in MiB: RivetKit's pager cache 93 (111 at the end of the check),
+ArrayBuffers 26 (the pack's 56 held blocks 14, the offers' buffer 8), the stream's delta bases 16.8,
+the check's names 16 (2.8 million tree entries, 4 bytes each, in a vector of 4 million) and its nodes
+and ids 13, the stream's index of entries 12.2; V8's heap was 83 MiB at most, 37 of it live once the
+push was over. Without RivetKit's pager cache (`RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=1024`)
+the process's peak footprint fell from about 423 to 297 MiB and the push took 88 s against 25.
+
+Bodies are now offered to the push's check 1 MiB at a time (`OFFER_RUN_BYTES`) rather than in an
+8 MiB buffer held for the whole of storing; no change in memory is claimed for it. Not kept: delta
+bases at 8 MiB rather than 16 (`BASE_BYTES`). A base over half the cache is never kept, and a delta
+chain over bases of 4 to 8 MiB is then rebuilt from the pack at each delta and charged each time:
+pushes of 24 to 40 versions of a 5 to 6 MiB file accepted at 16 MiB were refused at 8 ("the request
+inflates to over 1024 MiB").
+
+## Where the benchmark's CPU spikes come from: the engine's deletion sweep and its compactions (2026-12-10, the tree of the section below; a local engine on this Mac, RivetKit 3.1.1)
+
+Single runs on the server have shown a fetch's CPU at 140 to 243 ms (56 to 90 otherwise) and a small
+push's at 120 to 133 (58 to 77) with wall time unchanged, on code that touched neither. The cause was
+looked for by replaying `scripts/perf.sh`'s order against a local engine (five whole pushes of express
+to five repositories with its 5 s sleeps, four deleted, `info`, 5 ls-remote, 5 clones, two more clones,
+5 times a small push then a fetch), with `ps` of grove's process by thread and of `rivet-engine`
+around every operation, `--trace-gc`, and the engine's own metrics (it serves Prometheus text on its
+port plus 10, `/metrics`) each second. 12 replays: 8 as the benchmark runs, 3 without the four
+deletions, 1 with 60 s of pause before the rows.
+
+It is not the store's gc: `info`'s `gcAt` was null before the rows and after them, so none was
+scheduled at the wake and none was pending, and the three replays whose log was read have no `gc done`
+line. It is not V8: in the push and fetch rows grove's whole process used 0 to 40 ms an operation, and
+40 to 100 on the first push after the wake, in every replay. It is `rivet-engine`, whose CPU around an
+operation is normally 0 to 10 ms (ls-remote), 10 to 40 (clone) and 0 to 20 (small push, fetch), and
+which does two things in the background, both seconds after what caused them:
+
+- **A deletion sweep on a 10 s tick.** The tick after a repository's actor is destroyed removes its
+  rows from the engine's store (`rivet_depot_filesystem_delete_rows_total` rises by 5,726 for one
+  express repository, a database of 3,311 pages; `rivet_depot_cold_delete_sweep_results_total` by 1),
+  with up to 3,200 reads of its SSTs to do it (`rivet_depot_object_store_request_bytes_count{op="get",source="sst"}`):
+  300 to 960 ms of engine CPU inside one or two seconds, then a memtable flush. The ticks were
+  10.0 s apart, and a repository's rows went 4 to 16 s after its deletion (9 to 16 s in four trials
+  of one push and one delete). The benchmark deletes its fifth repository just before `info`, so
+  that sweep falls in the 16 s after, which is where its rows are.
+- **SlateDB compactions of what the whole pushes wrote**, 12 to 49 MiB of output each
+  (`rivet_depot_cold_store_slatedb_bytes_total{stat="compacted"}`), 150 to 550 ms of engine CPU in
+  each second one runs, 5 to 20 s after the push or the sweep's flush that filled level 0.
+
+| replay | what the engine did inside the rows | the operations under it: engine CPU, ms |
+|---|---|---|
+| as the benchmark, 7 with the metrics | the sweep's tick inside the rows in 5 of 7; a compaction inside them in 2 | a clone 210 to 540 (10 to 40 otherwise); a small push 180 (10 otherwise); an ls-remote 60 |
+| no repository deleted, 3 | no sweep; compactions of 97 MiB over 5 s in 1 of 3 | clones 340 and 720 |
+| 60 s of pause before the rows, 1 | a flush and a compaction of 0.1 MiB | only the first of each kind above normal |
+
+With the pause nothing ran under the rows, and without the deletions no sweep ran, so what precedes the rows
+causes both. What was not reproduced is a whole bad row: a row is a median of five, and in no replay
+were three of the five small pushes or three of the five fetches under a burst (at most 2 operations
+of the 10; a burst here is at most a second of 30 to 70% of one core, and the ten operations take 1.3
+to 2.5 s). The server's cores are slower and its rows spread wider by the `podman exec` around each
+operation; to see it there, log every 200 ms beside a run the engine's and grove's `utime + stime`
+from `/proc/<pid>/stat` and the three counters above, and line them up with `podman logs -t`'s times
+of `push stored` and `fetch planned`. A run with `BIG_RUNS=1` deletes nothing before its rows and
+pushes once.
+
+To see a sweep alone: start grove on a local engine, push express to a new repository, wait 30 s,
+delete the repository (`scripts/many.ts delete`), and print `ps -o cputime= -p <rivet-engine>` and
+`rivet_depot_filesystem_delete_rows_total` each second: within 15 s one second shows 300 to 700 ms
+and the counter's step.
+
+The first small push and the first fetch after a wake are a different cost and a fixed one: the
+actor's page cache is empty, the fetch asks the engine for 233 pages (950 KiB) it reads from SSTs,
+and the engine spends 50 to 150 ms on that fetch and 20 to 60 on that push, against 0 to 20 for the
+four after. One in five does not move a median.
+
+What the store hands the engine during a whole push was measured too, since compaction follows it:
+22.5 MiB of pages for express, whose database ends at 13.6 MiB (3,311 pages). The 9 MiB over are the
+`located_oid` index rewritten by each of the 17 transactions that write the index rows 2,000 at a
+time, ids being in no order. With the rows held to one transaction (not kept), the engine was handed 13.2 MiB and flushed
+12.2 where it flushed 20.6, its CPU during the push was 180 to 200 ms where it was 240 to 400, the
+push's wall 2,703 to 2,708 ms where it was 2,777 to 2,864, and the engine's CPU in the 25 s after was the
+same (290 to 500 ms either way): a compaction's output is the pages that survive, which did not
+change. It would not have moved the rows, so it was not made.
+
+## `gitRoute` over a kept connection, a fetch that reads the trees on the paths that changed, a small push in one transaction, and a clone framed from the shared run (2026-12-10, the tree of the section below against the changes; the Hetzner server, grove on Rivet beside plain git)
+
+The same four operations as the section below, five times each, wall and the container's CPU,
+grove / plain git, medians: the two runs of the section below's tree, and the four changes together,
+measured three times, one run after the other.
+
+| | before, first run | before, second run | after, first run | after, second run | after, third run |
+|---|---|---|---|---|---|
+| clone, awake: wall ms | 651 / 631 | 654 / 626 | 643 / 625 | 652 / 630 | 646 / 641 |
+| fetch, one new commit: wall ms | 94 / 59 | 97 / 59 | 75 / 60 | 70 / 59 | 70 / 59 |
+| ls-remote: wall ms | 46 / 33 | 43 / 34 | 42 / 34 | 39 / 34 | 36 / 34 |
+| push, one small commit: wall ms | 90 / 64 | 78 / 64 | 66 / 64 | 71 / 62 | 69 / 64 |
+| clone, awake: CPU ms | 373 / 117 | 315 / 115 | 264 / 116 | 324 / 108 | 272 / 112 |
+| fetch, one new commit: CPU ms | 111 / 30 | 104 / 33 | 71 / 31 | 65 / 29 | 56 / 32 |
+| ls-remote: CPU ms | 41 / 17 | 35 / 17 | 29 / 18 | 26 / 16 | 27 / 19 |
+| push, one small commit: CPU ms | 89 / 37 | 77 / 37 | 58 / 37 | 75 / 37 | 62 / 36 |
+| geometric mean of the ratios, wall / CPU | 1.340 / 2.876 | 1.276 / 2.466 | 1.131 / 1.905 | 1.127 / 2.169 | 1.081 / 1.796 |
+| grove's process 5 s after the push | 227 MiB | 228 MiB | 228 MiB | 229 MiB | 227 MiB |
+| the push: container peak | 375 MiB | 369 MiB | 378 MiB | 383 MiB | 371 MiB |
+| 10 clones at once: container peak | 394 MiB | 382 MiB | 412 MiB | 392 MiB | 405 MiB |
+| the whole push | 2,103 ms | 2,138 ms | 2,142 ms | 2,136 ms | 2,067 ms |
+| idle clone | 964 ms | 1,032 ms | 959 ms | 889 ms | 943 ms |
+
+The fetch moved in all three runs by more than runs of one tree differ (wall 94 to 97 ms down to
+70 to 75, CPU 104 to 111 down to 56 to 71), and so did the ls-remote's CPU (35 to 41 down to 26 to
+29). The push's wall time is under every run before it (66 to 71 against 78 to 90); its CPU and the
+clone's read 75 and 324 in the second run, inside what the runs before spread over, so those two
+rows are a gain in two runs of three. A single row's CPU still moves by a third between runs of one
+tree, and each change was also measured alone, below; rows a change does not reach moved in those
+runs as much as the ones it does (a fetch's CPU read 189, 140 and 243 ms and a push's 120 and 133 in
+single runs of trees that had not touched them, which nobody has explained).
+
+**`gitRoute` over a kept connection** (`kept-routes.ts`, docs/design.md). Every git request asks
+the namespace actor `gitRoute`: twice for an ls-remote or a push, three times for a fetch or a
+clone. On a local engine on this Mac (RivetKit 3.1.1, 300 calls a figure, three rounds, the machine
+busy) one call as a stateless action took 0.77 to 1.16 ms of wall time and about 1.1 ms of CPU
+(0.47 ms in the actor's process, 0.27 ms in the engine, 0.3 ms in the caller); the same action over
+an open connection took 0.35 to 0.40 ms and about 0.45 ms of CPU (0.33, 0.03 and 0.1). The request
+to the repository's actor through the gateway took 1.4 to 1.9 ms by its key and 1.2 to 1.4 ms by its
+actor id, which the front door does not know without asking. Alone on the server, twice: ls-remote
+37 / 35 and 37 / 35 ms of wall, 31 / 18 and 26 / 17 of CPU; fetch 85 / 57 and 85 / 59, 83 / 31 and
+89 / 32; geometric means 1.168 / 2.339 and 1.134 / 2.167. That was the connection without a
+deadline; the merged one drops a connection that has not answered in 2 s, rejects with something
+that is not the namespace's answer, or is reported lost, and asks statelessly. Against a local
+engine with the merged code: an unknown repository answered `user`/`NOT_FOUND` over the connection
+and `git ls-remote` of it through the front door said "repository not found"; a wrong token got no
+access; after 75 s without a request the namespace actor had slept (its generation went from 15 to
+16), the next request was a stateless action of 37 ms and the one after went over a new connection
+in 1.5 ms. RivetKit logs a warning of its own ("unhandled action promise rejection") for every
+action a connection rejects, the not-found among them.
+
+**A fetch with common commits reads the trees on the paths that changed, and its want/have walk
+reads ahead** (docs/design.md, "The paths", Fetch). Before, such a fetch read every tree of the
+commit at the border of what the client has before it chose what to send, and its walk from the
+refs to the client's haves read one commit a statement: git's first 16 haves cost 17 statements.
+Now the client's trees are read only beside a tree to send under the same path, a depth a
+statement, as git's own `pack-objects --sparse` walks them, and the walk asks the parents index for
+the nearest ancestors and reads them with the commits asked, each charged to the request's meter as
+it is read. Alone on the server, four runs (the first an earlier version of the selection): fetch
+wall 90 / 59, 74 / 58, 86 / 57 and 82 / 61 ms; CPU 93 / 32, 189 / 32, 78 / 32 and 80 / 31. The
+second run's 189 ms, beside the fastest wall time of the four, is one of the unexplained figures
+above.
+
+Where a fetch's time goes on Rivet, on a Mac with a local engine (medians of 30 fetches of one new
+commit into a clone of express, with this change and before the kept connection, timed in the front
+door and in the actor): of about 80 ms of `git fetch`, the three requests take about 15 ms in grove
+and the rest is git's own client (its helper, `unpack-objects`, the connectivity check and
+`maintenance`, about 10 ms a process). A GET of `info/refs` takes 3.7 ms, 2.2 of it `gitRoute`;
+`ls-refs` 3.9 ms (`gitRoute` 1.6, the actor's `gitHttp` 0.6, the hop the rest); the fetch itself
+7.5 ms (`gitRoute` 1.7, `gitHttp` 3.9, the hop and the pack's bytes the rest). The actor's log of
+the selection and plan read 4 to 5 ms before the change and 2 to 3 after. With the machine loaded
+by other work, two pairs of runs: the actor's `gitHttp` for the fetch 25.6 and 20.5 ms before, 11.7
+and 5.4 after. Each statement is a turn through RivetKit's SQLite, and its cost grows with the load.
+
+With the store behind `gitHttp` on `node:http` and `node:sqlite` in one process, the release
+addon, real `git fetch` of one new commit into a full clone, medians of 10 or 12:
+
+| | before | after |
+|---|---|---|
+| expressjs/express (68 directories): statements of the fetch request | 35 | 15 |
+| express: the fetch request | 4.9 ms | 2.8 ms |
+| express: the process's CPU over `git fetch` | 9.1 ms | 7.1 ms |
+| 4,040 directories, 39,156 objects, 321 commits, a file at the root changed: statements | 41 | 14 |
+| 4,040 directories: the fetch request | 30.3 ms | 2.6 ms |
+| 4,040 directories: `git fetch`, wall; the process's CPU | 96 ms; 37.3 ms | 67 ms; 6.6 ms |
+| 4,040 directories, a file four directories down changed: statements | 48 | 21 |
+| 4,040 directories, four down: the fetch request | 31.4 ms | 3.6 ms |
+| 4,040 directories, four down: `git fetch`, wall; the process's CPU | 100 ms; 36.9 ms | 74 ms; 7.5 ms |
+
+The second repository is made for the measurement: 40 packages of 50 modules, a `src` of three
+files in each, 20 commits of one file and 300 of 25 changed files. What the fetch read of the
+client's trees grew with the repository's directories and no longer does; every fetch of these
+runs ended in a clone that passes `git fsck --strict` and holds the pushed tip.
+
+**A small push in one transaction.** A build that timed the repo actor (not kept; a local engine on
+this Mac, 40 one-commit pushes of express each way) showed `receive` at a median of 15.3 ms (mean
+18.2) with the pack's end and the ref moves in two transactions and 10.5 ms (mean 10.8) with both
+in one: a transaction there cost 8.8 to 10 ms, of which its statements were 1.3 to 3.8.
+`gcAfterWrite`, which the push's answer waits for, was one statement and 0.9 ms while a gc alarm is
+pending, and no call to the engine, so it stays where it is. Alone on the server, twice: push wall
+76 / 66 and 84 / 66 ms, CPU 72 / 36 and 77 / 37, which overlaps the two runs before it: the 5 ms
+the local engine shows is less than one run of the benchmark differs from the next.
+
+**A clone's side-band packets framed straight from the shared run** (`SendOptions.shared`,
+docs/design.md, "Stored packs"). A clone of a stored pack copied each 256 KiB of a shared run for
+the fetch, joined four copies into 1 MiB and framed that into side-band packets: three allocations
+of the pack's size. Now the framing reads the shared run where it lies, and its packets are the
+fetch's one copy. Alone on the server, twice, and twice more with `STREAM_CACHE_BYTES` back at the
+4 MiB it had before 16:
+
+| | before | after | after, `STREAM_CACHE_BYTES` 4 MiB |
+|---|---|---|---|
+| clone, awake: wall | 651 / 631, 654 / 626 ms | 664 / 635, 669 / 648 ms | 672 / 634, 669 / 631 ms |
+| clone, awake: server CPU | 373 / 117, 315 / 115 ms | 285 / 111, 279 / 111 ms | 371 / 112, 411 / 113 ms |
+| grove's process 5 s after the push | 227, 228 MiB | 223, 227 MiB | 225, 231 MiB |
+| 10 clones at once: container peak | 394, 382 MiB | 394, 406 MiB | 401, 420 MiB |
+
+So the larger cache is worth 90 to 130 ms of a clone's CPU on the server, in two runs.
+
+Where a clone's CPU is, on this Mac with a local engine (20 clones, `ps` and `process.cpuUsage`; the
+machine was busy, so shares more than times): grove's process 112 ms a clone and the engine 25 before,
+103 and 18 after. Of grove's 112, the main thread was 44 and V8's four worker threads 12 each, which a
+sample of the process shows in `ConcurrentMarking` and the sweeper. V8 counts the buffers allocated
+since its last mark-compact against the old generation's limit, which left 12 MiB of room over a heap
+of 36 MiB, so a clone that allocated 44 MiB of buffers (33 in the actor, 11 the front door's reads of
+the same bytes back from the engine) started 2.9 mark-compacts of the whole heap, and one that
+allocates 22 starts 2.1 (`--trace-gc`, 29 and 21 in 10 clones). On the main thread's profile of a
+clone (39 ms): the collector 9.5, SHA-1 of the pack 6, the side-band framing 1.3, the rest in the
+streams of three requests. The engine's CPU does not depend on the size of the pieces it is handed:
+packets written 64 KiB, 256 KiB and 1 MiB at a time cost it 18, 18 and 19 ms a clone.
+
+## A git request in two calls through the engine, and a small push in two transactions (2026-12-10, `33ebf74` against the changes; the Hetzner server, grove on Rivet beside plain git)
+
+express pushed to grove on Rivet and to git-http-backend, then four small operations five times
+each: wall and the container's CPU, grove / plain git, medians. The changes, measured together and
+twice, one run after the other: the front door's one `gitRoute` call with the actor taking its
+`x-grove-access`, the front door answering protocol 2's capability request, the pack's end in one
+transaction, the push's answer not waiting for `lastPushAt`, a request's settings read in one
+statement, and the 16 MiB of streamed runs of the section below.
+
+| | before | after, first run | after, second run |
+|---|---|---|---|
+| clone, awake: wall ms | 728 / 628 | 651 / 631 | 654 / 626 |
+| fetch, one new commit: wall ms | 119 / 55 | 94 / 59 | 97 / 59 |
+| ls-remote: wall ms | 66 / 32 | 46 / 33 | 43 / 34 |
+| push, one small commit: wall ms | 120 / 60 | 90 / 64 | 78 / 64 |
+| clone, awake: CPU ms | 435 / 114 | 373 / 117 | 315 / 115 |
+| fetch, one new commit: CPU ms | 129 / 29 | 111 / 30 | 104 / 33 |
+| ls-remote: CPU ms | 79 / 15 | 41 / 17 | 35 / 17 |
+| push, one small commit: CPU ms | 110 / 34 | 89 / 37 | 77 / 37 |
+| geometric mean of the ratios, wall / CPU | 1.793 / 4.124 | 1.340 / 2.876 | 1.276 / 2.466 |
+| grove's process 5 s after the push | 227 MiB | 227 MiB | 228 MiB |
+| the push: container peak | 378 MiB | 375 MiB | 369 MiB |
+| 10 clones at once: container peak | 416 MiB | 394 MiB | 382 MiB |
+| the whole push | 2,186 ms | 2,103 ms | 2,138 ms |
+| idle clone | 1,010 ms | 964 ms | 1,032 ms |
+
+A build that timed every statement of the repo actor (not kept; a local engine on this Mac) showed
+a one-commit push's `receive` taking 38 ms, 25 of them in the commits of five transactions (the
+pack's row, its one chunk, its length, its three index rows, the refs: about 5 ms a commit, 0.2 ms
+a statement), and each git request paying three more calls through the engine than the request
+itself: the front door's `repoId` to the namespace (6 ms) and `resolve` of the actor (2.5 ms), and
+the actor's `checkToken` (6 ms), beside a request of 6 ms. A request is now `gitRoute` and the
+request by the actor's key, and protocol 2's first request is `gitRoute` alone; a small push ran
+two transactions with this change (`PackWriter.end`; one since the section above) and its answer no longer waits 7 to 10 ms for the namespace to
+record `lastPushAt`. A single run's CPU figures move by more than a tenth between runs that changed
+nothing on a path (the push's 110 ms was also seen at 98, 141 and 236), so the two runs above are
+one measurement of the whole and not of any one change.
+
+## A repository keeps 16 MiB of the runs its fetches streamed, where it kept 4 (2026-12-10, `33ebf74` against the change; the Hetzner server, grove on Rivet beside plain git)
+
+An awake clone of expressjs/express (an 11 MiB pack, 32,576 objects) read every chunk of the pack
+from SQLite again, as hex text of twice its bytes: the 4 MiB the repository kept of streamed runs
+(`STREAM_CACHE_BYTES`) held the last four of the pack's eleven. With 16 MiB the clone after the
+first reads none (`test/packed-reads.test.ts`). Medians of 5 runs, grove / plain git, one run of the
+benchmark each:
+
+| | 4 MiB | 16 MiB |
+|---|---|---|
+| clone, awake: wall | 728 / 628 ms | 665 / 637 ms |
+| clone, awake: server CPU | 435 / 114 ms | 361 / 119 ms |
+| grove's process 5 s after the push | 227 MiB | 230 MiB |
+| 10 clones at once: container peak | 416 MiB | 411 MiB |
+| idle clone | 1,010 ms | 969 ms |
+
+A CPU profile of 20 clones on this Mac (a loaded machine, so shares and not times): reading and
+decoding the chunks (`#readRun`, `hexWrite`) was 13% of the main thread's work before and absent
+after. What is left of a clone in grove's process is mostly V8's collector: the bytes a clone
+allocates outside the heap (each piece's own copy, its side-band frames, and the front door's reads
+of the same bytes back from the engine, 33 MiB a clone) start 2.6 mark-compacts a clone, and four
+of the process's helper threads used 14 to 18 ms a clone each beside the main thread's 75. Tried and
+not kept: handing the framing a view of the shared run in place of a copy (26 mark-compacts in 10
+clones became 23), which gives up the copy each fetch is handed (`docs/design.md`, "Stored packs").
+
 ## A push's check offered the pack's commits and trees as they are read (2026-12-09, the changes below against the same with offers; a Linux container on this Mac)
 
 The method and the container of the section below, with `--max-semi-space-size=4` and
@@ -39,6 +398,65 @@ offered check has that time at 95 MiB less. A push's admission reservation falls
 Tried on the Rust side and not kept: fat LTO with one codegen unit (workerd's push 9.3 to 9.6 s
 against 9.1 to 9.5 s); `zlib-rs` as flate2's backend with it (8.9 to 9.2 s, about 3%, and a
 dependency AGENTS.md says to ask about).
+
+## What four clones at once hold on Rivet (2026-12-10)
+
+Four clones at once of cloudflare/workerd (`main`, an 80 MiB pack here, 94 MiB on the server) peaked
+the benchmark's container at 699 MiB. Where the store's process held it, on this Mac (arm64, Node
+24.22.0) against a local engine (`packages/rivet/src/server.ts` with the three test limits raised,
+the VFS page cache at 1,024 pages, the block cache at 32 MiB, `--max-semi-space-size=4`,
+`scripts/perf/memory.cjs` recording `process.memoryUsage()` every 100 ms), and on `node:sqlite`
+without Rivet (`bench:serve`, with `process.memoryUsage()` added at the sampled peak):
+
+| at the peak of four clones | MiB |
+|---|---|
+| `node:sqlite`, no Rivet: ArrayBuffers (the 16 MiB of shared runs, a run being framed and a framed run a fetch) | 43, 52 |
+| `node:sqlite`, no Rivet: heap used / total | 21 to 23 / 88 to 90 |
+| Rivet: ArrayBuffers, three runs | 317, 320, 338 |
+| Rivet: ArrayBuffers just before and just after a forced collection, 0.3, 0.7 and 1.0 s into the clones | 98 and 107, 197 and 205, 307 and 292 |
+| Rivet: ArrayBuffers 0.4 s later, the four responses ended | 23 |
+| Rivet: heap used | 38 to 42 |
+| Rivet: the front door's buffers (the upstream response's `readableLength`, the client response's and its socket's `writableLength`) | 0, 0, 0 at every 100 ms sample |
+| Rivet: bytes the actor's stream had handed to RivetKit and the front door had not yet read from the engine | 22 to 25 |
+
+So the store read no further ahead than one framed run a fetch, the front door queued nothing, and
+the ArrayBuffers were the four packs whole (4 × 79 MiB = 316), alive, and released together at the
+end: RivetKit 3.1.1's response pump keeps every chunk it has read reachable until the response ends
+([rivet-notes](rivet-notes.md#a-streamed-response-keeps-every-chunk-until-it-ends),
+`repros/11-response-chunks.mjs`). Backpressure does reach the read from SQLite: with the four git
+clients stopped (`SIGSTOP`) 0.45 s into the clones, the fetches had handed over 78 MiB and the front
+door had written 53, and both figures stood still for the 4 s the clients were stopped. Those 25 MiB,
+about 6 a fetch, are in RivetKit's native channel (16 chunks of 64 KiB), the engine and the sockets.
+
+The actor now hands the pump each response in one buffer it writes again (`packages/rivet/src/pumped.ts`,
+docs/design.md "Known limits"). The same four clones, locally:
+
+| | before | after |
+|---|---|---|
+| ArrayBuffers at their highest | 317, 320, 338 MiB | 66, 59 MiB |
+| the process's resident memory, from a fresh start to the peak of the first four clones (macOS, whose allocator keeps what it freed) | 160 to 811 MiB | 162 to 451 MiB |
+| four clones at once | 4,303 4,187 4,520 ms | 4,162 4,080 ms |
+| one clone: ArrayBuffers at their highest | | 37, 41 MiB |
+
+Measured again later on the same Mac while three other agents' engines ran (so the times are not
+comparable), each from a fresh start of the process: ArrayBuffers at their highest 321 MiB without
+the change and 70 MiB with it, and the process's resident memory 160 to 750 MiB and 160 to 479 MiB.
+
+On the benchmark server (`scripts/bench.sh`'s `cloudflare` part, one run a column):
+
+| | before | after | after | after |
+|---|---|---|---|---|
+| 4 clones at once: container anon peak | 699 MiB | 485 MiB | 444 MiB | 444 MiB |
+| 5 s after the push: container anon | 519 MiB | 457 MiB | 513 MiB | 484 MiB |
+| 4 clones at once: total | 16,080 ms | 15,493 ms | 16,097 ms | 16,004 ms |
+| 4 clones at once: server CPU | 7,821 ms | 6,283 ms | 7,902 ms | 6,714 ms |
+| clone, awake | 6,525 ms | 6,489 ms | 6,479 ms | 6,522 ms |
+| clone, awake: server CPU | 2,416 ms | 2,529 ms | 2,390 ms | 2,320 ms |
+
+Ten clones of express at once peaked the container at 366 and 362 MiB (416 before the climb, about 400 since).
+What remains at the clones' peak is what the push before them left (the container held 457, 513 and 484
+MiB 5 s after it) and the engine. Locally the engine's resident memory rose from 124 to 328 MiB over
+the first four clones after its start and stayed there over the next four.
 
 ## What the store's process holds during a push and clones, before and after five changes and two settings of its process (2026-12-08, `33ebf74` against the changes; a Linux container on this Mac)
 
@@ -374,7 +792,7 @@ per-statement cost.
 
 ## The store as an agent's workspace on Rivet (2026-12-06, `d06c93c`)
 
-`pnpm --filter grove-rivet bench:workspace` calls the repository and namespace actors through
+The command now called `pnpm --filter grove-rivet bench:workspace --repository` called the repository and namespace actors through
 RivetKit 3.1.1 on the embedded engine. `pnpm --filter grove-rivet bench:workspace --sqlite` runs
 matching changes and reads on a `node:sqlite` file in rollback-journal mode. Both ran on the same
 Hetzner VM (4 Neoverse-N1 arm64 vCPUs, 7,720 MiB RAM, Ubuntu 26.04.1, ext4), with Node 22.23.5

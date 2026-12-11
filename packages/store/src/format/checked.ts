@@ -1,4 +1,4 @@
-import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
+import { CHECK_BYTES, OFFER_RUN_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
 import { type FoundForCheck, ROOT_COMMIT_PARENT, type Sized } from "../db.js";
 import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
@@ -216,7 +216,7 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
 
       const walk = (check ??= guarded(newCheck({ maxBytes })));
 
-      offers ??= new Answers({ answer: (bodies) => walk.offer(bodies) });
+      offers ??= new Answers({ answer: (bodies) => walk.offer(bodies) }, OFFER_RUN_BYTES);
 
       try {
         give(offers);

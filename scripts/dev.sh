@@ -38,8 +38,8 @@ fi
 NODE_MEMORY_ENV="-e MALLOC_MMAP_THRESHOLD_=65536"
 NODE_FLAGS="--max-semi-space-size=4"
 if [ "${GROVE_NODE_DEFAULTS:-0}" = 1 ]; then NODE_MEMORY_ENV=; NODE_FLAGS=; fi
-ENGINE_ENV="-e RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES=33554432"
-[ "${GROVE_ENGINE_DEFAULTS:-0}" = 1 ] && ENGINE_ENV=
+ENGINE_ENV=
+[ "${GROVE_ENGINE_DEFAULTS:-0}" = 1 ] && ENGINE_ENV=" -e GROVE_ENGINE_DEFAULTS=1"
 SELFHOST=${SELFHOST:-0}
 ENVFLAG=; WHERE="with its own engine"
 if [ "$SELFHOST" = 1 ]; then ENVFLAG="--env-file /root/rivet-cp/node.env"; WHERE="on the self-hosted control plane"; fi
@@ -57,7 +57,7 @@ for v in GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATE
 done
 BUILD="cd $DIR && mkdir -p .cargo-registry && podman run --rm --memory $MEM -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
 INSTALL="( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm --memory $MEM -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) )"
-RUNS="--name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $NODE_MEMORY_ENV $SQLITE_ENV $ENGINE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
+RUNS="--name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $NODE_MEMORY_ENV $SQLITE_ENV$ENGINE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
 HEALTH="node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))'"
 cd "$(dirname "$0")/.."
 if [ "$CMD" != start ]; then

@@ -277,6 +277,33 @@ describe("Admission", () => {
     assert.equal(admission.used, 0);
   });
 
+  it("shrinks a held reservation in place and serves the queue with what it gave back, and its release then gives back only what it still holds; growing one, or one no longer held, is refused", async () => {
+    const admission = new Admission(100);
+    const held = await admission.enter(80, 100);
+    const refusal = (shrink: () => void) => assert.throws(shrink, RangeError) ?? "refused";
+
+    assert.ok(held);
+
+    const waiting = admission.enter(50, 500);
+
+    admission.shrink(held, 30);
+
+    const granted = await waiting;
+    const afterShrink = admission.used;
+    const grown = refusal(() => admission.shrink(held, 31));
+
+    held();
+
+    const afterRelease = admission.used;
+    const released = refusal(() => admission.shrink(held, 0));
+
+    granted?.();
+
+    assert.deepEqual({ granted: granted !== null, afterShrink, grown, afterRelease, released, after: admission.used }, {
+      granted: true, afterShrink: 80, grown: "refused", afterRelease: 50, released: "refused", after: 0,
+    });
+  });
+
   it("does not starve gc under a steady stream of foreground requests", async () => {
     const admission = new Admission(1000);
     let stop = false;

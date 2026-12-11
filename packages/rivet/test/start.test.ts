@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createWorkspaceRegistry } from "../src/registry.js";
+import { engineCaps } from "../src/start.js";
 
 const START = fileURLToPath(new URL("../src/start.ts", import.meta.url));
 const EXIT_MS = 30_000;
@@ -31,4 +33,19 @@ it("a start with no engine to use rejects with a ConfigError before it starts an
   `, { NODE_ENV: "production", RIVET_ENDPOINT: "" });
 
   assert.deepEqual({ code, out: out.trim() }, { code: 0, out: "ConfigError" });
+});
+
+it("startGrove caps the engine it starts at a block cache of 32 MiB, unless the cap is set already or GROVE_ENGINE_DEFAULTS=1 asks for RivetKit's default", () => {
+  assert.deepEqual([
+    engineCaps({}),
+    engineCaps({ RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "1048576" }),
+    engineCaps({ GROVE_ENGINE_DEFAULTS: "1" }),
+    engineCaps({ GROVE_ENGINE_DEFAULTS: "0" }),
+  ], [{ RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" }, {}, {}, { RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" }]);
+});
+
+it("the demo's registry runs only the workspace actor", () => {
+  const registry = createWorkspaceRegistry("http://127.0.0.1:6420");
+
+  assert.deepEqual(Object.keys(registry.parseConfig().use), ["workspace"]);
 });

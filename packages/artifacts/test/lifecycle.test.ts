@@ -25,7 +25,7 @@ describe("lifecycle races", () => {
     assert.equal(await first, true);
     assert.equal((await ns.get("r")).id, again.repo.id);
     assert.ok(host.repos.has(again.repo.id));
-    assert.deepEqual(await ns.checkToken(again.repo.id, again.token.plaintext), { read: true, write: true });
+    assert.deepEqual(await ns.gitRoute("r", again.token.plaintext), { id: again.repo.id, access: { read: true, write: true } });
   });
 
   it("a delete can't overtake a make under way; the make finishes whole", async () => {

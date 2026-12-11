@@ -12,6 +12,9 @@ function migrated(): DatabaseSync {
 
   for (const name of SCHEMA_STATEMENTS) db.exec(STATEMENTS[name].text);
 
+  db.exec(STATEMENTS.thinnedTable.text);
+  db.exec(STATEMENTS.thinnedTrigger.text);
+
   db.exec("CREATE TRIGGER quarantine_new AFTER INSERT ON objects BEGIN SELECT 1; END");
 
   return db;
@@ -21,7 +24,7 @@ const textOf = (d: Declared) => (d.kind === "write" && d.values ? d.text.replace
 
 describe("every statement the store runs is declared in statements.ts", () => {
   it("no statement's text holds a comment or a second statement", () => {
-    assert.deepEqual(declared.flatMap(([name, d]) => (/--|\/\*|;/.test(textOf(d)) ? [name] : [])), []);
+    assert.deepEqual(declared.flatMap(([name, d]) => (/--|\/\*|;/.test(textOf(d).replace(/^(CREATE TRIGGER [^;]* BEGIN [^;]*); END$/, "$1 END")) ? [name] : [])), []);
   });
 
   it("every read ends in the LIMIT it declares, but an insert that returns the one row it makes", () => {

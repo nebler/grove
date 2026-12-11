@@ -244,6 +244,38 @@ it("offers past the check's limit are dropped with the graph they built when the
   assert.deepEqual([told(r), r.quarantine, readsNaming(r, tree)], [["refs/heads/main ok"], [], 2]);
 });
 
+it("offers cross to the check a MiB at a time, a larger body alone, and the push lands as read back", async () => {
+  const o = new Objects();
+  const tree = o.tree([["100644", "a", o.blob("a\n")]]);
+  const first = o.commit(tree, [], "pushed", `${"1".repeat(400 << 10)}\n`);
+  const second = o.commit(tree, [first], "pushed", `${"2".repeat(400 << 10)}\n`);
+  const third = o.commit(tree, [second], "pushed", `${"3".repeat(400 << 10)}\n`);
+  const large = o.commit(tree, [third], "pushed", `${"4".repeat(1536 << 10)}\n`);
+  const base = await database(o, 0);
+  const calls: number[] = [];
+
+  class Counting extends addon.CheckWalk {
+    override offer(bodies: Uint8Array) {
+      calls.push(bodies.length);
+
+      return super.offer(bodies);
+    }
+  }
+
+  const offering: NewChecks = () => {
+    const graph = rustChecks(checksOf({ CheckWalk: Counting }))();
+
+    for (const oid of [tree, first, second, third, large]) assert.equal(graph.offer(oid, o.all.get(oid)?.type === "tree" ? "tree" : "commit", o.all.get(oid)?.data ?? Buffer.alloc(0)), true);
+
+    return graph;
+  };
+
+  const r = await run(base, [branch("main", large)], offering);
+
+  assert.deepEqual(calls, [819_618, 409_794, 1_573_058]);
+  assert.deepEqual([told(r), r.quarantine, readsNaming(r, large)], [["refs/heads/main ok"], [], 2]);
+});
+
 describe("a push's check", () => {
   it("a clone-sized first push, from git: every move whole, every object reached out of quarantine", { timeout: 60_000 }, async () => {
     const git = new Git();

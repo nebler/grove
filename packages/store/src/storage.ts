@@ -9,6 +9,10 @@ import { META, type MetaKey, SCHEMA_STATEMENTS, TABLES } from "./statements.js";
 import type { PushedObjects } from "./connected.js";
 
 export async function migrate(d: Db) {
+  const marks = await d.sql.fixed("schemaMarks");
+
+  if (marks.length === 1 && marks[0]?.name === "located_thinned") return;
+
   for (const statement of SCHEMA_STATEMENTS) await d.sql.write(statement);
 
   await d.sql.write("markEmptiedFromFence");
@@ -17,6 +21,9 @@ export async function migrate(d: Db) {
 
   await indexParents(d);
   await d.sql.write("forgetOldMeta");
+  await d.sql.write("thinnedTable");
+  await d.sql.write("thinnedOlderPacks");
+  await d.sql.write("thinnedTrigger");
 }
 
 async function indexParents(d: Db) {
@@ -186,7 +193,7 @@ export async function initSettings(d: Db, s: Settings) {
 }
 
 export async function readSettings(d: Db): Promise<Settings> {
-  return settingsOf(await d.meta(META.defaultBranch), await d.meta(META.readOnly));
+  return (await readWritable(d)).settings;
 }
 
 export async function readHead(d: Db): Promise<Head> {

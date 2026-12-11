@@ -7,13 +7,13 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
 import { promisify } from "node:util";
-import type { Registry } from "grove-rivet";
-import { createClient } from "rivetkit/client";
+import { destroyActor, workspacesOfRun } from "./engine-actors.js";
 
 const PORT = 8791;
 const API = `http://127.0.0.1:${PORT}/api`;
 const CALL_MS = 30_000;
 const GIT_MS = 30_000;
+const ENGINE = { endpoint: "http://127.0.0.1:6420", namespace: "default", token: "default" };
 
 interface Commit {
   oid: string;
@@ -25,17 +25,17 @@ interface Line {
   cloneUrl: string;
   working: boolean;
   error: string | null;
-  fork: { at: string; mode: string } | null;
+  fork: { at: string; ms: number } | null;
   commits: Commit[];
 }
 
 interface State {
-  namespace: string;
+  run: string;
   version: number;
   session: Line;
   forks: Line[];
   branches: { name: string; oid: string }[];
-  repositories: { name: string; role: string; cloneUrl: string }[];
+  workspaces: { name: string; role: string; cloneUrl: string }[];
 }
 
 interface Answer {
@@ -52,7 +52,6 @@ const BUILD = [
   "Start wordfreq: a README and a package",
 ];
 
-const client = createClient<Registry>("http://127.0.0.1:6420");
 const dir = mkdtempSync(join(tmpdir(), "workspace-demo-"));
 let server: ChildProcess;
 let serverLog = "";
@@ -126,7 +125,7 @@ async function clone(url: string): Promise<string> {
 
 const messages = (l: Line) => l.commits.map((c) => c.message);
 
-const sentAt = (s: State) => `version=${s.version}&namespace=${s.namespace}&session=${s.session.name}`;
+const sentAt = (s: State) => `version=${s.version}&run=${s.run}&session=${s.session.name}`;
 
 const fork = (s: State) => post(`/fork?${sentAt(s)}&at=${s.session.commits[0]?.oid}`);
 
@@ -138,10 +137,10 @@ const view = (s: State) => ({ session: s.session.name, forks: s.forks.map((f) =>
 
 async function consistent(): Promise<State> {
   const s = await settled();
-  const listed = await client.namespace.get([s.namespace]).list({ limit: 100 });
+  const listed = await workspacesOfRun(ENGINE, s.run);
 
-  assert.deepEqual(listed.repos.map((r) => r.name).sort(), s.repositories.map((r) => r.name).sort());
-  assert.deepEqual(s.repositories.filter((r) => r.role === "fork").map((r) => r.name), s.forks.map((f) => f.name));
+  assert.deepEqual(listed.map((w) => w.key).sort(), s.workspaces.map((w) => `${s.run}-${w.name}`).sort());
+  assert.deepEqual(s.workspaces.filter((r) => r.role === "fork").map((r) => r.name), s.forks.map((f) => f.name));
 
   for (const line of [s.session, ...s.forks]) {
     assert.equal(line.error, null, `${line.name}: ${line.error}`);
@@ -150,7 +149,7 @@ async function consistent(): Promise<State> {
 
   for (const f of s.forks) assert.ok(f.commits.some((c) => c.oid === f.fork?.at), `${f.name} does not hold its fork point`);
 
-  for (const r of s.repositories) await git("-C", await clone(r.cloneUrl), "fsck", "--strict", "--no-progress");
+  for (const r of s.workspaces) await git("-C", await clone(r.cloneUrl), "fsck", "--strict", "--no-progress");
 
   return s;
 }
@@ -169,9 +168,8 @@ describe("the workspace demo", () => {
   after(async () => {
     const s = await state().catch(() => null);
 
-    for (const r of s?.repositories ?? []) await client.namespace.get([s?.namespace ?? ""]).delete(r.name);
+    for (const w of s === null ? [] : await workspacesOfRun(ENGINE, s.run)) await destroyActor(ENGINE, w.id);
 
-    await client.dispose();
     server.kill("SIGTERM");
 
     if (server.exitCode === null) await once(server, "exit");
@@ -267,15 +265,15 @@ describe("the workspace demo", () => {
     await consistent();
   });
 
-  step("an action naming another repository, another run of the server or an inexact version is refused and changes nothing", async () => {
+  step("an action naming another workspace, another run of the server or an inexact version is refused and changes nothing", async () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
-    const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
+    const earlier = s.workspaces.find((r) => r.role === "earlier session")?.name;
 
     const answers = await Promise.all([
-      post(`/fork?version=${s.version}&namespace=${s.namespace}&session=${earlier}&at=${tip}`),
-      post(`/fork?version=${s.version}&namespace=ws-another-run&session=${s.session.name}&at=${tip}`),
-      post(`/fork?version=1${"0".repeat(57)}&namespace=${s.namespace}&session=${s.session.name}&at=${tip}`),
+      post(`/fork?version=${s.version}&run=${s.run}&session=${earlier}&at=${tip}`),
+      post(`/fork?version=${s.version}&run=ws-another-run&session=${s.session.name}&at=${tip}`),
+      post(`/fork?version=1${"0".repeat(57)}&run=${s.run}&session=${s.session.name}&at=${tip}`),
     ]);
 
     assert.deepEqual(answers.map((a) => a.status), [409, 409, 400]);
@@ -294,8 +292,8 @@ describe("the workspace demo", () => {
 
   step("a rewind sent against an earlier session is refused and changes nothing", async () => {
     const s = await state();
-    const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
-    const stale = await post(`/continue?version=${s.version - 1}&namespace=${s.namespace}&session=${earlier}&oid=${s.session.commits[4]?.oid}`);
+    const earlier = s.workspaces.find((r) => r.role === "earlier session")?.name;
+    const stale = await post(`/continue?version=${s.version - 1}&run=${s.run}&session=${earlier}&oid=${s.session.commits[4]?.oid}`);
 
     assert.equal(stale.status, 409);
     assert.match(stale.body.error ?? "", /has changed since/);

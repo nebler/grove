@@ -3,12 +3,12 @@ import { describe, it } from "node:test";
 import { exportsOf } from "./source-guards.js";
 
 describe("the package's entries", () => {
-  it("the root exports the file store, refs, history, upkeep, errors and the Sql seam, packs in and out (a fetch's pack and options, a push's result), and nothing of git's HTTP", () => {
+  it("the root exports the file store, refs, history, upkeep, errors and the limits a host reads (a path, a file, the paths and the bytes of one read, what a read holds for each byte it reads, an error's text, how long a stream waits to be read), the Sql seam, packs in and out (a fetch's pack and options, a push's result), and nothing of git's HTTP", () => {
     assert.deepEqual(exportsOf("index.ts"), [
-      "Admission", "BusyError", "Change", "CommitInfo", "CommitInput", "CommitOptions", "CommitTime", "Committed", "ConflictError", "ExportedFile", "FileChange", "FileMode",
-      "GcOutcome", "GcResult", "Hooks", "InputError", "Lent", "LentSql", "LimitError", "Limits", "Log", "LogOptions", "MAX_PATH", "Metrics", "NotFoundError", "ObjectType", "PackStream", "PathStat",
-      "Person", "ReadOnlyError", "ReceiveResult", "RefChange", "RefMove", "RefResult", "Repository", "RepositoryOptions", "Row", "SealOptions", "SendOptions", "Settings", "Sql", "SqlValue", "TreeEntry",
-      "defaultLimits", "fullRef", "minBudget", "silent", "unlimited", "validRefName", "worstCase",
+      "Admission", "BusyError", "Change", "CommitInfo", "CommitInput", "CommitOptions", "CommitTime", "Committed", "ConflictError", "ERROR_TEXT_LIMIT", "ExportedFile", "FileChange", "FileMode",
+      "GcOutcome", "GcResult", "Hooks", "InputError", "Lent", "LentSql", "LimitError", "Limits", "Log", "LogOptions", "MAX_PATH", "MAX_READ_BYTES", "MAX_READ_PATHS", "Metrics", "NotFoundError", "ObjectType", "PackStream", "PathStat",
+      "Person", "READ_HELD_PER_BYTE", "ReadOnlyError", "ReceiveResult", "RefChange", "RefMove", "RefResult", "Repository", "RepositoryOptions", "Row", "STREAM_IDLE_MS", "SealOptions", "SendOptions", "Settings", "Sql", "SqlValue", "TreeEntry",
+      "closeOnStreamEnd", "defaultLimits", "fileLimit", "fullRef", "minBudget", "silent", "unlimited", "validRefName", "worstCase",
     ]);
   });
 

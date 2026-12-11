@@ -3,7 +3,7 @@ mod tags;
 
 pub use table::Known;
 
-use super::names::{self, How, Name};
+use super::names::{self, How, Name, Path};
 use super::plan::{Plan, SendPlace};
 use super::{Budget, Found, Limits, Read, WalkError};
 use crate::object::{self, Link, ObjectError, ObjectId, ObjectType};
@@ -25,11 +25,21 @@ pub struct Select {
     send_order: Vec<ObjectId>,
     tagged: Vec<ObjectId>,
     tag_levels: usize,
-    names: Vec<Name>,
-    named: Vec<ObjectId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TreeAt {
+    id: ObjectId,
+    at: Path,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NamedAt {
+    tree: TreeAt,
+    named_as: NamedAs,
+    by: ObjectId,
+}
+
 enum Phase {
     Round,
     Expand { asked: bool },
@@ -76,10 +86,25 @@ enum RoundEnd {
     AnotherRound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TreeWalk {
-    ClientHas,
+struct TreeWalk {
+    names: Vec<Name>,
+    named: Vec<ObjectId>,
+    mode: TreeMode,
+}
+
+enum TreeMode {
     ToSend,
+    BesideTheClients(TreePaths),
+}
+
+#[derive(Default)]
+struct TreePaths {
+    sent_before_the_trees: usize,
+    level_paths: Vec<TreeAt>,
+    name_paths: Vec<Path>,
+    named_to_send: Vec<NamedAt>,
+    client_trees_below: Vec<TreeAt>,
+    paths_to_send: Vec<Path>,
 }
 
 enum Next {
@@ -128,8 +153,6 @@ impl Select {
             send_order: Vec::new(),
             tagged: Vec::new(),
             tag_levels: 0,
-            names: Vec::new(),
-            named: Vec::new(),
         };
         let (g, h) = (&mut select.graph, &mut select.history);
 
@@ -154,9 +177,7 @@ impl Select {
     }
 
     pub fn step(&mut self, max_ids: usize) -> Result<SelectStep<'_>, WalkError> {
-        if self.phase == Phase::Broken {
-            return Err(WalkError::Broken);
-        }
+        self.check_unbroken()?;
 
         let next = self.advance(max_ids);
 
@@ -168,7 +189,7 @@ impl Select {
             Next::Hand { start, end } => {
                 let ids = self.level.get(start..end);
 
-                match (self.phase, ids) {
+                match (&self.phase, ids) {
                     (Phase::Round, Some(ids)) => Ok(SelectStep::Look(ids)),
                     (Phase::Border, Some(ids)) => Ok(SelectStep::Commits(ids)),
                     (Phase::Trees(_), Some(ids)) => Ok(SelectStep::Trees(ids)),
@@ -193,9 +214,7 @@ impl Select {
     }
 
     pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
-        if self.phase == Phase::Broken {
-            return Err(WalkError::Broken);
-        }
+        self.check_unbroken()?;
 
         let taken = self.take(id, found);
 
@@ -203,9 +222,7 @@ impl Select {
     }
 
     pub fn page(&mut self, page: Page<'_>) -> Result<(), WalkError> {
-        if self.phase == Phase::Broken {
-            return Err(WalkError::Broken);
-        }
+        self.check_unbroken()?;
 
         let taken = self.take_page(page);
 
@@ -366,22 +383,25 @@ impl Select {
                 RoundEnd::HistoryDone => self.end_history(),
                 RoundEnd::AnotherRound => self.begin_round(),
             },
-            Phase::Border => self.begin_trees_the_client_has(),
-            Phase::Trees(TreeWalk::ClientHas) if self.next.is_empty() => self.begin_trees_to_send(),
-            Phase::Trees(TreeWalk::ToSend) if self.next.is_empty() => {
-                self.level.clear();
-
-                if self.include_tag {
-                    self.phase = Phase::TagRefs { asked: false };
-                    Ok(())
-                } else {
-                    self.finish()
+            Phase::Border => self.begin_trees(),
+            Phase::Trees(ref mut trees) => {
+                match &mut trees.mode {
+                    TreeMode::BesideTheClients(paths) => {
+                        paths.next_level(&mut self.graph, &mut self.send_order, &mut self.level)?;
+                        if !self.level.is_empty() {
+                            return Ok(());
+                        }
+                        paths.remove_known(&mut self.graph, &mut self.send_order)?;
+                    }
+                    TreeMode::ToSend if !self.next.is_empty() => {
+                        std::mem::swap(&mut self.level, &mut self.next);
+                        self.next.clear();
+                        return Ok(());
+                    }
+                    TreeMode::ToSend => {}
                 }
-            }
-            Phase::Trees(_) => {
-                std::mem::swap(&mut self.level, &mut self.next);
-                self.next.clear();
-                Ok(())
+                trees.free(self.graph.budget())?;
+                self.end_trees()
             }
             Phase::Tags => self.next_tags(),
             Phase::Expand { .. } | Phase::TagRefs { .. } | Phase::Done | Phase::Broken => {
@@ -544,11 +564,11 @@ impl Select {
         Ok(())
     }
 
-    fn begin_trees_the_client_has(&mut self) -> Result<(), WalkError> {
+    fn begin_trees(&mut self) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
         g.meet(&self.next)?;
-        self.level.clear();
+        let mut paths = TreePaths::default();
 
         for t in &self.next {
             let rank = g.rank(t)?;
@@ -557,22 +577,18 @@ impl Select {
 
             if !g.flags(rank)?.has(KNOWN) {
                 g.set(rank, KNOWN)?;
-                g.budget().reserve(&mut self.level, 1)?;
-                self.level.push(*t);
+                g.budget().reserve(&mut paths.level_paths, 1)?;
+                paths.level_paths.push(TreeAt {
+                    id: *t,
+                    at: Path::ROOT,
+                });
             }
         }
 
-        self.next.clear();
-        self.phase = Phase::Trees(TreeWalk::ClientHas);
+        let client_trees = paths.level_paths.len();
 
-        Ok(())
-    }
-
-    fn begin_trees_to_send(&mut self) -> Result<(), WalkError> {
-        let g = &mut self.graph;
-
+        paths.sent_before_the_trees = self.send_order.len();
         g.meet(&self.trees_to_send_from)?;
-        self.level.clear();
 
         for t in &self.trees_to_send_from {
             let rank = g.rank(t)?;
@@ -581,32 +597,57 @@ impl Select {
 
             if !g.flags(rank)?.has_any(KNOWN | SENT) {
                 send(g, &mut self.send_order, *t, rank)?;
-                g.budget().reserve(&mut self.level, 1)?;
-                self.level.push(*t);
+                g.budget().reserve(&mut paths.level_paths, 1)?;
+                paths.level_paths.push(TreeAt {
+                    id: *t,
+                    at: Path::ROOT,
+                });
             }
         }
 
         g.budget()
             .free(std::mem::take(&mut self.trees_to_send_from))?;
-        self.next.clear();
-        self.phase = Phase::Trees(TreeWalk::ToSend);
 
+        let nothing_to_send = paths.level_paths.len() == client_trees;
+
+        if nothing_to_send {
+            paths.level_paths.clear();
+        }
+
+        paths.prepare_level(g, &mut self.level)?;
+        self.next.clear();
+        let mode = if client_trees == 0 {
+            paths.free(g.budget())?;
+            TreeMode::ToSend
+        } else {
+            TreeMode::BesideTheClients(paths)
+        };
+        self.phase = Phase::Trees(TreeWalk {
+            names: Vec::new(),
+            named: Vec::new(),
+            mode,
+        });
         Ok(())
+    }
+
+    fn end_trees(&mut self) -> Result<(), WalkError> {
+        self.level.clear();
+
+        if self.include_tag {
+            self.phase = Phase::TagRefs { asked: false };
+            Ok(())
+        } else {
+            self.finish()
+        }
     }
 
     fn finish(&mut self) -> Result<(), WalkError> {
         let budget = self.graph.budget();
 
-        for v in [
-            &mut self.level,
-            &mut self.next,
-            &mut self.tagged,
-            &mut self.named,
-        ] {
+        for v in [&mut self.level, &mut self.next, &mut self.tagged] {
             budget.free(std::mem::take(v))?;
         }
 
-        budget.free(std::mem::take(&mut self.names))?;
         self.phase = Phase::Done;
 
         Ok(())
@@ -636,7 +677,7 @@ impl Select {
             Found::Body(Read::Tag, body) => (Some(body), Some(ObjectType::Tag)),
         };
 
-        match (self.phase, body, kind) {
+        match (&mut self.phase, body, kind) {
             (Phase::Round, _, None) => Ok(()),
             (Phase::Round, _, Some(kind @ (ObjectType::Tree | ObjectType::Blob))) => {
                 g.set_kind(rank, kind)
@@ -660,61 +701,25 @@ impl Select {
                 Ok(())
             }
             (Phase::Border, _, _) => Ok(()),
-            (Phase::Trees(walk), Some(body), Some(ObjectType::Tree)) => {
-                self.read_tree(id, body, walk)
+            (Phase::Trees(trees), Some(body), Some(ObjectType::Tree)) => {
+                trees.read(g, id, rank, body, &mut self.send_order, &mut self.next)
             }
-            (Phase::Trees(TreeWalk::ClientHas), _, _) => Ok(()),
-            (Phase::Trees(TreeWalk::ToSend), _, None) => Err(WalkError::Absent { id }),
-            (Phase::Trees(TreeWalk::ToSend), _, Some(_)) => Err(WalkError::Partial { id }),
+            (
+                Phase::Trees(TreeWalk {
+                    mode: TreeMode::BesideTheClients(_),
+                    ..
+                }),
+                _,
+                _,
+            ) if !g.flags(rank)?.has(SENT) => Ok(()),
+            (Phase::Trees(_), _, None) => Err(WalkError::Absent { id }),
+            (Phase::Trees(_), _, Some(_)) => Err(WalkError::Partial { id }),
             (Phase::Tags, Some(body), Some(ObjectType::Tag)) => self.read_followed(id, rank, body),
             (Phase::Tags, _, _) => Ok(()),
             (Phase::Expand { .. } | Phase::TagRefs { .. } | Phase::Done | Phase::Broken, _, _) => {
                 Err(WalkError::Invariant("an id out where none is handed out"))
             }
         }
-    }
-
-    fn read_tree(&mut self, id: ObjectId, body: &[u8], walk: TreeWalk) -> Result<(), WalkError> {
-        let g = &mut self.graph;
-
-        names::fetch_tree(id, body, &mut self.names, g.budget())?;
-        g.count(self.names.len())?;
-        self.named.clear();
-        g.budget().reserve(&mut self.named, self.names.len())?;
-        self.named.extend(self.names.iter().map(|n| n.id));
-        g.meet(&self.named)?;
-
-        for name in &self.names {
-            let rank = g.rank(&name.id)?;
-            let named_as = match name.how {
-                How::Ask => NamedAs::Tree,
-                How::Meet => NamedAs::File,
-            };
-
-            g.named(name.id, rank, named_as)?;
-
-            let flags = g.flags(rank)?;
-            let fresh = match walk {
-                TreeWalk::ToSend => !flags.has_any(KNOWN | SENT),
-                TreeWalk::ClientHas => !flags.has(KNOWN),
-            };
-
-            if !fresh {
-                continue;
-            }
-
-            match walk {
-                TreeWalk::ToSend => send(g, &mut self.send_order, name.id, rank)?,
-                TreeWalk::ClientHas => g.set(rank, KNOWN)?,
-            }
-
-            if named_as == NamedAs::Tree {
-                g.budget().reserve(&mut self.next, 1)?;
-                self.next.push(name.id);
-            }
-        }
-
-        Ok(())
     }
 
     fn take_page(&mut self, page: Page<'_>) -> Result<(), WalkError> {
@@ -756,6 +761,245 @@ impl Select {
 
     fn send(&mut self, id: ObjectId, rank: Rank) -> Result<(), WalkError> {
         send(&mut self.graph, &mut self.send_order, id, rank)
+    }
+}
+
+impl TreeWalk {
+    fn read(
+        &mut self,
+        g: &mut Graph,
+        id: ObjectId,
+        rank: Rank,
+        body: &[u8],
+        send_order: &mut Vec<ObjectId>,
+        next: &mut Vec<ObjectId>,
+    ) -> Result<(), WalkError> {
+        match &mut self.mode {
+            TreeMode::ToSend => names::fetch_tree(id, body, &mut self.names, g.budget())?,
+            TreeMode::BesideTheClients(paths) => {
+                let at = paths
+                    .level_paths
+                    .binary_search_by_key(&id, |t| t.id)
+                    .ok()
+                    .and_then(|k| paths.level_paths.get(k))
+                    .ok_or(WalkError::Invariant("a tree read that is at no path"))?
+                    .at;
+
+                names::fetch_tree_at(
+                    id,
+                    body,
+                    at,
+                    &mut self.names,
+                    &mut paths.name_paths,
+                    g.budget(),
+                )?;
+            }
+        }
+        g.count(self.names.len())?;
+        self.named.clear();
+        g.budget().reserve(&mut self.named, self.names.len())?;
+        self.named.extend(self.names.iter().map(|n| n.id));
+        g.meet(&self.named)?;
+
+        if let TreeMode::BesideTheClients(paths) = &mut self.mode {
+            return paths.record(g, id, rank, &self.names);
+        }
+
+        for name in &self.names {
+            let rank = g.rank(&name.id)?;
+            let named_as = match name.how {
+                How::Ask => NamedAs::Tree,
+                How::Meet => NamedAs::File,
+            };
+
+            g.named(name.id, rank, named_as)?;
+
+            if g.flags(rank)?.has_any(KNOWN | SENT) {
+                continue;
+            }
+
+            send(g, send_order, name.id, rank)?;
+
+            if named_as == NamedAs::Tree {
+                g.budget().reserve(next, 1)?;
+                next.push(name.id);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn free(&mut self, budget: &mut Budget) -> Result<(), WalkError> {
+        budget.free(std::mem::take(&mut self.names))?;
+        budget.free(std::mem::take(&mut self.named))?;
+        match &mut self.mode {
+            TreeMode::ToSend => Ok(()),
+            TreeMode::BesideTheClients(paths) => paths.free(budget),
+        }
+    }
+}
+
+impl TreePaths {
+    fn record(
+        &mut self,
+        g: &mut Graph,
+        id: ObjectId,
+        rank: Rank,
+        names: &[Name],
+    ) -> Result<(), WalkError> {
+        let the_client_has_it = g.flags(rank)?.has(KNOWN);
+
+        for (name, &below) in names.iter().zip(&self.name_paths) {
+            let named = g.rank(&name.id)?;
+            let named_as = match name.how {
+                How::Ask => NamedAs::Tree,
+                How::Meet => NamedAs::File,
+            };
+            let tree = TreeAt {
+                id: name.id,
+                at: below,
+            };
+
+            g.named(name.id, named, named_as)?;
+
+            if !the_client_has_it {
+                if !g.flags(named)?.has_any(KNOWN | SENT) {
+                    g.budget().reserve(&mut self.named_to_send, 1)?;
+                    self.named_to_send.push(NamedAt {
+                        tree,
+                        named_as,
+                        by: id,
+                    });
+                }
+
+                continue;
+            }
+
+            g.set(named, KNOWN)?;
+
+            if named_as == NamedAs::Tree {
+                g.budget().reserve(&mut self.client_trees_below, 1)?;
+                self.client_trees_below.push(tree);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn next_level(
+        &mut self,
+        g: &mut Graph,
+        send_order: &mut Vec<ObjectId>,
+        level: &mut Vec<ObjectId>,
+    ) -> Result<(), WalkError> {
+        g.count(self.named_to_send.len())?;
+        g.count(self.client_trees_below.len())?;
+        self.level_paths.clear();
+
+        for named in &self.named_to_send {
+            if !g.flags(g.rank(&named.by)?)?.has(KNOWN) {
+                continue;
+            }
+
+            g.set(g.rank(&named.tree.id)?, KNOWN)?;
+
+            if named.named_as == NamedAs::Tree {
+                g.budget().reserve(&mut self.client_trees_below, 1)?;
+                self.client_trees_below.push(named.tree);
+            }
+        }
+
+        for named in &self.named_to_send {
+            let rank = g.rank(&named.tree.id)?;
+
+            if g.flags(rank)?.has_any(KNOWN | SENT) {
+                continue;
+            }
+
+            send(g, send_order, named.tree.id, rank)?;
+
+            if named.named_as == NamedAs::Tree {
+                g.set(rank, LISTED)?;
+                g.budget().reserve(&mut self.level_paths, 1)?;
+                self.level_paths.push(named.tree);
+            }
+        }
+
+        self.named_to_send.clear();
+        self.pair_client_trees(g)?;
+        self.prepare_level(g, level)
+    }
+
+    fn pair_client_trees(&mut self, g: &mut Graph) -> Result<(), WalkError> {
+        self.paths_to_send.clear();
+        g.budget()
+            .reserve(&mut self.paths_to_send, self.level_paths.len())?;
+        self.paths_to_send
+            .extend(self.level_paths.iter().map(|t| t.at));
+        self.paths_to_send.sort_unstable();
+
+        for tree in &self.client_trees_below {
+            if self.paths_to_send.binary_search(&tree.at).is_err() {
+                continue;
+            }
+
+            let rank = g.rank(&tree.id)?;
+
+            if !g.flags(rank)?.has(LISTED) {
+                g.set(rank, LISTED)?;
+                g.budget().reserve(&mut self.level_paths, 1)?;
+                self.level_paths.push(*tree);
+            }
+        }
+
+        self.client_trees_below.clear();
+
+        for tree in &self.level_paths {
+            g.unset(g.rank(&tree.id)?, LISTED)?;
+        }
+
+        Ok(())
+    }
+
+    fn prepare_level(&mut self, g: &mut Graph, level: &mut Vec<ObjectId>) -> Result<(), WalkError> {
+        level.clear();
+        g.budget().reserve(level, self.level_paths.len())?;
+        level.extend(self.level_paths.iter().map(|t| t.id));
+        self.level_paths.sort_unstable_by_key(|t| t.id);
+
+        Ok(())
+    }
+
+    fn remove_known(&self, g: &mut Graph, send_order: &mut Vec<ObjectId>) -> Result<(), WalkError> {
+        let broken = WalkError::Invariant("the objects sent are fewer than they were");
+        let mut kept = self.sent_before_the_trees;
+
+        g.count(send_order.len())?;
+
+        for at in self.sent_before_the_trees..send_order.len() {
+            let id = *send_order.get(at).ok_or(broken)?;
+            let rank = g.rank(&id)?;
+
+            if g.flags(rank)?.has(KNOWN) {
+                g.unset(rank, SENT)?;
+                continue;
+            }
+
+            *send_order.get_mut(kept).ok_or(broken)? = id;
+            kept = kept.checked_add(1).ok_or(broken)?;
+        }
+
+        send_order.truncate(kept);
+
+        Ok(())
+    }
+
+    fn free(&mut self, budget: &mut Budget) -> Result<(), WalkError> {
+        budget.free(std::mem::take(&mut self.level_paths))?;
+        budget.free(std::mem::take(&mut self.client_trees_below))?;
+        budget.free(std::mem::take(&mut self.name_paths))?;
+        budget.free(std::mem::take(&mut self.paths_to_send))?;
+        budget.free(std::mem::take(&mut self.named_to_send))
     }
 }
 

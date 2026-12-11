@@ -33,6 +33,18 @@ function serviceOf(url: URL): { service: Service; advertisement: boolean } | nul
   return { service: name, advertisement };
 }
 
+const asksV2 = (gitProtocol: string) => gitProtocol.split(":").includes("version=2");
+
+const UPLOAD_PACK_ADVERTISEMENT_HEADERS = { "content-type": "application/x-git-upload-pack-advertisement", "cache-control": "no-cache" };
+
+let capabilities: Buffer | null = null;
+
+const uploadPackCapabilities = () => (capabilities ??= advertisement("git-upload-pack", [], { target: "", id: null }, true));
+
+export function uploadPackV2Advertisement(gitProtocol: string): { headers: Record<string, string>; body: Buffer } | null {
+  return asksV2(gitProtocol) ? { headers: UPLOAD_PACK_ADVERTISEMENT_HEADERS, body: uploadPackCapabilities() } : null;
+}
+
 export async function gitHttp(repo: Repository, request: Request, access: Access): Promise<GitHttpResult> {
   const found = serviceOf(new URL(request.url));
 
@@ -50,7 +62,7 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
     return { response: text(readOnly ? "repository is read-only" : "token is read-only", 403) };
   }
 
-  const v2 = (request.headers.get("git-protocol") ?? "").split(":").includes("version=2");
+  const v2 = asksV2(request.headers.get("git-protocol") ?? "");
 
   try {
     if (advertisement) return { response: await advertisementOf(repo, service, defaultBranch, v2) };
@@ -66,8 +78,10 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 }
 
 async function advertisementOf(repo: GitHttpRepository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
+  if (v2 && service === "git-upload-pack") return new Response(byteView(uploadPackCapabilities()), { headers: UPLOAD_PACK_ADVERTISEMENT_HEADERS });
+
   const meter = fetchMeter();
-  const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
+  const refs = await repo.refs(meter);
   const listed: AdvertisedRef[] = [];
 
   const peeled = service === "git-upload-pack" && refs.size ? await repo.peelMany(
@@ -174,6 +188,7 @@ async function uploadPackV2(
 type Fetch = Extract<FetchV2, { command: "fetch" }>;
 
 const sendOptions = (request: Fetch): SendOptions => ({
+  shared: true,
   ofs: request.ofsDelta,
   thin: request.thinPack,
   includeTag: request.includeTag,
@@ -218,7 +233,7 @@ async function uploadPackV1(repo: GitHttpRepository, body: Buffer, meter: Meter,
 
   if (negotiation === "pending") return bytes(pkt("NAK\n"), UPLOAD_RESULT);
 
-  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false }, meter, takeAdmit?.()), framing);
+  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false, shared: framing !== "raw" }, meter, takeAdmit?.()), framing);
 }
 
 type Framing = { packet: number } | "raw";

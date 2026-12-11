@@ -1,43 +1,30 @@
 import assert from "node:assert/strict";
 import { after, before, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Registry } from "grove-rivet";
-import { type Grove, startGrove } from "grove-rivet/start";
+import type { WorkspaceRegistry } from "grove-rivet";
+import { type Grove, startWorkspaces } from "grove-rivet/start";
 import { createClient } from "rivetkit/client";
+import { destroyActor, workspacesOfRun } from "./engine-actors.js";
 import { type Actors, Session, actorsOf } from "./session.js";
 
 const FAILING = "try1-tests";
 const NO_TOKEN = `injected: no token for ${FAILING}`;
-const NO_MOVE = "injected: no ref move";
+const NO_MOVE = "injected: no branch move";
+const RIVET_FORK_DEPTH = 16;
 
 let grove: Grove;
-let client: ReturnType<typeof createClient<Registry>>;
+let client: ReturnType<typeof createClient<WorkspaceRegistry>>;
 const sessions: Session[] = [];
 
-function tokenFailsFor(repo: string, actors: Actors): Actors {
+function failing(actors: Actors, action: string, error: string, which: (key: string) => boolean): Actors {
   return {
-    repo: actors.repo,
-    namespace: (name) => {
-      const ns = actors.namespace(name);
+    fork: actors.fork,
+    workspace: (key) => {
+      const workspace = actors.workspace(key);
 
-      return {
-        create: (...args) => ns.create(...args),
-        fork: (...args) => ns.fork(...args),
-        createToken: (...args) => (args[0] === repo ? Promise.reject(new Error(NO_TOKEN)) : ns.createToken(...args)),
-      };
-    },
-  };
-}
-
-function refMovesFail(actors: Actors): Actors {
-  return {
-    namespace: actors.namespace,
-    repo: (namespace, id) => {
-      const repo = actors.repo(namespace, id);
-
-      return new Proxy(repo, {
+      return new Proxy(workspace, {
         get: (target, prop) => {
-          if (prop === "updateRefs") return () => Promise.reject(new Error(NO_MOVE));
+          if (prop === action && which(key)) return () => Promise.reject(new Error(error));
 
           // SAFETY: every other property is read from the actor handle unchanged.
           return target[prop as keyof typeof target];
@@ -61,19 +48,21 @@ async function started(actors: Actors, commits: number) {
 }
 
 async function listed(session: Session) {
-  return (await client.namespace.get([session.namespace]).list({ limit: 100 })).repos.map((r) => r.name).sort();
+  return (await workspacesOfRun(grove.engine, session.run)).map((w) => w.key.slice(session.run.length + 1)).sort();
 }
 
+const sentOf = (s: Awaited<ReturnType<Session["state"]>>) => ({ run: s.run, session: s.session.name, version: s.version });
+
 before(async () => {
-  grove = await startGrove(undefined, 0, "127.0.0.1");
-  client = createClient<Registry>(grove.engine);
+  grove = await startWorkspaces(undefined, 0, "127.0.0.1");
+  client = createClient<WorkspaceRegistry>(grove.engine);
 });
 
 after(async () => {
   for (const session of sessions) {
-    for (const r of (await session.state()).repositories) await client.namespace.get([session.namespace]).delete(r.name);
-
     await session.close();
+
+    for (const w of await workspacesOfRun(grove.engine, session.run)) await destroyActor(grove.engine, w.id);
   }
 
   await client.dispose();
@@ -81,15 +70,15 @@ after(async () => {
 });
 
 it("a fork whose read token fails after its actor exists stays listed, with its error and no clone URL", async () => {
-  const { session, s } = await started(tokenFailsFor(FAILING, actorsOf(client)), 2);
+  const { session, s } = await started(failing(actorsOf(client), "readToken", NO_TOKEN, (key) => key.endsWith(`-${FAILING}`)), 2);
 
-  await assert.rejects(session.act({ namespace: s.namespace, session: s.session.name, version: s.version }, { kind: "fork", at: s.session.commits[0]?.oid ?? "" }), { message: `the fork failed: ${NO_TOKEN}` });
+  await assert.rejects(session.act(sentOf(s), { kind: "fork", at: s.session.commits[0]?.oid ?? "" }), { message: `the fork failed: ${NO_TOKEN}` });
 
   const shown = await session.state();
 
-  assert.deepEqual(shown.repositories.map((r) => r.name).sort(), await listed(session));
+  assert.deepEqual(shown.workspaces.map((w) => w.name).sort(), await listed(session));
   assert.deepEqual(shown.forks, []);
-  assert.deepEqual(shown.repositories.map((r) => [r.name, r.role, r.error, r.cloneUrl === null]), [
+  assert.deepEqual(shown.workspaces.map((r) => [r.name, r.role, r.error, r.cloneUrl === null]), [
     ["workspace", "session", null, false],
     ["try1-tests", "fork not kept", NO_TOKEN, true],
     ["try1-cli", "fork not kept", null, false],
@@ -97,19 +86,46 @@ it("a fork whose read token fails after its actor exists stays listed, with its 
   ]);
 });
 
-it("forks whose move back to an older commit fails stay listed, each with its error and its clone URL", async () => {
-  const { session, s } = await started(refMovesFail(actorsOf(client)), 3);
+it("forks whose branch move back to an older commit fails stay listed, each with its error and its clone URL", async () => {
+  const { session, s } = await started(failing(actorsOf(client), "moveBranch", NO_MOVE, () => true), 3);
 
-  await assert.rejects(session.act({ namespace: s.namespace, session: s.session.name, version: s.version }, { kind: "fork", at: s.session.commits[1]?.oid ?? "" }), { message: `the fork failed: ${[NO_MOVE, NO_MOVE, NO_MOVE].join("; ")}` });
+  await assert.rejects(session.act(sentOf(s), { kind: "fork", at: s.session.commits[1]?.oid ?? "" }), { message: `the fork failed: ${[NO_MOVE, NO_MOVE, NO_MOVE].join("; ")}` });
 
   const shown = await session.state();
 
-  assert.deepEqual(shown.repositories.map((r) => r.name).sort(), await listed(session));
+  assert.deepEqual(shown.workspaces.map((w) => w.name).sort(), await listed(session));
   assert.deepEqual(shown.forks, []);
-  assert.deepEqual(shown.repositories.map((r) => [r.name, r.role, r.error, r.cloneUrl === null]), [
+  assert.deepEqual(shown.workspaces.map((r) => [r.name, r.role, r.error, r.cloneUrl === null]), [
     ["workspace", "session", null, false],
     ["try1-tests", "fork not kept", NO_MOVE, false],
     ["try1-cli", "fork not kept", NO_MOVE, false],
     ["try1-speed", "fork not kept", NO_MOVE, false],
   ]);
+});
+
+it("a session forked and kept 16 times is refused a 17th fork at Rivet's fork depth, with its version as it was and every workspace listed", { timeout: 120_000 }, async () => {
+  const { session } = await started(actorsOf(client), 1);
+
+  for (let round = 1; round <= RIVET_FORK_DEPTH; round++) {
+    const s = await session.state();
+
+    await session.act(sentOf(s), { kind: "fork", at: s.session.commits[0]?.oid ?? "" });
+
+    const forked = await session.state();
+
+    await session.act(sentOf(forked), { kind: "keep", name: `try${round}-cli` });
+  }
+
+  const deepest = await session.state();
+  const key = `${session.run}-try${RIVET_FORK_DEPTH}-cli`;
+
+  await assert.rejects(session.act(sentOf(deepest), { kind: "fork", at: deepest.session.commits[0]?.oid ?? "" }), {
+    message: `refused: try${RIVET_FORK_DEPTH}-cli can't be forked: workspace ${key} is ${RIVET_FORK_DEPTH} forks deep, Rivet's fork depth: it can't be forked`,
+  });
+
+  const shown = await session.state();
+
+  assert.deepEqual([shown.version, shown.session.name, shown.forks], [deepest.version, `try${RIVET_FORK_DEPTH}-cli`, []]);
+  assert.deepEqual(shown.workspaces.map((w) => w.name).sort(), await listed(session));
+  assert.equal(shown.workspaces.length, 1 + 3 * RIVET_FORK_DEPTH);
 });

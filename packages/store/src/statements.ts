@@ -1,4 +1,4 @@
-import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, SMALL_PACK_BYTES } from "./limits.js";
+import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
 import type { Row, SqlValue } from "./sql.js";
 
@@ -185,6 +185,7 @@ export const PARENT_INDEX_ID_COST_BYTES = 100;
 
 const REF_NAME = MAX_REF_NAME_BYTES;
 const KIND = 13;
+const SCHEMA_NAME = 15;
 const PROBLEM = 4096;
 const META_VALUE = 4096;
 
@@ -207,7 +208,7 @@ const SCHEMA = {
 // SAFETY: Object.keys of a literal object lists exactly its keys.
 export const SCHEMA_STATEMENTS = Object.keys(SCHEMA) as (keyof typeof SCHEMA)[];
 
-const TABLES = ["objects", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs"] as const;
+const TABLES = ["objects", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs", "thinned"] as const;
 
 const statementsOf = <T extends Record<string, string>>(texts: T) =>
   // SAFETY: one write is made for each key of texts, under that key.
@@ -327,6 +328,16 @@ export const STATEMENTS = {
     limit: GC_PAGE_ROWS, params: none, most: () => GC_PAGE_ROWS, columns: { id: NUMBER },
   }),
   quarantineIds: write({ text: "INSERT OR IGNORE INTO quarantine (oid) SELECT value FROM json_each(?)", params: (oids: string[]) => [ids(oids)] }),
+  thinnedTable: write({ text: "CREATE TABLE IF NOT EXISTS thinned (pack INTEGER PRIMARY KEY)", params: none }),
+  thinnedOlderPacks: write({
+    text: "INSERT OR IGNORE INTO thinned (pack) SELECT id FROM packs WHERE NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'located_thinned')",
+    params: none,
+  }),
+  thinnedTrigger: write({
+    text: "CREATE TRIGGER IF NOT EXISTS located_thinned AFTER DELETE ON located WHEN (SELECT state FROM packs WHERE id = old.pack) = 'live' BEGIN INSERT OR IGNORE INTO thinned (pack) VALUES (old.pack); END",
+    params: none,
+  }),
+  forgetThinned: write({ text: "DELETE FROM thinned WHERE pack = ?", params: (pack: number) => [pack] }),
   deleteEntriesAt: write({ text: "DELETE FROM located WHERE pack = ? AND at IN (SELECT value FROM json_each(?))", params: (pack: number, ats: number[]) => [pack, JSON.stringify(ats)] }),
   restoreObjects: write({
     text: "INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES {values}",
@@ -371,7 +382,12 @@ export const STATEMENTS = {
       SELECT ?, j.value ->> 0, unhex(j.value ->> 1), j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5, unhex(j.value ->> 6) FROM json_each(?) j`,
     params: (pack: number, rows: readonly (readonly SqlValue[])[]) => [pack, rowsOf(rows, [NUMBER, ID, TYPE, NUMBER, NUMBER, NUMBER, ID])],
   }),
-  deleteLocatedOfPack: write({ text: "DELETE FROM located WHERE pack = ?", params: (pack: number) => [pack] }),
+  packQuarantined: write({ text: "UPDATE packs SET state = 'quarantine' WHERE id = ?", params: (pack: number) => [pack] }),
+  locatedAtsOfPack: page<{ at: number }, [pack: number]>({
+    text: `SELECT at FROM located WHERE pack = ? ORDER BY at LIMIT ${LOCATED_TRANSACTION_ROWS}`,
+    limit: LOCATED_TRANSACTION_ROWS, params: (pack) => [pack], most: () => LOCATED_TRANSACTION_ROWS, columns: { at: NUMBER },
+  }),
+  deleteLocatedBetween: write({ text: "DELETE FROM located WHERE pack = ? AND at BETWEEN ? AND ?", params: (pack: number, first: number, last: number) => [pack, first, last] }),
   chunkSeqsOfPack: page<{ seq: number }, [pack: number]>({
     text: `SELECT seq FROM pack_chunks WHERE pack = ? ORDER BY seq LIMIT ${CHUNK_DELETE_ROWS}`,
     limit: CHUNK_DELETE_ROWS, params: (pack) => [pack], most: () => CHUNK_DELETE_ROWS, columns: { seq: NUMBER },
@@ -491,8 +507,8 @@ export const STATEMENTS = {
     limit: 2, params: (wants) => [JSON.stringify(wants)], most: one, columns: { clean: NUMBER, tips: NUMBER, wanted: NUMBER },
   }),
   livePackCount: fixed<{ n: number }, []>({ text: "SELECT count(*) AS n FROM packs WHERE state = 'live' LIMIT 2", limit: 2, params: none, most: one, columns: { n: NUMBER } }),
-  livePacksToCopy: charged<{ id: number; bytes: number; rows: number; head: string }, [count: number]>({
-    text: `SELECT id, bytes, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows,
+  livePacksToCopy: charged<{ id: number; bytes: number; rows: number | null; head: string }, [count: number]>({
+    text: `SELECT id, bytes, CASE WHEN EXISTS (SELECT 1 FROM thinned t WHERE t.pack = packs.id) THEN (SELECT count(*) FROM located WHERE pack = packs.id) END AS rows,
           (SELECT hex(substr(z, 9, 4)) FROM pack_chunks c WHERE c.pack = packs.id AND c.seq = 0) AS head FROM packs WHERE state = 'live' ORDER BY id LIMIT ?`,
     limit: "?", params: none, most: (count) => count,
     columns: { id: NUMBER, bytes: NUMBER, rows: NUMBER, head: 8 }, sized: {},
@@ -547,6 +563,14 @@ export const STATEMENTS = {
     charge: (_, fit) => ({ bytes: fit * PARENT_INDEX_ID_COST_BYTES }),
     used: (rows) => rows.length * PARENT_INDEX_ID_COST_BYTES,
   }),
+  nearestAncestors: charged<{ oid: string }, [oids: string[], most: number]>({
+    text: `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
+       SELECT oid FROM walk WHERE oid <> '' LIMIT ?`,
+    limit: "?", params: (oids, most) => [JSON.stringify(oids), most], most: (_, most) => most,
+    columns: { oid: ID }, sized: {},
+    charge: (_, most) => ({ bytes: most * PARENT_INDEX_ID_COST_BYTES }),
+    used: (rows) => rows.length * PARENT_INDEX_ID_COST_BYTES,
+  }),
   singleParentLine: charged<{ oid: string; n: number }, [oid: string, most: number]>({
     text: `WITH RECURSIVE line(oid, n) AS (SELECT ?, 0
         UNION ALL SELECT p.parent, l.n + 1 FROM line l JOIN parents p ON p.oid = l.oid
@@ -563,6 +587,10 @@ export const STATEMENTS = {
     columns: { type: TYPE }, sized: { prefix: HEX_PER_BYTE },
     charge: () => ({ bytes: TIP_PREFIX_BYTES }),
     used: () => 0,
+  }),
+  schemaMarks: fixed<{ name: string }, []>({
+    text: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6",
+    limit: 6, params: none, most: () => 5, columns: { name: SCHEMA_NAME },
   }),
   trigger: fixed<{ one: number }, [name: string]>({ text: "SELECT 1 AS one FROM sqlite_master WHERE type = 'trigger' AND name = ? LIMIT 2", limit: 2, params: (name) => [name], most: one, columns: { one: NUMBER } }),
   commitsAfter: page<{ oid: string }, [after: string]>({

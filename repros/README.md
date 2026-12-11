@@ -549,3 +549,23 @@ smaller differences between configurations are reproducible.
 Question: these are bounded process-wide caches that can benefit later reads, and actor sleep does
 not close the engine; could the embedded defaults or an idle cache policy trade some of that reuse
 for lower memory on small hosts?
+
+## 11. A streamed response's chunks
+
+`node --expose-gc 11-response-chunks.mjs` and `node --expose-gc 11-response-chunks.mjs alone`: the
+loop of rivetkit 3.1.1's `pumpResponseBody` (`src/registry/native-http.ts`) over a body of 100 chunks
+of 1 MiB, with a turn of the event loop where the pump awaits its native write, and a forced
+collection every 25 chunks; `alone` awaits each read without racing it against the promise that
+settles when the receiver goes. Unlike the others it starts no actor and no engine, and it runs
+anywhere. Run on 2026-12-10 on Node 24.22.0 (macOS, arm64):
+
+```
+read raced against cancelled   25 chunks of 1 MiB written  ArrayBuffers after GC  26 MiB
+read raced against cancelled   50 chunks of 1 MiB written  ArrayBuffers after GC  51 MiB
+read raced against cancelled   75 chunks of 1 MiB written  ArrayBuffers after GC  76 MiB
+read raced against cancelled  100 chunks of 1 MiB written  ArrayBuffers after GC 100 MiB
+read awaited alone            25 chunks of 1 MiB written  ArrayBuffers after GC   2 MiB
+read awaited alone            50 chunks of 1 MiB written  ArrayBuffers after GC   2 MiB
+read awaited alone            75 chunks of 1 MiB written  ArrayBuffers after GC   2 MiB
+read awaited alone           100 chunks of 1 MiB written  ArrayBuffers after GC   1 MiB
+```

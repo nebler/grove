@@ -1,4 +1,4 @@
-import { GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
+import { EXPORT_PIECE_BYTES, GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
 import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
 import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
@@ -70,6 +70,8 @@ function askedPaths(paths: string[], meter: Meter): string[] {
 
   return asked;
 }
+
+const exportPieces = (file: ExportedFile) => Math.max(1, Math.ceil(file.bytes.byteLength / EXPORT_PIECE_BYTES));
 
 function checkOid(oid: string) {
   if (!isOid(oid)) throw new InputError(`not an object id: ${oid.slice(0, 100)}`);
@@ -331,7 +333,7 @@ export class Repository {
       const { oid, commit } = await commitAt(walk, ref);
       const files = exportedFiles(walk, commit.tree, dir, () => walk.metered(readMeter()));
 
-      return { commit: oid, files: releaseOnStreamEndOrIdle(files, release, this.#idleMs, `the files were not read for ${this.#idleMs / 1000} s; the export was aborted`) };
+      return { commit: oid, files: releaseOnStreamEndOrIdle(files, release, this.#idleMs, `the files were not read for ${this.#idleMs / 1000} s; the export was aborted`, exportPieces) };
     } catch (e) {
       release();
       throw e;

@@ -28,6 +28,9 @@ interface Listed {
   name?: string;
 }
 
+const tablesNamed = async (sql: Sql, names: string[]) =>
+  (await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?)) ORDER BY name", JSON.stringify(names))).map((r) => r.name);
+
 function adler32(data: Buffer): Buffer {
   let [a, b] = [1, 0];
 
@@ -329,7 +332,7 @@ describe("writes", () => {
         await sql.execute(TRIGGER);
         await new Repository(sql).migrate();
         await agrees(sql);
-        assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+        assert.deepEqual((await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'trigger'")).map((r) => r.name), ["located_thinned"]);
       }
 
       const asked: string[] = [];
@@ -629,6 +632,34 @@ describe("writes", () => {
     }
   });
 
+  it("a start of a store that holds the migration's mark asks SQLite one question, and a first start runs all 21 steps with the mark's last, so a step added must move the mark", async () => {
+    const sql = memorySql();
+    const run: string[] = [];
+    const start = () => new Repository(spied(sql, (q) => void run.push(q))).migrate();
+
+    await start();
+    assert.deepEqual({ statements: run.length, first: run[0], last: run.at(-1) }, {
+      statements: 21,
+      first: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6",
+      last: "CREATE TRIGGER IF NOT EXISTS located_thinned AFTER DELETE ON located WHEN (SELECT state FROM packs WHERE id = old.pack) = 'live' BEGIN INSERT OR IGNORE INTO thinned (pack) VALUES (old.pack); END",
+    });
+    run.length = 0;
+    await start();
+    assert.deepEqual(run, ["SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6"]);
+  });
+
+  it("a start of a store that holds a table an older version left runs every step of the migration though the newest table is there", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+    await sql.execute("CREATE TABLE exports (path TEXT)");
+
+    const run: string[] = [];
+
+    await new Repository(spied(sql, (q) => void run.push(q))).migrate();
+    assert.deepEqual({ statements: run.length, tables: await tablesNamed(sql, ["exports", "thinned"]) }, { statements: 21, tables: ["thinned"] });
+  });
+
   it("opens an older store and indexes its valid commits even if one published commit has an invalid parent", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
@@ -649,7 +680,7 @@ describe("writes", () => {
     await reopened.migrate();
     assert.equal(await reopened.resolve("legacy"), invalid);
     assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row })), [{ oid: commit, parent: "" }]);
-    assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+    assert.deepEqual((await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'trigger'")).map((r) => r.name), ["located_thinned"]);
   });
 
   it("a published commit the strict reader refuses, a parent line that is no id, is still read by log, read and stat", async () => {

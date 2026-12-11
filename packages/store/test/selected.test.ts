@@ -65,16 +65,16 @@ describe("the choice of what a fetch sends", () => {
 
   after(() => git.remove());
 
-  const incremental = ["lookup objects 2", "read chunks", ...Array<string>(9).fill("lookup objects 2"), ...Array<string>(12).fill("lookup objects 1"), "lookup objects 10"];
+  const incremental = ["lookup objects 2", "read chunks", ...Array<string>(9).fill("lookup objects 2"), ...Array<string>(10).fill("lookup objects 1"), "lookup objects 11"];
   const tags = ["list tags", "lookup objects 2", "lookup objects 1"];
   const chunk = () => git.pack(["main", "refs/tags/v1", "refs/tags/v1-again"], "--delta-base-offset").length;
 
   const cases = [
     { what: "a clone with include-tag", want: "main", have: [], includeTag: true, thin: false, objects: 94, deltas: 29, spent: 10_240, items: 99_998,
       statements: ["expand parents", "lookup objects 30", "read chunks", "lookup objects 30", "lookup objects 1", ...tags, "lookup objects 94", "lookup bases"] },
-    { what: "a thin incremental fetch", want: "main", have: ["main~10"], includeTag: false, thin: true, objects: 30, deltas: 9, spent: 5_793, items: 100_000,
+    { what: "a thin incremental fetch", want: "main", have: ["main~10"], includeTag: false, thin: true, objects: 30, deltas: 9, spent: 5_757, items: 100_000,
       statements: [...incremental, "lookup objects 30", "lookup bases"] },
-    { what: "a non-thin incremental fetch with include-tag", want: "main", have: ["main~10"], includeTag: true, thin: false, objects: 32, deltas: 9, spent: 6_005, items: 99_998,
+    { what: "a non-thin incremental fetch with include-tag", want: "main", have: ["main~10"], includeTag: true, thin: false, objects: 32, deltas: 9, spent: 5_969, items: 99_998,
       statements: [...incremental, ...tags, "lookup objects 32", "lookup bases"] },
     { what: "a fetch of what the client has", want: "main~12", have: ["main~3"], includeTag: false, thin: true, objects: 0, deltas: 0, spent: 3_059, items: 100_000,
       statements: ["lookup objects 2", "read chunks", ...Array<string>(8).fill("lookup objects 2")] },

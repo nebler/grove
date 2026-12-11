@@ -371,9 +371,15 @@ export class Db {
 
       const [loose] = await tx.sql.fixed("looseCount");
 
+      const copied = packs.map((p) => {
+        const count = Number.parseInt(p.head, 16);
+
+        return { id: p.id, bytes: p.bytes, rows: p.rows ?? count, count };
+      });
+
       return {
-        objects: packs.reduce((n, p) => n + p.rows, loose?.n ?? 0),
-        packs: packs.map((p) => ({ id: p.id, bytes: p.bytes, rows: p.rows, count: Number.parseInt(p.head, 16) })),
+        objects: copied.reduce((n, p) => n + p.rows, loose?.n ?? 0),
+        packs: copied,
         lastLoose: loose?.last ?? 0,
       };
     });
@@ -381,6 +387,10 @@ export class Db {
 
   storedBytes(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
     return this.#packs.bytesBetween(pack, from, to);
+  }
+
+  sharedRuns(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
+    return this.#packs.runsBetween(pack, from, to);
   }
 
   storedEntries(list: Packed[]): Promise<Buffer[]> {
@@ -550,6 +560,12 @@ export class Db {
     const rows = await this.sql.charged(this.meter, "ancestors", oids, fit);
 
     return rows.map((r) => r.oid);
+  }
+
+  async nearestAncestors(oids: string[], most: number): Promise<string[]> {
+    if (this.meter.left("bytes") < most * PARENT_INDEX_ID_COST_BYTES) return [];
+
+    return (await this.sql.charged(this.meter, "nearestAncestors", oids, most)).map((r) => r.oid);
   }
 
   async singleParentLine(oid: string, most: number): Promise<{ oid: string; n: number }> {

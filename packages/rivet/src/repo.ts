@@ -3,17 +3,19 @@ import {
   readFile, readLog, readTree, refMoves,
 } from "grove-artifacts";
 import {
-  Admission, BusyError, type CommitInput, LimitError, type Limits, type RefMove, Repository, type Sql, worstCase,
+  Admission, BusyError, type CommitInput, ERROR_TEXT_LIMIT, LimitError, type Limits, Repository, type Sql, worstCase,
 } from "grove-store";
 import { type Access, gitHttp } from "grove-git";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
-import { action } from "./errors.js";
+import { action } from "./artifacts-errors.js";
 import { actorLog } from "./log.js";
+import { asyncGeneratorToReadableStream, pumped } from "./pumped.js";
 import type { Registry } from "./registry.js";
 import { checkPageCache } from "./sqlite-settings.js";
+import { carriedBase64, carriedEncoded, storeActions } from "./store-actions.js";
 import { pauseHooks, testHooksOn } from "./test-hooks.js";
-import { GC_SOON_MS, type UpkeepCtx, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
+import { GC_SOON_MS, type UpkeepCtx, announce, gcAfterWrite, gcIfNeeded } from "./upkeep.js";
 
 export interface RepoInput {
   defaultBranch: string;
@@ -30,6 +32,7 @@ export interface RepoCtx extends UpkeepCtx {
   db: Sql;
   vars: Vars;
   key: string[];
+  waitUntil(promise: Promise<unknown>): void;
 }
 
 export interface RepoRequestClient {
@@ -38,46 +41,18 @@ export interface RepoRequestClient {
   };
   namespace: {
     get(key: string[]): {
-      checkToken(id: string, token: string): Promise<Access | null>;
       pushed(id: string, at: string): Promise<void>;
     };
   };
 }
 
-function repoOf(c: RepoCtx, admission: Admission, limits: Limits): Repository {
-  if (!c.vars.repo) {
-    const log = actorLog(c.key);
-
-    c.vars.repo = new Repository(c.db, { log, limits, hooks: pauseHooks(c.vars, log), admission });
-  }
-
-  return c.vars.repo;
-}
+const repoStore = (admission: Admission, limits: Limits) => storeActions<RepoCtx, CommitInput>({
+  admission, limits, logOf: (c) => actorLog(c.key), hooksOf: (c, log) => pauseHooks(c.vars, log), run: action, commitInput, refMoves,
+});
 
 const REPO_ACTION_TIMEOUT_MS = 10 * 60_000;
-const ERROR_TEXT_LIMIT = 300;
 
-function base64(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
-}
-
-async function encoded(read: Promise<Uint8Array | null>): Promise<string | null> {
-  const bytes = await read;
-
-  return bytes && base64(bytes);
-}
-
-function extractBearerOrBasicToken(req: Request): string | null {
-  const header = req.headers.get("x-grove-authorization") ?? "";
-
-  if (header.startsWith("Bearer ")) return header.slice(7);
-
-  if (!header.startsWith("Basic ")) return null;
-
-  const decoded = Buffer.from(header.slice(6), "base64").toString();
-
-  return decoded.slice(decoded.indexOf(":") + 1);
-}
+const GRANTED = new Map<string, Access>([["read", { read: true, write: false }], ["write", { read: true, write: true }]]);
 
 const NO_ACCESS: Access = { read: false, write: false };
 
@@ -151,16 +126,15 @@ async function handleGitHttpRequest(
   id: string,
   client: RepoRequestClient,
 ): Promise<Response> {
-  const token = extractBearerOrBasicToken(req);
-  const access = token ? await client.namespace.get([ns]).checkToken(id, token) : null;
+  const access = GRANTED.get(req.headers.get("x-grove-access") ?? "") ?? NO_ACCESS;
 
   try {
-    const { response, push } = await gitHttp(repo, req, access ?? NO_ACCESS);
+    const { response, push } = await gitHttp(repo, req, access);
 
     if (push?.moved.length) {
       announce(c, push.moved);
-      await client.namespace.get([ns]).pushed(id, new Date().toISOString())
-        .catch((e: Error) => actorLog(c.key).warn("lastPushAt not recorded", { error: e.message }));
+      c.waitUntil(client.namespace.get([ns]).pushed(id, new Date().toISOString())
+        .catch((e: Error) => actorLog(c.key).warn("lastPushAt not recorded", { error: e.message })));
     }
 
     return response;
@@ -175,7 +149,7 @@ export function repoRequestHandler(admission: Admission, limits: Limits = LIMITS
   const cloneBytes = fetchBytes + pushBytes;
   const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes));
   const cloneAdmissions: CloneAdmissions = { admission, cloneGate, pushBytes, cloneBytes };
-  const repoFor = (c: RepoCtx) => repoOf(c, admission, limits);
+  const repoFor = repoStore(admission, limits).repoOf;
 
   return async (c: RepoCtx, req: Request, client: RepoRequestClient): Promise<Response> => {
     const url = new URL(req.url);
@@ -192,7 +166,8 @@ export function repoRequestHandler(admission: Admission, limits: Limits = LIMITS
 }
 
 export function repoActor(admission: Admission, limits: Limits = LIMITS) {
-  const repoFor = (c: RepoCtx) => repoOf(c, admission, limits);
+  const store = repoStore(admission, limits);
+  const repoFor = store.repoOf;
   const handleRequest = repoRequestHandler(admission, limits);
 
   return actor({
@@ -205,9 +180,9 @@ export function repoActor(admission: Admission, limits: Limits = LIMITS) {
       checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
       await gcIfNeeded(c, repoFor(c), GC_SOON_MS);
     },
-    onRequest: (c, req): Promise<Response> => handleRequest(c, req, c.client<Registry>()),
+    onRequest: async (c, req): Promise<Response> => pumped(await handleRequest(c, req, c.client<Registry>())),
     actions: {
-      info: (c) => action(async () => {
+      info: (c) => store.runCarried(async () => {
         const r = repoFor(c);
 
         return {
@@ -220,55 +195,27 @@ export function repoActor(admission: Admission, limits: Limits = LIMITS) {
           sqlite: (await c.db.nativeMetrics?.()) ?? null,
         };
       }),
-      commit: (c, input: CommitInput) => action(async () => {
-        const repo = repoFor(c);
-
-        try {
-          const result = await repo.commit(commitInput(input));
-
-          announce(c, [result.moved]);
-
-          return result;
-        } finally {
-          await gcAfterWrite(c, repo, actorLog(c.key));
-        }
-      }),
-      updateRefs: (c, moves: RefMove[]) => action(async () => {
-        const repo = repoFor(c);
-        const result = await repo.updateRefs(refMoves(moves));
-
-        announce(c, result.moved);
-        await gcAfterWrite(c, repo, actorLog(c.key));
-
-        return result;
-      }),
-      rewind: (c, name: string, move: { expect: string; to: string; keepAs: string }) => action(async () => {
-        const repo = repoFor(c);
-        const rewound = await repo.rewind(name, move);
-
-        announce(c, [rewound.kept, rewound.moved]);
-        await gcAfterWrite(c, repo, actorLog(c.key));
-
-        return rewound;
-      }),
-      read: (c, ref: string, path: string) => action(() => encoded(repoFor(c).read(ref, path))),
-      stat: (c, ref: string, path: string) => action(() => repoFor(c).stat(ref, path)),
-      list: (c, ref: string, path?: string) => action(() => repoFor(c).list(ref, path ?? "")),
-      log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoFor(c).log(ref, opts ?? {})),
-      diff: (c, from: string, to: string) => action(() => repoFor(c).diff(from, to)),
-      readCommit: (c, oid: string) => action(() => repoFor(c).readCommit(oid)),
-      readTree: (c, oid: string) => action(() => repoFor(c).readTree(oid)),
-      readBlob: (c, oid: string) => action(() => encoded(repoFor(c).readBlob(oid))),
-      artifactsLog: (c, opts?: LogOpts) => action(async () => readLog(repoFor(c), logOpts(opts))),
+      commit: store.commit,
+      updateRefs: store.updateRefs,
+      rewind: store.rewind,
+      read: (c, ref: string, path: string) => action(() => carriedEncoded(repoFor(c).read(ref, path))),
+      stat: store.stat,
+      list: store.list,
+      log: store.log,
+      diff: store.diff,
+      readCommit: store.readCommit,
+      readTree: (c, oid: string) => store.runCarried(() => repoFor(c).readTree(oid)),
+      readBlob: (c, oid: string) => action(() => carriedEncoded(repoFor(c).readBlob(oid))),
+      artifactsLog: (c, opts?: LogOpts) => store.runCarried(async () => readLog(repoFor(c), logOpts(opts))),
       artifactsReadCommit: (c, hash: string) => action(async () => readCommit(repoFor(c), checkHash(hash))),
-      artifactsReadTree: (c, hash: string) => action(async () => readTree(repoFor(c), checkHash(hash))),
-      artifactsReadBlob: (c, hash: string) => action(async () => encoded(readBlob(repoFor(c), checkHash(hash)))),
+      artifactsReadTree: (c, hash: string) => store.runCarried(async () => readTree(repoFor(c), checkHash(hash))),
+      artifactsReadBlob: (c, hash: string) => action(async () => carriedEncoded(readBlob(repoFor(c), checkHash(hash)))),
       artifactsReadFile: (c, args: FileArgs) => action(async () => {
         const file = await readFile(repoFor(c), fileArgs(args));
 
-        return file === null ? null : { bytes: base64(file.bytes), type: file.type };
+        return file === null ? null : { bytes: carriedBase64(file.bytes), type: file.type };
       }),
-      gc: (c) => action(() => runGc(c, repoFor(c))),
+      gc: store.gc,
       seal: (c, policy: ForkPolicy) => action(async () => {
         const repo = repoFor(c);
 
@@ -287,20 +234,6 @@ export function repoActor(admission: Admission, limits: Limits = LIMITS) {
 
         return true;
       },
-    },
-  });
-}
-
-export function asyncGeneratorToReadableStream(chunks: AsyncGenerator<Uint8Array>): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    async pull(ctl) {
-      const { value, done } = await chunks.next();
-
-      if (done) ctl.close();
-      else ctl.enqueue(value);
-    },
-    async cancel() {
-      await chunks.return(undefined);
     },
   });
 }

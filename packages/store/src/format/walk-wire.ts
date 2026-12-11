@@ -82,11 +82,13 @@ export function unpackPlanEntries(packedEntries: Uint8Array): Entry[] {
 
 export class Answers {
   readonly #walk: { answer(bytes: Uint8Array): void };
+  readonly #runBytes: number;
   #buffer = Buffer.alloc(0);
   #at = 0;
 
-  constructor(walk: { answer(bytes: Uint8Array): void }) {
+  constructor(walk: { answer(bytes: Uint8Array): void }, runBytes = RUN_BYTES) {
     this.#walk = walk;
+    this.#runBytes = runBytes;
   }
 
   missing(oid: string) {
@@ -119,7 +121,7 @@ export class Answers {
   body(oid: string, type: WalkBodyType, data: Buffer) {
     const length = BODY_HEADER_BYTES + data.length;
 
-    if (length > RUN_BYTES) {
+    if (length > this.#runBytes) {
       this.flush();
       this.#walk.answer(writeBodyAnswer(Buffer.allocUnsafe(length), 0, oid, type, data));
 
@@ -138,7 +140,7 @@ export class Answers {
   }
 
   #reserve(length: number): number {
-    if (this.#at + length > RUN_BYTES) this.flush();
+    if (this.#at + length > this.#runBytes) this.flush();
 
     const need = this.#at + length;
 
@@ -147,7 +149,7 @@ export class Answers {
 
       while (room < need) room *= 2;
 
-      const grown = Buffer.allocUnsafe(Math.min(room, RUN_BYTES));
+      const grown = Buffer.allocUnsafe(Math.min(room, this.#runBytes));
 
       this.#buffer.copy(grown, 0, 0, this.#at);
       this.#buffer = grown;

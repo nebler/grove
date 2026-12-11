@@ -7,6 +7,7 @@ import { accessors, unkept } from "./source-guards.js";
 
 const ALLOWED = {
   "body.ts#parts": "a request body's pieces, which BodyBytes's callers hold to their byte limit before they append",
+  "admission.ts#held": "one entry for each reservation held, which its release deletes, not data",
   "admission.ts#queue": "one waiter for each caller waiting for admission, not data",
   "lock.ts#queue": "one waiter for each caller waiting for the repository's lock, not data",
   "packs.ts#blocks": "at most HELD_BLOCKS blocks of a push, a constant, inside PUSH_HELD_BYTES that admission reserves",

@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { LIMITS } from "grove-artifacts";
-import { Repository } from "grove-store";
+import { type CommitInput, Repository } from "grove-store";
 import { createClient } from "rivetkit/client";
 import { type SqliteFile, sqliteFile } from "../../../examples/workspace/sqlite.js";
 import { FILES, below, firstTree, pathOf, smallChange, smallFile } from "../../store/scripts/workspace-data.js";
 import { spied } from "../../store/test/sqlite.js";
-import type { Registry } from "../src/registry.js";
+import { destroyActor, workspacesOfRun } from "../../../demo/workspace/engine-actors.js";
+import { type Registry, type WorkspaceRegistry, forkWorkspace, workspaceClient } from "../src/registry.js";
+import { encodeWireCommit } from "../src/wire-commit.js";
 
 const COMMITS = 1_000;
 const FIRST_TREE_RUNS = 3;
@@ -28,13 +30,53 @@ interface Counters {
 }
 
 interface Host {
-  kind: "actor" | "sqlite";
+  kind: "repository" | "workspace" | "sqlite";
   counters: Counters;
   create(name: string): Promise<Workspace>;
   fork(source: string, name: string): Promise<Workspace>;
   idle(): Promise<void>;
   reopen(name: string): Workspace;
   close(): Promise<void>;
+}
+
+function workspaceHost(): Host {
+  const engine = { endpoint: process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420", namespace: "default", token: "default" };
+  const client = createClient<WorkspaceRegistry>(engine);
+  const run = `workspace-bench-${randomUUID()}`;
+  const key = (name: string) => `${run}-${name}`;
+
+  function opened(name: string, create: boolean) {
+    const handle = create ? client.workspace.getOrCreate([key(name)]) : client.workspace.get([key(name)]);
+    const ws = workspaceClient(handle);
+
+    return { ...ws, commit: (input: CommitInput) => ws.commit(encodeWireCommit(input)) };
+  }
+
+  return {
+    kind: "workspace",
+    counters: { statements: 0, requestBytes: 0, responseBytes: 0 },
+    create: async (name) => {
+      const ws = opened(name, true);
+
+      await ws.branches();
+
+      return ws;
+    },
+    fork: async (source, name) => {
+      await forkWorkspace(client.workspace, key(source), key(name));
+
+      return opened(name, false);
+    },
+    idle: () => setTimeout(IDLE_MS),
+    reopen: (name) => opened(name, false),
+    close: async () => {
+      try {
+        for (const actor of (await workspacesOfRun(engine, run)).reverse()) await destroyActor(engine, actor.id);
+      } finally {
+        await client.dispose();
+      }
+    },
+  };
 }
 
 function actorHost(): Host {
@@ -99,7 +141,7 @@ function actorHost(): Host {
   };
 
   return {
-    kind: "actor",
+    kind: "repository",
     counters,
     create: async (name) => opened(name, (await namespace.create(name)).id),
     fork: async (source, name) => {
@@ -200,9 +242,19 @@ function spread(values: number[]) {
 function report(host: Host, operation: string, samples: Sample[]) {
   const pick = (key: keyof Sample) => spread(samples.map((sample) => sample[key]));
 
-  console.log(JSON.stringify({ operation, ms: pick("ms"),
-    ...(host.kind === "actor" ? { requestBytes: pick("requestBytes"), responseBytes: pick("responseBytes") } : { statements: pick("statements") }),
-  }));
+  const result = { operation, ms: pick("ms") };
+
+  switch (host.kind) {
+    case "workspace":
+      console.log(JSON.stringify(result));
+      break;
+    case "repository":
+      console.log(JSON.stringify({ ...result, requestBytes: pick("requestBytes"), responseBytes: pick("responseBytes") }));
+      break;
+    case "sqlite":
+      console.log(JSON.stringify({ ...result, statements: pick("statements") }));
+      break;
+  }
 }
 
 async function repeated<T>(host: Host, name: string, n: number, prepare: () => () => Promise<T>, check: (value: T) => void) {
@@ -319,9 +371,17 @@ async function bench(host: Host, warmOnly: boolean) {
 
 const args = process.argv.slice(2);
 
-if (args.some((arg) => arg !== "--sqlite" && arg !== "--warm-only")) throw new Error("usage: workspace-actor-bench.ts [--sqlite] [--warm-only]");
+if (args.some((arg) => !["--sqlite", "--repository", "--warm-only"].includes(arg)) || (args.includes("--sqlite") && args.includes("--repository"))) {
+  throw new Error("usage: workspace-actor-bench.ts [--sqlite | --repository] [--warm-only]");
+}
 
-const host = args.includes("--sqlite") ? sqliteHost() : actorHost();
+function chosenHost() {
+  if (args.includes("--sqlite")) return sqliteHost();
+
+  return args.includes("--repository") ? actorHost() : workspaceHost();
+}
+
+const host = chosenHost();
 
 try {
   await bench(host, args.includes("--warm-only"));

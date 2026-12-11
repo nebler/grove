@@ -11,176 +11,82 @@
 
 mod common;
 
-use common::select::{Asked, Store};
-use grove_format::object::{ObjectId, ObjectType};
-use grove_format::walk::Entry;
+use common::select::{Asked, Expected, vector_cases as cases};
+use grove_format::object::ObjectId;
 use std::collections::BTreeSet;
 
-const CASES: &[u8] = include_bytes!("select-vectors.bin");
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn byte(&mut self) -> u8 {
-        let (&b, rest) = self.0.split_first().unwrap();
-
-        self.0 = rest;
-        b
-    }
-
-    fn count(&mut self) -> usize {
-        let (n, rest) = self.0.split_at(4);
-
-        self.0 = rest;
-        u32::from_le_bytes(n.try_into().unwrap()) as usize
-    }
-
-    fn bytes(&mut self) -> &'a [u8] {
-        let n = self.count();
-        let (b, rest) = self.0.split_at(n);
-
-        self.0 = rest;
-        b
-    }
-
-    fn id(&mut self) -> ObjectId {
-        ObjectId::from_hex(self.bytes()).unwrap()
-    }
-
-    fn maybe_id(&mut self) -> Option<ObjectId> {
-        let hex = self.bytes();
-
-        (!hex.is_empty()).then(|| ObjectId::from_hex(hex).unwrap())
-    }
-
-    fn ids(&mut self) -> Vec<ObjectId> {
-        (0..self.count()).map(|_| self.id()).collect()
-    }
+#[test]
+fn the_fixture_holds_42_recordings_and_32_cases_from_git() {
+    let all = cases();
+    let git = all
+        .iter()
+        .filter(|c| matches!(c.expected, Expected::Git { .. }))
+        .count();
+    assert_eq!((all.len(), git), (74, 32));
 }
 
-struct Case {
-    what: String,
-    store: Store,
-    wants: Vec<ObjectId>,
-    common: Vec<ObjectId>,
-    include_tag: bool,
-    thin: bool,
-    selected: Vec<ObjectId>,
-    known: Vec<ObjectId>,
-    plan: Vec<Entry>,
-    deltas: usize,
-    lookups: Vec<(u8, Vec<ObjectId>)>,
-}
-
-fn cases() -> Vec<Case> {
-    let mut r = Reader(CASES);
-    let mut cases = Vec::new();
-
-    while !r.0.is_empty() {
-        let what = String::from_utf8(r.bytes().to_vec()).unwrap();
-        let mut store = Store {
-            by_id: true,
-            ..Store::default()
+#[test]
+fn the_sparse_walk_and_its_plan_send_gits_selection_and_only_the_recorded_extras() {
+    for c in cases() {
+        let Expected::Git { mut sparse, haves } = c.expected else {
+            continue;
         };
+        let extra: &[&[u8]] = match c.what.as_str() {
+            "seeded 34" => &[
+                b"0b235c797b0407320ab75c396436550864c3eed6",
+                b"9e5c4206aa22a527bffb371cd11b9d7dc30d0879",
+            ],
+            "seeded 49" => &[b"876e5830909d0b2ff4f3d7a903a581844f09768f"],
+            _ => &[],
+        };
+        sparse.extend(extra.iter().map(|id| ObjectId::from_hex(id).unwrap()));
+        let s = c.store.select(&c.wants, &c.common, c.include_tag).unwrap();
+        assert!(s.known.is_subset(&haves), "{}", c.what);
+        assert_eq!(s.selected.len(), sparse.len(), "{}", c.what);
+        assert_eq!(
+            s.selected.into_iter().collect::<BTreeSet<_>>(),
+            sparse,
+            "{}",
+            c.what
+        );
 
-        for _ in 0..r.count() {
-            let kind = [
-                ObjectType::Commit,
-                ObjectType::Tree,
-                ObjectType::Blob,
-                ObjectType::Tag,
-            ][r.byte() as usize];
+        let plan = c.store.plan(s.select, c.thin).unwrap();
+        assert_eq!(
+            (plan.objects, plan.entries.len()),
+            (sparse.len(), sparse.len()),
+            "{}",
+            c.what
+        );
+        assert_eq!(
+            plan.entries.iter().map(|e| e.id).collect::<BTreeSet<_>>(),
+            sparse,
+            "{}",
+            c.what
+        );
+    }
+}
 
-            store.put(kind, r.bytes().to_vec());
-        }
-
-        store.tag_refs = r.ids();
-
-        for _ in 0..r.count() {
-            let (id, base) = (r.id(), r.id());
-
-            store.bases.insert(id, base);
-        }
-
-        let wants = r.ids();
-        let common = r.ids();
-        let (include_tag, thin) = (r.byte() == 1, r.byte() == 1);
-        let selected = r.ids();
-        let known = r.ids();
-        let mut plan: Vec<_> = (0..r.count())
-            .map(|_| Entry {
-                id: r.id(),
-                base: r.maybe_id(),
-                is_base: false,
-            })
-            .collect();
-        let bases: BTreeSet<_> = plan.iter().filter_map(|entry| entry.base).collect();
-
-        for entry in &mut plan {
-            entry.is_base = bases.contains(&entry.id);
-        }
-
-        let deltas = r.count();
-        let lookups = (0..r.count()).map(|_| (r.byte(), r.ids())).collect();
-
-        cases.push(Case {
-            what,
-            store,
-            wants,
-            common,
-            include_tag,
-            thin,
+#[test]
+fn unchanged_selections_and_plans_match_the_earlier_typescript_walk_in_order() {
+    for c in cases() {
+        let Expected::Recorded {
             selected,
             known,
             plan,
             deltas,
-            lookups,
-        });
-    }
-
-    cases
-}
-
-#[test]
-fn the_fixture_holds_all_74_cases() {
-    assert_eq!(cases().len(), 74);
-}
-
-#[test]
-fn each_selection_sends_what_the_typescript_sends_and_finds_what_it_finds_the_client_has() {
-    for c in cases() {
-        let s = c
-            .store
-            .select(&c.wants, &c.common, c.include_tag)
-            .unwrap_or_else(|e| panic!("{}: {e}", c.what));
-        let sent: BTreeSet<ObjectId> = s.selected.iter().copied().collect();
-
-        assert_eq!(
-            sent,
-            c.selected.iter().copied().collect::<BTreeSet<_>>(),
-            "{}",
-            c.what
-        );
-        assert_eq!(
-            s.known,
-            c.known.iter().copied().collect::<BTreeSet<_>>(),
-            "{}",
-            c.what
-        );
-        assert_eq!(s.selected, c.selected, "{}: the order", c.what);
-    }
-}
-
-#[test]
-fn each_plan_has_the_entries_and_counts_the_typescript_plan_had() {
-    for c in cases() {
+            ..
+        } = c.expected
+        else {
+            continue;
+        };
         let s = c.store.select(&c.wants, &c.common, c.include_tag).unwrap();
-        let plan = c.store.plan(s.select, c.thin).unwrap();
-
-        assert_eq!(plan.entries, c.plan, "{}", c.what);
+        assert_eq!(s.selected, selected, "{}", c.what);
+        assert_eq!(s.known, known.into_iter().collect(), "{}", c.what);
+        let got = c.store.plan(s.select, c.thin).unwrap();
+        assert_eq!(got.entries, plan, "{}", c.what);
         assert_eq!(
-            (plan.objects, plan.deltas),
-            (c.plan.len(), c.deltas),
+            (got.objects, got.deltas),
+            (plan.len(), deltas),
             "{}",
             c.what
         );
@@ -188,8 +94,15 @@ fn each_plan_has_the_entries_and_counts_the_typescript_plan_had() {
 }
 
 #[test]
-fn each_selection_and_plan_ask_for_the_lookups_the_typescript_makes_in_its_order() {
+fn the_recorded_selections_ask_for_the_same_lookups_except_for_repeated_tags() {
+    let mut differ = Vec::new();
     for c in cases() {
+        let Expected::Recorded {
+            lookups: recorded, ..
+        } = c.expected
+        else {
+            continue;
+        };
         let s = c.store.select(&c.wants, &c.common, c.include_tag).unwrap();
         let mut lookups: Vec<(u8, Vec<ObjectId>)> = s
             .asked
@@ -205,17 +118,12 @@ fn each_selection_and_plan_ask_for_the_lookups_the_typescript_makes_in_its_order
         let plan = c.store.plan(s.select, c.thin).unwrap();
 
         lookups.push((5, plan.asked.concat()));
-        assert_eq!(lookups, once_a_tag_level(&c.lookups), "{}", c.what);
+        let once = once_a_tag_level(&recorded);
+        assert_eq!(lookups, once, "{}", c.what);
+        if once != recorded {
+            differ.push(c.what);
+        }
     }
-}
-
-#[test]
-fn the_one_difference_in_the_lookups_is_a_level_of_tags_that_names_an_id_twice() {
-    let differ: Vec<String> = cases()
-        .into_iter()
-        .filter(|c| once_a_tag_level(&c.lookups) != c.lookups)
-        .map(|c| c.what)
-        .collect();
 
     assert_eq!(differ, ["seeded 22", "seeded 23"]);
 }

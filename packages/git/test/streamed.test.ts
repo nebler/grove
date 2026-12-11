@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { Admission, type Limits, Repository, type Sql, worstCase } from "grove-store";
-import { Git, UNSTORED, memorySql } from "grove-store/testing";
-import { FLUSH, pkt } from "grove-store/transport";
-import { gitHttp } from "../src/git-http.js";
+import { Git, UNSTORED, memorySql, meterOf, newRepo, push, spied } from "grove-store/testing";
+import { DELIM, FLUSH, pkt } from "grove-store/transport";
+import { gitHttp, uploadPack } from "../src/git-http.js";
 
 const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 
@@ -81,4 +81,69 @@ describe("a push read as it arrives", () => {
       }
     });
   }
+});
+
+const lostBody = (): never => {
+  throw new Error("the fetch answered without a body");
+};
+
+function packOf(answer: Buffer): Buffer {
+  const parts: Buffer[] = [];
+
+  for (let at = 0; at < answer.length;) {
+    const length = Number.parseInt(answer.subarray(at, at + 4).toString("latin1"), 16);
+
+    if (length > 4 && answer[at + 4] === 1) parts.push(answer.subarray(at + 5, at + length));
+
+    at += Math.max(length, 4);
+  }
+
+  return Buffer.concat(parts);
+}
+
+describe("a fetch of a stored pack", () => {
+  it("fetches cloning one stored pack at once through side-band read each run once, and the packets one of them overwrites are whole for the others", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const reads: string[] = [];
+    const watched = spied(sql, (q) => void (q.includes("FROM pack_chunks WHERE") && reads.push(q)));
+
+    try {
+      git.write("f", randomBytes(1280 << 10));
+
+      const repo = await newRepo(watched);
+
+      await push(git, repo, [git.commit("c")]);
+
+      const sent = git.pack([git.run("rev-parse", "HEAD")], "--delta-base-offset");
+      const request = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt("ofs-delta\n"), pkt(`want ${git.run("rev-parse", "HEAD")}\n`), pkt("done\n"), FLUSH]);
+      const clone = async () => (await uploadPack(repo, request, "main", true, meterOf({ bytes: 8 << 20 }))).body?.getReader() ?? lostBody();
+      const [first, second] = [await clone(), await clone()];
+      const got: Buffer[][] = [[], [], []];
+
+      reads.length = 0;
+
+      for (;;) {
+        const [a, b] = await Promise.all([first.read(), second.read()]);
+
+        if (a.done || b.done) break;
+
+        got[0]?.push(Buffer.from(a.value));
+        a.value.fill(0);
+        got[1]?.push(Buffer.from(b.value));
+      }
+
+      const later = await clone();
+
+      for (let piece = await later.read(); !piece.done; piece = await later.read()) got[2]?.push(Buffer.from(piece.value));
+
+      assert.deepEqual({ whole: got.map((pieces) => packOf(Buffer.concat(pieces)).equals(sent)), chunks: Math.ceil(sent.length / (256 << 10)), reads: reads.length }, {
+        whole: [true, true, true],
+        chunks: 6,
+        reads: 2,
+      });
+    } finally {
+      git.remove();
+    }
+  });
 });

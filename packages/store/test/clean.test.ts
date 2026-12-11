@@ -79,6 +79,18 @@ async function oneMoveRefused(w: Watched, git: Git, main: string, [x = "", y = "
   await w.repo.receive(git.pack([x, y, `^${main}`], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }]);
 }
 
+async function thinnedByGc(w: Watched, git: Git): Promise<string> {
+  history(git, 6);
+
+  const [x = "", y = ""] = branchesOffMain(git, ["x", "y"]);
+  const moves = [{ name: "refs/heads/main", expect: null, to: git.run("rev-parse", "main") }, { name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }];
+
+  await w.repo.receive(git.pack(["main", x, y], "--delta-base-offset"), moves);
+  assert.ok("deleted" in (await w.repo.gc()));
+
+  return x;
+}
+
 function versionsAroundADeadBlob(git: Git) {
   const text = Array.from({ length: 2000 }, (_, k) => `line ${k} of a file that changes a little\n`).join("");
 
@@ -241,6 +253,83 @@ describe("a clean clone: the stored packs as they are", () => {
       const { pack: sent } = await fetchInto(w.repo, [tip]);
 
       assert.deepEqual({ path: w.paths.at(-1), objects: sent.readUInt32BE(8), bases: deltaBases(sent, older) }, { path: "stored", objects: reach(git, tip), bases: deltaBases(pack, older) });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a clean clone counts the index rows of a pack gc deleted entries from and of no other pack", async () => {
+    const git = new Git();
+    const counts: { id: number; rows: number | null }[][] = [];
+    const sql = memorySql();
+    const w = await watched(spied(sql, (q, rows) => void (q.startsWith("SELECT id, bytes, CASE") && counts.push(rows.map((r) => ({ id: Number(r.id), rows: r.rows === null ? null : Number(r.rows) }))))));
+
+    try {
+      const x = await thinnedByGc(w, git);
+
+      const main = git.run("rev-parse", "main");
+
+      git.run("checkout", "-q", "main");
+      git.write("later.txt", "later\n");
+
+      const later = git.commit("later");
+
+      assert.equal((await w.repo.receive(git.pack([later, `^${main}`], "--delta-base-offset"), [{ name: "refs/heads/main", expect: main, to: later }])).unpack, "ok");
+
+      const n = reach(git, later, x);
+
+      assert.deepEqual({ clone: await cloned(w), counts, marked: (await sql.execute<{ pack: number }>("SELECT pack FROM thinned")).map((r) => r.pack) }, {
+        clone: { path: "stored", objects: n, reachable: n }, counts: [[{ id: 1, rows: reach(git, x) }, { id: 2, rows: null }]], marked: [1],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a store written before gc marked the packs it deleted entries from counts the rows of every pack it holds, so such a pack is still sent without them", async () => {
+    const git = new Git();
+    const w = await watched();
+
+    try {
+      const x = await thinnedByGc(w, git);
+
+      await w.sql.execute("DROP TRIGGER located_thinned");
+      await w.sql.execute("DROP TABLE thinned");
+      await new Repository(w.sql).migrate();
+
+      const n = reach(git, x);
+
+      assert.deepEqual({ clone: await cloned(w), marked: (await w.sql.execute<{ pack: number }>("SELECT pack FROM thinned")).map((r) => r.pack) }, {
+        clone: { path: "stored", objects: n, reachable: n }, marked: [1],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a live pack whose index rows code that knows nothing of the mark deletes, as an older version's gc did, is counted by its rows when cloned", async () => {
+    const git = new Git();
+    const counts: { id: number; rows: number | null }[][] = [];
+    const sql = memorySql();
+    const w = await watched(spied(sql, (q, rows) => void (q.startsWith("SELECT id, bytes, CASE") && counts.push(rows.map((r) => ({ id: Number(r.id), rows: r.rows === null ? null : Number(r.rows) }))))));
+
+    try {
+      history(git, 6);
+
+      const main = git.run("rev-parse", "main");
+      const [x = "", y = ""] = branchesOffMain(git, ["x", "y"]);
+
+      await w.repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: main }]);
+      await oneMoveRefused(w, git, main, [x, y]);
+      await sql.execute("DELETE FROM located WHERE pack = 2 AND hex(oid) IN (SELECT upper(oid) FROM quarantine) AND at NOT IN (SELECT base_at FROM located WHERE pack = 2 AND base_at IS NOT NULL)");
+      await sql.execute("DELETE FROM quarantine");
+      await sql.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('clean', '1')");
+
+      const n = reach(git, main, x);
+
+      assert.deepEqual({ clone: await cloned(w), counts, marked: (await sql.execute<{ pack: number }>("SELECT pack FROM thinned")).map((r) => r.pack) }, {
+        clone: { path: "stored", objects: n, reachable: n }, counts: [[{ id: 1, rows: null }, { id: 2, rows: n - reach(git, main) }]], marked: [2],
+      });
     } finally {
       git.remove();
     }

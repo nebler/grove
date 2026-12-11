@@ -1,13 +1,14 @@
-import { type Change, type CommitInfo, type CommitInput, ConflictError, type FileMode, LimitError, type RefChange, type RefMove, type RefResult } from "grove-store";
+import { type Change, type CommitInfo, ConflictError, LimitError, type RefChange, type RefMove, type RefResult } from "grove-store";
 import { ACTIVE_BRANCH, type Host, type ReleaseRepository, type Watch } from "grove-releases";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import { APP_LIMITS, type AppRefs, type ConflictMetadata, STORE_CODES, STORE_ERRORS, type WireCommit } from "./app.js";
-import { retryingOverload } from "./overload.js";
+import type { AppRefs } from "./app.js";
+import { isActorNotFound, unwrapStoreError } from "./errors.js";
+import { APP_LIMITS } from "./limits.js";
+import { RIVET_MAX_FORK_DEPTH, forkActor } from "./overload.js";
 import type { Registry } from "./registry.js";
 import type { BranchMoved } from "./upkeep.js";
-
-const RIVET_MAX_FORK_DEPTH = 16;
+import { type WireCommit, encodeWireCommit, sendableCommit } from "./wire-commit.js";
 
 const RECONNECT_RETRY_DELAY_MS = 2000;
 
@@ -44,52 +45,10 @@ export function rivetApps(endpoint: string): AppActors {
   return createClient<Registry>(endpoint).app;
 }
 
-async function unwrapStoreError<T>(pendingAction: Promise<T>): Promise<T> {
-  try {
-    return await pendingAction;
-  } catch (e) {
-    if (!RivetError.isRivetError(e)) throw e;
-
-    if (e.code === "conflict") {
-      // SAFETY: conflictUserError, which every actor sends a conflict through, gives its metadata this shape.
-      const meta = e.metadata as ConflictMetadata;
-
-      throw new ConflictError(meta.ref, meta.expected, meta.current);
-    }
-
-    const code = STORE_CODES.find((c) => c === e.code);
-
-    if (code !== undefined && code !== "conflict") throw new STORE_ERRORS[code](e.message);
-
-    throw e;
-  }
-}
-
-export function encodeWireCommit(commit: CommitInput): WireCommit {
-  const textEntries: [string, string | null][] = [];
-  const base64Entries: [string, string][] = [];
-  const modeEntries: [string, FileMode][] = [];
-
-  const put = (path: string, content: string | Uint8Array | null) => {
-    if (content instanceof Uint8Array) base64Entries.push([path, Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString("base64")]);
-    else textEntries.push([path, content]);
-  };
-
-  for (const [path, change] of Object.entries(commit.changes)) {
-    if (change instanceof Uint8Array || !(change instanceof Object)) put(path, change);
-    else {
-      modeEntries.push([path, change.mode]);
-      put(path, change.content);
-    }
-  }
-
-  return { ...commit, changes: Object.fromEntries(textEntries), bytes: Object.fromEntries(base64Entries), modes: Object.fromEntries(modeEntries) };
-}
-
 function actorReleaseRepository(handle: AppHandle): ReleaseRepository {
   return {
     resolve: (ref) => unwrapStoreError(handle.resolveRef(ref)),
-    commit: (commit) => unwrapStoreError(handle.commit(encodeWireCommit(commit))),
+    commit: async (commit) => unwrapStoreError(handle.commit(sendableCommit(encodeWireCommit(commit)))),
     updateRefs: (moves) => unwrapStoreError(handle.updateRefs(moves)),
     read: async (ref, path) => {
       const base64 = await unwrapStoreError(handle.read(ref, path));
@@ -109,7 +68,7 @@ async function actorExists(handle: AppHandle): Promise<boolean> {
 
     return true;
   } catch (e) {
-    if (RivetError.isRivetError(e) && /not.found/i.test(e.code)) return false;
+    if (e instanceof Error && isActorNotFound(e)) return false;
 
     throw e;
   }
@@ -157,23 +116,19 @@ export class RivetHost implements Host {
     const [sourceActorId, sourceRefsSnapshot] = await Promise.all([sourceHandle.resolve(), readAppRefs(sourceHandle)]);
     let sawOverload = false;
 
-    try {
-      await retryingOverload(async () => {
-        try {
-          return await this.#apps.fork(sourceActorId, { key: [to] });
-        } catch (e) {
-          if (RivetError.isRivetError(e) && e.code === "overloaded") sawOverload = true;
+    const forked = await forkActor(async () => {
+      try {
+        return await this.#apps.fork(sourceActorId, { key: [to] });
+      } catch (e) {
+        if (RivetError.isRivetError(e) && e.code === "overloaded") sawOverload = true;
 
-          throw e;
-        }
-      });
-    } catch (e) {
-      if (!RivetError.isRivetError(e)) throw e;
+        throw e;
+      }
+    });
 
-      if (e.code === "fork_too_deep") throw new LimitError(`${from} is a remix ${RIVET_MAX_FORK_DEPTH} deep, Rivet's fork depth: it can't be remixed (a remix of an app nearer the start can)`);
+    if (forked === "too-deep") throw new LimitError(`${from} is a remix ${RIVET_MAX_FORK_DEPTH} deep, Rivet's fork depth: it can't be remixed (a remix of an app nearer the start can)`);
 
-      if (e.code !== "duplicate_key") throw e;
-
+    if (forked === "taken") {
       const targetHandle = this.#apps.get([to]);
 
       if (!sawOverload || !(await targetMatchesRefs(targetHandle, sourceRefsSnapshot))) {

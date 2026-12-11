@@ -88,6 +88,16 @@ export default defineConfig({
       },
     },
     {
+      // The parse boundary of a commit sent to the app or workspace actor: whatever JSON a caller
+      // sent. Checking its changes, bytes and modes means looking at runtime types.
+      files: ["packages/rivet/src/wire-commit.ts"],
+      rules: {
+        "anti-slop/no-runtime-typeof": "off",
+        "anti-slop/no-unknown-parameters": "off",
+        "anti-slop/no-unsafe-dictionary-type": "off",
+      },
+    },
+    {
       // The parse boundary: action arguments, a fork's input and a copy's refs arrive from the
       // network as whatever JSON a caller sent. Checking them means looking at runtime types.
       files: ["packages/artifacts/src/input.ts"],

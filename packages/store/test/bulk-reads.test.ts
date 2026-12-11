@@ -300,6 +300,23 @@ describe("exportFiles", () => {
     assert.deepEqual(open, ["deferred", "ran", "deferred", "ran", "deferred", "ran"]);
   });
 
+  it("waits its idle limit for each 2 MiB of the file it last handed out, so a reader that takes 100 ms over a file of 5 MiB, under an idle limit of 50 ms, reads the next", async () => {
+    const repo = new Repository(memorySql(), { limits: LIMITS, streamIdleMs: 50 });
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit({ expect: "any", changes: { a: Buffer.alloc(5 << 20, 1), b: "b\n" }, message: "m" });
+
+    const { files } = await repo.exportFiles("main");
+    const first = await files.next();
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const second = await files.next();
+
+    assert.deepEqual([first.value?.path, second.value?.path, Buffer.from(second.value?.bytes ?? []).toString()], ["a", "b", "b\n"]);
+    await files.return(undefined);
+  });
+
   it("exports the commit its ref named when it opened, and returns that commit's id: a commit that lands before the first read is not exported", async () => {
     const repo = await newRepo();
     const first = await repo.commit({ expect: "any", changes: { a: "1\n" }, message: "one" });

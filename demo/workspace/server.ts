@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
 import { join } from "node:path";
-import type { Registry } from "grove-rivet";
-import { startGrove } from "grove-rivet/start";
+import type { WorkspaceRegistry } from "grove-rivet";
+import { startWorkspaces } from "grove-rivet/start";
 import { createClient } from "rivetkit/client";
 import { type Action, DemoError, type Sent, Session, actorsOf } from "./session.js";
 
@@ -23,8 +23,8 @@ const PORT = wholeNumber("DEMO_PORT", 8790);
 const STEP_MS = wholeNumber("STEP_MS", 2500);
 const PAGE = readFileSync(join(import.meta.dirname, "page.html"));
 
-const grove = await startGrove(process.env.RIVET_ENDPOINT || undefined, 8787, "127.0.0.1");
-const client = createClient<Registry>(grove.engine);
+const grove = await startWorkspaces(process.env.RIVET_ENDPOINT || undefined, 8787, "127.0.0.1");
+const client = createClient<WorkspaceRegistry>(grove.engine);
 const session = new Session(actorsOf(client), STEP_MS);
 let stopping: Promise<void> | null = null;
 
@@ -45,7 +45,7 @@ function sentOf(url: URL): Sent {
 
   if (!/^\d{1,15}$/.test(version)) throw new BadRequest("an action names the session version it was sent against, a whole number of at most 15 digits: ?version=<n>");
 
-  return { namespace: url.searchParams.get("namespace") ?? "", session: url.searchParams.get("session") ?? "", version: Number(version) };
+  return { run: url.searchParams.get("run") ?? "", session: url.searchParams.get("session") ?? "", version: Number(version) };
 }
 
 function act(url: URL, action: Action) {

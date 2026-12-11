@@ -67,7 +67,7 @@ function settledWithin(work: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: Release, idleMs: number, abandoned = `the pack was not read for ${idleMs / 1000} s; the fetch was aborted`): AsyncGenerator<T> {
+export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: Release, idleMs: number, abandoned = `the pack was not read for ${idleMs / 1000} s; the fetch was aborted`, pieces: (value: T) => number = () => 1): AsyncGenerator<T> {
   let idle = false;
   let reading = false;
   let closed = false;
@@ -115,7 +115,7 @@ export function releaseOnStreamEndOrIdle<T>(chunks: AsyncGenerator<T>, release: 
 
       if (r.done || closed) return;
 
-      timer = setTimeout(abort, idleMs);
+      timer = setTimeout(abort, idleMs * pieces(r.value));
       timer.unref();
       yield r.value;
     }

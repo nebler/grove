@@ -1,4 +1,4 @@
-import { LOCATED_INSERT_ROWS } from "./limits.js";
+import { ERROR_TEXT_LIMIT, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS } from "./limits.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
 import type { Db, Tx } from "./db.js";
@@ -23,7 +23,14 @@ interface Context {
   limits: Limits;
 }
 
-async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects, graph: Checks): Promise<void> {
+interface StorePackEnd {
+  write(tx: Tx): Promise<void>;
+  committed(): void;
+}
+
+const stopsBetweenPackAndRefs = (hooks: Hooks) => hooks.afterObjectBatch !== undefined || hooks.beforeRefUpdate !== undefined;
+
+async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects, graph: Checks): Promise<StorePackEnd | undefined> {
   const t = performance.now();
   const writer = new PackWriter(d);
   let batches = 0;
@@ -48,15 +55,36 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
       pushed.add(o.oid, o.type, undefined);
       batch.push(o);
 
-      if (batch.length >= LOCATED_INSERT_ROWS) await flush();
+      if (batch.length >= (writer.id === undefined ? LOCATED_INSERT_ROWS : LOCATED_TRANSACTION_ROWS)) await flush();
     }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
 
-    pushed.pack = await writer.end();
-    await flush();
+    const last = batch;
 
-    if (pushed.pack === undefined) return;
+    batch = [];
 
-    log.info("push stored", { objects: read.objects, transactions: batches, rereads: read.rereads, bases: read.peakBaseBytes, ms: Math.round(performance.now() - t) });
+    const stored = () => log.info("push stored", { objects: read.objects, transactions: batches, rereads: read.rereads, bases: read.peakBaseBytes, ms: Math.round(performance.now() - t) });
+
+    if (writer.id === undefined && writer.length > 0 && !stopsBetweenPackAndRefs(hooks)) {
+      return {
+        write: async (tx) => {
+          pushed.pack = await writer.endIn(tx, last);
+        },
+        committed: stored,
+      };
+    }
+
+    pushed.pack = await writer.end(last);
+
+    if (pushed.pack === undefined) return undefined;
+
+    if (last.length) {
+      batches++;
+      await hooks.afterObjectBatch?.(last.length);
+    }
+
+    stored();
+
+    return undefined;
   } catch (e) {
     pushed.pack = undefined;
     await writer.discard().catch(() => undefined);
@@ -110,28 +138,64 @@ export async function receive(d: Db, ctx: Context, pack: AsyncIterable<Uint8Arra
 }
 
 async function received(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<ReceiveResult> {
+  let packStored = false;
+  let results: RefResult[];
+
   try {
-    await storePack(d, ctx, within(pack, ctx.limits.maxPushBytes), pushed, graph);
+    const storePackEnd = await storePack(d, ctx, within(pack, ctx.limits.maxPushBytes), pushed, graph);
+
+    packStored = storePackEnd === undefined;
+    await ctx.hooks.beforeRefUpdate?.();
+
+    const t = performance.now();
+
+    results = await storedAndMoved(d, moves, pushed, graph, storePackEnd && {
+      write: storePackEnd.write,
+      committed: () => {
+        packStored = true;
+        storePackEnd.committed();
+      },
+    });
+    ctx.log.info("push checked", { refs: moves.length, ms: Math.round(performance.now() - t) });
   } catch (e) {
+    if (packStored) throw e;
+
     if (e instanceof TooLargeError) return tooLargePush(moves, e.max);
 
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
     if (!(e instanceof InputError)) throw e;
 
-    ctx.log.warn("push refused", { reason: e.message.slice(0, 300) });
+    ctx.log.warn("push refused", { reason: e.message.slice(0, ERROR_TEXT_LIMIT) });
 
     return refused(moves, UNSTORED, "unpack failed");
   }
 
-  await ctx.hooks.beforeRefUpdate?.();
-
-  const t = performance.now();
-  const results = await d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
-
-  ctx.log.info("push checked", { refs: moves.length, ms: Math.round(performance.now() - t) });
-
   return { unpack: "ok", results, moved: changesOf(results) };
+}
+
+async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks, storePackEnd: StorePackEnd | undefined): Promise<RefResult[]> {
+  if (storePackEnd === undefined) return d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
+
+  const forgetting = async <T>(work: Promise<T>): Promise<T> => {
+    try {
+      return await work;
+    } catch (e) {
+      if (pushed.pack !== undefined) d.cache.forget(pushed.pack);
+
+      throw e;
+    }
+  };
+
+  const results = await forgetting(d.transaction((tx) => forgetting((async () => {
+    await storePackEnd.write(tx);
+
+    return movedAndClosed(tx, moves, pushed, graph);
+  })())));
+
+  storePackEnd.committed();
+
+  return results;
 }
 
 export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
@@ -155,16 +219,14 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
   const graph = checks();
 
   try {
-    await storePack(d, ctx, bytesOf(pack), pushed, graph);
-
-    return await bundleMoved(d, moves, pushed, graph);
+    return await bundleMoved(d, await storePack(d, ctx, bytesOf(pack), pushed, graph), moves, pushed, graph);
   } finally {
     graph.close();
   }
 }
 
-async function bundleMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefChange[]> {
-  const results = await d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
+async function bundleMoved(d: Db, storePackEnd: StorePackEnd | undefined, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefChange[]> {
+  const results = await storedAndMoved(d, moves, pushed, graph, storePackEnd);
   const refused = results.find((r) => !r.ok);
 
   if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);

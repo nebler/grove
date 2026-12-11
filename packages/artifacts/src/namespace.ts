@@ -4,7 +4,7 @@ import type { Access } from "grove-git";
 import { fail } from "./errors.js";
 import { type Scope, checkName } from "./input.js";
 import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, isFork, isMaking, migrate, tombstone } from "./repos.js";
-import { type TokenInfo, type TokenResult, issueToken, listTokens, revokeToken, tokenAccess } from "./tokens.js";
+import { TOKEN_GRANT_OF_REPO, type TokenGrant, type TokenInfo, type TokenResult, grantedAccess, hashToken, issueToken, listTokens, revokeToken } from "./tokens.js";
 
 export type { Intent, Kind, Operation, RepoRow, RepoState } from "./repos.js";
 
@@ -127,9 +127,7 @@ export class Namespace {
     for (const row of await tx.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready' AND lease_until <= ?", until)) await tombstone(tx, row);
   }
 
-  async get(name: string, id?: string): Promise<RepoRow> {
-    const row = await this.#row(this.#sql, name);
-
+  #ready<Row extends RepoRow>(row: Row | undefined, name: string, id?: string): Row {
     if (row && id !== undefined && row.id !== id) fail("NOT_FOUND", `repo ${name} not found`);
 
     if (row && isMaking(row) && row.lease_until > Date.now()) throwMakeInProgress(row);
@@ -137,6 +135,10 @@ export class Namespace {
     if (row?.state !== "ready") fail("NOT_FOUND", `repo ${name} not found`);
 
     return row;
+  }
+
+  async get(name: string, id?: string): Promise<RepoRow> {
+    return this.#ready(await this.#row(this.#sql, name), name, id);
   }
 
   async list(opts: { limit: number; cursor: string | null }): Promise<ListResult> {
@@ -196,19 +198,12 @@ export class Namespace {
     return revokeToken(this.#sql, (await this.get(name, id)).id, tokenOrId);
   }
 
-  async checkToken(id: string, token: string): Promise<Access | null> {
-    const [row] = await this.#sql.execute<RepoRow>("SELECT * FROM repos WHERE id = ? AND state = 'ready'", id);
+  async gitRoute(name: string, token: string | null): Promise<{ id: string; access: Access | null }> {
+    if (token === null) return { id: (await this.get(name)).id, access: null };
 
-    return row ? tokenAccess(this.#sql, id, token, row.read_only === 1) : null;
-  }
+    const [found] = await this.#sql.execute<RepoRow & TokenGrant>(TOKEN_GRANT_OF_REPO, hashToken(token), name);
+    const row = this.#ready(found, name);
 
-  async gitAccess(name: string, token: string): Promise<{ id: string; access: Access } | null> {
-    const row = await this.#row(this.#sql, name);
-
-    if (row?.state !== "ready") return null;
-
-    const access = await tokenAccess(this.#sql, row.id, token, row.read_only === 1);
-
-    return access ? { id: row.id, access } : null;
+    return { id: row.id, access: grantedAccess(row, row.read_only === 1) };
   }
 }

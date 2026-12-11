@@ -191,7 +191,7 @@ it("the repository actor returns base64 for binary bytes and an empty string for
   await repo.commit({ expect: "any", changes: { bin: Uint8Array.of(0, 128, 255), empty: "" }, message: "files" });
 
   // SAFETY: the fake supplies every context field these read actions use.
-  const fake = ctx as typeof ctx & Parameters<typeof actions.read>[0];
+  const fake = ctx as typeof ctx & Parameters<typeof actions.readBlob>[0];
   const blob = (await repo.stat("main", "bin"))?.oid ?? "";
 
   assert.deepEqual([

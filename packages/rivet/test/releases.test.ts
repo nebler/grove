@@ -3,9 +3,11 @@ import { describe, it } from "node:test";
 import { LocalWatch, Releases } from "grove-releases";
 import { BusyError, ConflictError } from "grove-store";
 import { RivetError, UserError } from "rivetkit";
-import { type AppRefs, decodeWireCommit, runStoreAction } from "../src/app.js";
-import { action } from "../src/errors.js";
-import { type AppActors, RivetHost, RivetWatch, encodeWireCommit } from "../src/releases.js";
+import type { AppRefs } from "../src/app.js";
+import { action } from "../src/artifacts-errors.js";
+import { runStoreAction } from "../src/errors.js";
+import { type AppActors, RivetHost, RivetWatch } from "../src/releases.js";
+import { decodeWireCommit, encodeWireCommit } from "../src/wire-commit.js";
 import type { BranchMoved } from "../src/upkeep.js";
 
 type Status = "idle" | "connecting" | "connected" | "disconnected";
@@ -322,6 +324,18 @@ describe("app actor store error boundary", () => {
     assert.deepEqual([await thrown(runStoreAction(conflict)), await thrown(action(conflict))], [expected, expected]);
   });
 
+  it("an app commit over one RivetKit message is refused as a limit before it is sent", async () => {
+    const neverSent = (): ReturnType<AppActors["get"]> => ({
+      resolve: unused, connect: unused, resolveRef: unused, appRefs: unused, commit: unused, updateRefs: unused, read: unused, inHistory: unused, files: unused, log: unused, diff: unused,
+    });
+
+    const nine = Buffer.alloc(9 << 20);
+    const repo = await new RivetHost({ get: neverSent, getOrCreate: neverSent, fork: unused }).create("app");
+    const refused = await repo.commit({ expect: null, message: "big", changes: { a: nine, b: nine, c: nine, d: nine } }).then(() => new Error("sent"), (e: Error) => e);
+
+    assert.deepEqual([refused.constructor.name, refused.message], ["LimitError", "the commit comes to 50331741 bytes sent, over the 33488896 one RivetKit message takes: commit fewer files at once"]);
+  });
+
   it("a BusyError crosses the actor boundary as busy, not limit, and unwraps back to BusyError", async () => {
     await assert.rejects(
       runStoreAction(async () => {
@@ -334,7 +348,7 @@ describe("app actor store error boundary", () => {
       resolve: async () => "actor-app",
       connect: unused,
       resolveRef: async () => {
-        throw new RivetError("actor", "busy", "server busy");
+        throw new RivetError("user", "busy", "server busy");
       },
       appRefs: unused,
       commit: unused,

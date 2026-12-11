@@ -1,4 +1,4 @@
-import { BusyError, InputError, LimitError, NotFoundError } from "grove-store";
+import { BusyError, ERROR_TEXT_LIMIT, InputError, LimitError, NotFoundError } from "grove-store";
 
 const ARTIFACTS_NUMERIC_CODE = {
   INVALID_INPUT: 10100,
@@ -15,8 +15,6 @@ const ARTIFACTS_NUMERIC_CODE = {
   UPSTREAM_UNAVAILABLE: 10401,
   MEMORY_LIMIT: 10402,
 } as const;
-
-const MAX_ERROR_MESSAGE_CHARS = 300;
 
 export type ArtifactsErrorCode = keyof typeof ARTIFACTS_NUMERIC_CODE;
 
@@ -41,7 +39,7 @@ export function fail(code: ArtifactsErrorCode, message: string): never {
 export function toArtifactsError(e: Error): ArtifactsError {
   if (e instanceof ArtifactsError) return e;
 
-  const message = e.message.slice(0, MAX_ERROR_MESSAGE_CHARS);
+  const message = e.message.slice(0, ERROR_TEXT_LIMIT);
 
   if (e instanceof BusyError) return new ArtifactsError("UPSTREAM_UNAVAILABLE", message);
 
