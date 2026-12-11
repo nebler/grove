@@ -14,6 +14,8 @@ export { compiled } from "./source-types.js";
 
 export { Meter } from "../src/meter.js";
 
+export { Gate } from "../src/sql.js";
+
 export { hashObject } from "../src/format/addon.js";
 
 export { ZERO } from "../src/format/objects.js";

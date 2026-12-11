@@ -37,6 +37,7 @@ interface Running {
   port: number;
   engine: Engine;
   client: Client;
+  recovery: Promise<unknown[]>;
   stopped: Promise<unknown[]>;
   stop(): Promise<void>;
 }
@@ -67,29 +68,38 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-const CRASH_DURING_WRITE = `
-  const { Gate } = await import(${JSON.stringify(new URL("../../store/src/sql.ts", import.meta.url))});
-  const write = Gate.prototype.write;
-  Gate.prototype.write = async function (statement, ...args) {
-    await write.call(this, statement, ...args);
-    if (statement === "setRef" && args[0] === process.env.CRASH_AT_REF) process.kill(process.pid, "SIGKILL");
-  };
-`;
+const PROBE = `await import(${JSON.stringify(new URL("./engine-probe.ts", import.meta.url))});`;
 
-async function startGroveProcess(crashAt?: string): Promise<Running> {
-  const script = crashAt === undefined ? GROVE : CRASH_DURING_WRITE + GROVE;
+type Probe = `refs/heads/${string}` | "chunks" | "recovery";
+
+async function startGroveProcess(probe?: Probe): Promise<Running> {
+  const script = probe === undefined ? GROVE : PROBE + GROVE;
 
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
-    stdio: ["pipe", "pipe", "ignore"],
-    env: { ...process.env, CRASH_AT_REF: crashAt, RIVET_ENDPOINT: "", RIVETKIT_STORAGE_PATH: join(dir, "engine"), RIVET_RUN_ENGINE_PORT: String(enginePort), RIVET_RUN_SERVICES: "0" },
+    stdio: ["pipe", "pipe", "ignore", "ipc"],
+    env: { ...process.env, GROVE_TEST_PROBE: probe, RIVET_ENDPOINT: "", RIVETKIT_STORAGE_PATH: join(dir, "engine"), RIVET_RUN_ENGINE_PORT: String(enginePort), RIVET_RUN_SERVICES: "0" },
   });
 
+  const { stdin, stdout } = child;
+
+  assert.ok(stdin && stdout);
+
   const exited = once(child, "exit");
+  const snapshots: unknown[] = [];
+  const recovery = Promise.withResolvers<unknown[]>();
+
+  child.on("message", (snapshot) => {
+    if (snapshots.length === 2) return;
+
+    snapshots.push(snapshot);
+
+    if (snapshots.length === 2) recovery.resolve(snapshots);
+  });
 
   const [blockCache = "", port = "", printed = ""] = await new Promise<string[]>((started, failed) => {
     let out = "";
 
-    child.stdout.on("data", (d: Buffer) => {
+    stdout.on("data", (d: Buffer) => {
       out += d.toString();
 
       const line = /^block cache (\S+)\nstarted (\d+) (\{.*\})$/m.exec(out);
@@ -108,10 +118,11 @@ async function startGroveProcess(crashAt?: string): Promise<Running> {
     port: Number(port),
     engine,
     client,
+    recovery: recovery.promise,
     stopped: exited,
     stop: async () => {
       await client.dispose();
-      child.stdin.end();
+      stdin.end();
       await exited;
     },
   };
@@ -567,22 +578,48 @@ it("a workspace the engine puts to sleep with an export open finishes the export
   });
 });
 
-async function restart(crashAt?: string) {
+async function restart(probe?: Probe) {
   await running?.stop();
   running = null;
-  running = await startGroveProcess(crashAt);
+  running = await startGroveProcess(probe);
 }
 
-async function interrupted(write: Promise<unknown>) {
+async function interrupted(write: Promise<unknown>, onRestart?: Probe) {
   const host = engineRunning();
   const finished = outcome(write);
 
   assert.deepEqual(await Promise.race([host.stopped, setTimeout(30_000, "no crash", { ref: false })]), [null, "SIGKILL"]);
   await host.client.dispose();
   running = null;
-  await restart();
+  await restart(onRestart);
   await finished;
 }
+
+it("a SIGKILL during a streamed push leaves a quarantined batch that wake-time gc collects before git retries", { timeout: 120_000 }, async () => {
+  const src = await gitRepo("interrupted-push");
+
+  await git(src, "config", "core.compression", "0");
+
+  const tip = await gitCommit(src, { "big.bin": BIG.subarray(0, 9 << 20) }, "push");
+
+  await restart("chunks");
+
+  const { token, id } = await grove().namespace.getOrCreate(["recovery"]).create("push");
+  const remote = () => `http://x:${token}@127.0.0.1:${engineRunning().port}/recovery/push.git`;
+
+  await interrupted(git(src, "push", "-q", remote(), "main"), "recovery");
+
+  const repo = grove().repo.get(["recovery", id]);
+  const { refs, objects } = await repo.info();
+  const recovery = await Promise.race([engineRunning().recovery, setTimeout(15_000, "no cleanup", { ref: false })]);
+
+  assert.deepEqual({ refs, objects, recovery }, { refs: {}, objects: 0, recovery: [
+    { gc: [{ due: 1 }], packs: ["quarantine"], chunks: 32 },
+    { gc: [{ due: 0 }], packs: [], chunks: 0 },
+  ] });
+  await git(src, "push", "-q", remote(), "main");
+  assert.equal(await gitLine(src, "ls-remote", remote(), "refs/heads/main"), tip + "\trefs/heads/main");
+});
 
 it("a SIGKILL after the first ref write of a rewind leaves only the original branch on disk", { timeout: 120_000 }, async () => {
   await restart("refs/heads/saved");

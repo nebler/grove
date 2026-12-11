@@ -1101,6 +1101,11 @@ writes a ref, before the enclosing transaction commits. One interrupts a new bra
 commit. The other interrupts a rewind between saving the old tip and moving the branch.
 On restart with the same storage, only the original branch exists and its file reads as before.
 
+Another test kills grove during a real Git push after SQLite writes the second batch of chunks
+but before it commits that batch. On wake, the first `needsGc` check sees one quarantined pack
+with 32 chunks (8 MiB). No refs or objects are visible. The scheduled collection removes the
+pack and its chunks, the next check reports no work, and Git can push the same tip again.
+
 | Stopped during | Left behind | What happens next |
 |---|---|---|
 | a push's chunks or index rows, as its body arrives | a pack in quarantine, some of its chunks and rows, or nothing where the pack's end was its first transaction; no ref moved | nothing reads it; `needsGc` on start; gc 1 s after the wake deletes it whole. git's retry pushes again |
