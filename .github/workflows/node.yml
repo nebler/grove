@@ -1,0 +1,102 @@
+name: node
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: git
+        with:
+          path: ${{ runner.temp }}/oracle
+          key: git-2.53.0-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('.github/workflows/node.yml') }}
+
+      - name: Build the Git version used by the request comparison tests
+        if: steps.git.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
+          curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.53.0.tar.xz -o git.tar.xz
+          echo '5818bd7d80b061bbbdfec8a433d609dc8818a05991f731ffc4a561e2ca18c653  git.tar.xz' | sha256sum --check
+          tar -xf git.tar.xz
+          make -C git-2.53.0 -j"$(nproc)" prefix="$RUNNER_TEMP/oracle" CFLAGS=-O1 \
+            NO_GETTEXT=YesPlease NO_TCLTK=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease \
+            NO_OPENSSL=YesPlease NO_EXPAT=YesPlease CURL_LDFLAGS=-lcurl install
+
+      - run: echo "$RUNNER_TEMP/oracle/bin" >> "$GITHUB_PATH"
+      - run: test "$(git version)" = 'git version 2.53.0'
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: node-addon-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: scripts/build-addon.sh
+
+      - run: scripts/build-addon.sh --counting
+
+      - run: pnpm check
+
+      - name: Workspace demo on a real engine
+        env:
+          RIVETKIT_STORAGE_PATH: ${{ runner.temp }}/demo-engine
+          RIVET_RUN_SERVICES: "0"
+        run: pnpm --dir demo/workspace test
+
+  rivetkit-native-http:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: repros/11-native-http.sh patched

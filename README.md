@@ -12,11 +12,17 @@ A workspace is one [Rivet](https://rivet.dev) actor: the `workspace` actor of [`
 
 On an Apple M4 Pro, the workspace actor took **10.91 ms** for a small commit, **2.37 ms** to read a small file and **51.49 ms** to fork. These are medians on a warm local engine. [Workload and results](docs/perf.md#workspace-actor-on-apple-m4-pro-2026-12-11) · [Three findings from Rivet](#notes-from-building-on-rivet)
 
+**Verify a fork with real Git.** With Node 22.16+ or 24, pnpm, Rust and Git installed, run these commands from a checkout.
+
 ```sh
-pnpm install && scripts/build-addon.sh && pnpm --dir demo/workspace start    # then open http://127.0.0.1:8790
+pnpm install --frozen-lockfile
+scripts/build-addon.sh
+pnpm verify:workspace
 ```
 
-[The demo](demo/workspace/README.md) runs a scripted agent in a workspace actor on your laptop, with no container, account or key. You rewind it to any commit, fork it into three agents that go on at once, keep one, and `git clone` any of them. It needs Node 22.13 or later and Rust.
+Four tests start a local Rivet engine, rewind a branch, fork a workspace, write to both sides, restart the server and clone both histories. Git checks the commits and runs `fsck --full --strict`. On the M4 Pro, all three commands took 110 seconds from a clean copy with cached dependencies (Node 22.23.5). [What they check](docs/development.md#checks)
+
+To try the same operations in [the demo](demo/workspace/README.md), run `pnpm --dir demo/workspace start` and open [localhost:8790](http://127.0.0.1:8790). Rewind a scripted agent to any commit, let three forks run in parallel, keep one and clone it. The demo runs locally without a container, account or key.
 
 ## Use it
 
@@ -53,7 +59,7 @@ Plain git needs a file system and a process for each workspace, and its history 
 
 Three findings from RivetKit 3.1.1 and its embedded engine. [All twelve findings](docs/rivet-notes.md) · [Reproduction scripts](repros/README.md)
 
-1. [RivetKit's response pump keeps every chunk of a streamed response alive until the response ends.](docs/rivet-notes.md#a-streamed-response-keeps-every-chunk-until-it-ends) Four clones at once of an 80 MiB pack held 317 to 338 MiB. ([repro 11](repros/README.md#11-a-streamed-responses-chunks))
+1. [RivetKit's response pump keeps every chunk of a streamed response alive until the response ends.](docs/rivet-notes.md#a-streamed-response-keeps-every-chunk-until-it-ends) Four clones at once of an 80 MiB pack held 317 to 338 MiB. [Run the regression test and candidate patch](repros/README.md#test-the-rivetkit-adapter).
 2. [The engine's block cache keeps what an actor wrote, after the actor sleeps.](docs/rivet-notes.md#the-engines-block-cache-keeps-what-was-written) After three workerd-sized pushes the engine held 805 to 811 MiB of anonymous memory with defaults, and 186 to 192 MiB with two caches capped. ([repro 10](repros/README.md#10-the-engines-caches-after-a-write))
 3. [Action bytes cost memory and hit several limits.](docs/rivet-notes.md#action-bytes-cost-memory-and-hit-several-limits) A 16 MiB argument added 674 MiB to client RSS. A 12 MiB result encoded as 16 MiB of base64 failed at the gateway. ([repro 1](repros/README.md#1-action-messages-and-bytes))
 
@@ -103,11 +109,11 @@ The last command prints `hello from grove`. [Quickstart and cleanup](docs/quicks
 ## Check it
 
 ```sh
-scripts/build-addon.sh && pnpm check
+scripts/build-addon.sh && scripts/build-addon.sh --counting && pnpm check
 cargo fmt --check && cargo clippy --all-targets && cargo test
 ```
 
-`pnpm check` runs strict TypeScript, Oxlint and the unit tests. The 32-bit build, the fuzzer and the end-to-end script are in [development.md](docs/development.md#checks). The last [end-to-end result](e2e-result.txt) is from 2026-11-18, at `a9f8032`: 158 passed, 0 failed.
+`pnpm check` runs strict TypeScript, Oxlint and the unit tests. The 32-bit build, the fuzzer and the end-to-end script are in [development.md](docs/development.md#checks).
 
 ## What it does not do
 
