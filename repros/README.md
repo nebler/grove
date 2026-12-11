@@ -623,7 +623,8 @@ The [runner](11-native-http-clones.sh) checks both RivetKit hashes and uses a te
 of the install. It pushes `main` once to a local engine on loopback. Set `RIVET_RUN_ENGINE_PORT`
 if port 39587 is busy. Allow disk space for the dependencies, engine data and four bare clones.
 The [measurement](11-native-http-clones.mjs) restarts grove for each combination of adapter and
-buffer reuse, then repeats the four in reverse order. Each run must exercise the selected pump
+buffer reuse. Pass a second argument from 1 to 9 for the number of rounds (default 2).
+Each round reverses the order of the previous four runs. Each run must exercise the selected pump
 12 times, match all four branch tips and pass four strict Git checks before it prints a
-`RESULT` line. The final table gives both samples in MiB and milliseconds. Run on an idle host
+`RESULT` line. The final table gives all samples in MiB and milliseconds. Run on an idle host
 to compare times.

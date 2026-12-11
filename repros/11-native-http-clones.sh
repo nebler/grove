@@ -2,8 +2,9 @@
 set -euo pipefail
 umask 077
 
-if [[ $# != 1 ]]; then
-  echo "usage: $0 /path/to/workerd.git" >&2
+rounds=${2-2}
+if [[ $# -lt 1 || $# -gt 2 || ! $rounds =~ ^[1-9]$ ]]; then
+  echo "usage: $0 /path/to/workerd.git [rounds 1-9]" >&2
   exit 2
 fi
 SOURCE=$(cd "$1" && pwd -P)
@@ -34,7 +35,13 @@ cp packages/rivet/src/pumped.ts pumped.ts
 export RIVET_ENDPOINT="" RIVETKIT_STORAGE_PATH="$PWD/engine" RIVET_RUN_ENGINE_PORT="${RIVET_RUN_ENGINE_PORT:-39587}" RIVET_RUN_SERVICES=0
 export GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592
 export RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=65536 GIT_TERMINAL_PROMPT=0
-for mode in seed stock-raw patch-raw stock-reuse patch-reuse patch-reuse stock-reuse patch-raw stock-raw; do
-  timeout 360 node --max-semi-space-size=4 --expose-gc --import tsx packages/rivet/clones.mjs "$mode"
+run() {
+  timeout 360 node --max-semi-space-size=4 --expose-gc --import tsx packages/rivet/clones.mjs "$1"
+}
+run seed
+for ((i = 0; i < rounds; i++)); do
+  modes=(stock-raw patch-raw stock-reuse patch-reuse)
+  if ((i % 2)); then modes=(patch-reuse stock-reuse patch-raw stock-raw); fi
+  for mode in "${modes[@]}"; do run "$mode"; done
 done
-node packages/rivet/clones.mjs table
+node packages/rivet/clones.mjs table "$rounds"

@@ -108,6 +108,9 @@ async function experiment() {
 
 function table() {
   const runs = read("runs.jsonl").trim().split("\n").map((line) => JSON.parse(line));
+  const rounds = Number(process.argv[3]);
+
+  assert.equal(runs.length, 4 * rounds);
 
   console.log("| Pump | Reuse | Peak ArrayBuffers, MiB | Peak RSS, MiB | Four clones, ms |");
   console.log("|---|---|---:|---:|---:|");
@@ -115,7 +118,7 @@ function table() {
     const [pump, reuse] = name.split("-");
     const mib = (key) => rows.map(({ peak }) => (peak[key] / 2 ** 20).toFixed(1)).join(", ");
 
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, rounds);
     console.log(`| ${pump} | ${reuse === "reuse" ? "yes" : "no"} | ${mib("arrayBuffers")} | ${mib("rss")} | ${rows.map((r) => r.ms).join(", ")} |`);
   }
 }
