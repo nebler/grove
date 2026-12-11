@@ -409,6 +409,27 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     }
   });
 
+  it("a push naming a destination twice leaves its pack dead and publishes no ref", async () => {
+    const git = new Git();
+
+    try {
+      const move = { name: "refs/heads/main", expect: null, to: git.commit("one") };
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const received = await repo.receive(git.pack(["main"]), [move, { ...move }]);
+      const rejected = { name: "refs/heads/main", ok: false, reason: "failed to update refs" };
+      const packs = await sql.execute<{ state: string }>("SELECT state FROM packs");
+
+      assert.deepEqual(
+        [received, packs.map((p) => p.state), [...await repo.refs()]],
+        [{ unpack: "ok", results: [rejected, rejected], moved: [] }, ["dead"], []],
+      );
+      await assert.rejects(fetchInto(repo, [move.to]));
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a small push whose ref move is refused on a host with no push hook runs one transaction that leaves its pack dead, no ref, and its commit one a fetch refuses", async () => {
     const git = new Git();
 

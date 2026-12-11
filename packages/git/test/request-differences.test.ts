@@ -264,9 +264,27 @@ describe("a sample of the grammar's requests, a real repository's ids in them, j
 
   after(() => git.remove());
 
+  it("a repeated destination refuses the whole push and leaves even an unrelated branch absent", async () => {
+    const repo = await newRepo();
+    const duplicate = "refs/heads/duplicate";
+    const other = "refs/heads/other";
+    const lines = [command(duplicate), command(other), command(duplicate), "F"];
+    const request = Buffer.concat([body(lines, tip), git.bytes(Buffer.alloc(0), "pack-objects", "--stdout", "-q")]);
+
+    await push(git, repo, ["main"]);
+
+    const verdict = refsOnly(await groveVerdict(repo, "push", request));
+
+    assert.deepEqual(
+      { verdict, duplicate: await repo.resolve(duplicate), other: await repo.resolve(other), main: await repo.resolve("refs/heads/main") },
+      { verdict: "ng refs/heads/duplicate; ng refs/heads/other; ng refs/heads/duplicate", duplicate: null, other: null, main: tip },
+    );
+  });
+
   it("matches git for every 23rd request except the 11 recorded differences", async () => {
     const sample = BASES.flatMap((base) => [...changes(base)]).filter((_, i) => i % 23 === 0);
     const pack = git.bytes(Buffer.alloc(0), "pack-objects", "--stdout", "-q");
+    const olderGit = /^git version 2\.(?:[1-4]?\d|5[0-2])\./.test(git.run("version"));
     const wrong: string[] = [];
     const seen: string[] = [];
 
@@ -293,6 +311,9 @@ describe("a sample of the grammar's requests, a real repository's ids in them, j
       } else [theirs, ours] = [gitVerdict(git.dir, service, ids), await groveVerdict(fetching, service, ids)];
 
       if (theirs === ours) continue;
+
+      if (olderGit && c.base === "a shallow push" && c.line === "command" && c.change === "twice"
+        && theirs === "ok refs/heads/x; ng refs/heads/x" && ours === "ng refs/heads/x; ng refs/heads/x") continue;
 
       const row = rowOf(c) ?? "";
 

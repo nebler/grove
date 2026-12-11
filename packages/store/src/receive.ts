@@ -122,8 +122,27 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
   return refused(moves, why, why);
 }
 
+function repeatedRef(moves: RefMove[]): boolean {
+  if (moves.length < 2) return false;
+
+  const names = new Set<string>();
+
+  for (const { name } of moves) {
+    if (names.has(name)) return true;
+
+    names.add(name);
+  }
+
+  return false;
+}
+
 function movedAndClosed(tx: Tx, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefResult[]> {
-  return withHandle(() => graph.close(), () => moveRefs(tx, moves, { pushed, check: { lent: graph } }));
+  return withHandle(() => graph.close(), async () => {
+    const repeated = repeatedRef(moves);
+    const results = await moveRefs(tx, repeated ? [] : moves, { pushed, check: { lent: graph } });
+
+    return repeated ? refused(moves, "ok", "failed to update refs").results : results;
+  });
 }
 
 export async function receive(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, moves: RefMove[]): Promise<ReceiveResult> {
