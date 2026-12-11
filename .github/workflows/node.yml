@@ -105,4 +105,17 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - run: repros/11-native-http.sh patched
+      - name: Confirm the original fails by retaining all 100 buffers
+        run: |
+          report="$RUNNER_TEMP/original.tap"
+          if repros/11-native-http.sh original --test-reporter=tap --test-name-pattern='^written chunks' > "$report"; then
+            cat "$report"
+            exit 1
+          fi
+          cat "$report"
+          grep -Fx 'not ok 1 - written chunks can be collected while the receiver stays connected' "$report"
+          grep -F "error: 'retained 100 source buffers after collection'" "$report"
+          grep -Fx '# fail 1' "$report"
+
+      - name: Check retention and cancellation with the proposed patch
+        run: repros/11-native-http.sh patched

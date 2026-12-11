@@ -96,8 +96,9 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 On pull requests and pushes to `main`, [Node CI](../.github/workflows/node.yml) uses Node 22 on
 Ubuntu 24.04. It installs from the frozen lockfile, checks the separate Dynamic Apps demo against
 its npm lockfile and the local package entries, builds both addons, runs `pnpm check` and runs
-the workspace demo tests against a local engine. A separate job tests the proposed RivetKit
-response-pump patch on a temporary copy.
+the workspace demo tests against a local engine. A separate job requires the original RivetKit
+adapter to fail the retention test with all 100 source buffers reachable. It then runs the full
+adapter suite on a temporary copy with the proposed patch.
 
 Node CI builds Git 2.53.0 for the [request comparison](../packages/git/test/request-differences.test.ts).
 When a push names one destination twice, grove and Git 2.53 refuse every command in the batch.

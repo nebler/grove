@@ -50,7 +50,7 @@ test("written chunks can be collected while the receiver stays connected", async
   dropped.resolve();
   console.log(`1 MiB buffers reachable during the last write: ${kept} of 100`);
   assert.deepEqual({ written, events, locked: body.locked }, { written: 1600, events: ["end"], locked: false });
-  assert.ok(kept <= 2);
+  assert.ok(kept <= 2, `retained ${kept} source buffers after collection`);
 });
 
 test("a disconnect interrupts a pending read even when the source never finishes cancelling", { timeout: 3000 }, async () => {
@@ -117,4 +117,48 @@ test("a failed read reports one error and releases the reader", async () => {
   await bodyCompletion;
   dropped.resolve();
   assert.deepEqual({ events, locked: body.locked }, { events: ["Error: read failed"], locked: false });
+});
+
+test("a disconnect during a native write cancels the source before the write settles and prevents another pull", { timeout: 3000 }, async () => {
+  const writing = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const { stream, dropped, events } = receiver(async () => {
+    events.push("write");
+    writing.resolve();
+    await gate.promise;
+    events.push("written");
+  });
+  const body = new ReadableStream({
+    pull(controller) {
+      events.push("pull");
+      controller.enqueue(Uint8Array.of(1));
+    },
+    cancel(reason) { events.push(reason.message); },
+  }, { highWaterMark: 0 });
+
+  const { bodyCompletion } = await convertNativeHttpResponse(new Response(body), stream);
+
+  await writing.promise;
+  dropped.resolve();
+  await setImmediate();
+  gate.resolve();
+  await bodyCompletion;
+  assert.deepEqual({ events, locked: body.locked }, {
+    events: ["pull", "write", "native http response stream receiver dropped", "written"], locked: false,
+  });
+});
+
+test("a cancellation notification rejected without a reason still reports the error and cancels the source", { timeout: 3000 }, async () => {
+  const { stream, dropped, events } = receiver(async () => assert.fail("unexpected write"));
+  const body = new ReadableStream({
+    cancel() { events.push("cancelled"); },
+  });
+
+  const { bodyCompletion } = await convertNativeHttpResponse(new Response(body), stream);
+
+  dropped.reject();
+  await bodyCompletion;
+  assert.deepEqual({ events: events.sort(), locked: body.locked }, {
+    events: ["Unknown error: undefined", "cancelled"], locked: false,
+  });
 });

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in
   original|patched) ;;
-  *) echo "usage: $0 original|patched" >&2; exit 2 ;;
+  *) echo "usage: $0 original|patched [node test options]" >&2; exit 2 ;;
 esac
 pkg=$(cd packages/rivet/node_modules/rivetkit && pwd -P)
 if [[ $(git hash-object --no-filters "$pkg/src/registry/native-http.ts") != 895b958862056e8678054368a7605df6818632c0 ]]; then
@@ -18,4 +18,5 @@ printf '%s\n' '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}' > "$tmp/tsconf
 if [[ $1 == patched ]]; then
   (cd "$tmp" && git apply --no-index --unidiff-zero -) < repros/11-native-http.patch
 fi
-TSX_TSCONFIG_PATH="$tmp/tsconfig.json" node --expose-gc --import tsx --test "$tmp/11-native-http.test.mjs"
+shift
+TSX_TSCONFIG_PATH="$tmp/tsconfig.json" node --expose-gc --import tsx --test "$@" "$tmp/11-native-http.test.mjs"

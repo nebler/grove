@@ -591,10 +591,13 @@ after the receiver has acknowledged their writes. The [test](11-native-http.test
 contents of 1,600 writes of 64 KiB. During the final write it requests two collections on separate
 event loop turns and counts the 1 MiB source buffers still reachable through weak references.
 
-**Observed on macOS arm64 with Node 22.23.5 and 24.23.0.** The original kept all 100 buffers and failed the
-retention test. The patched adapter kept one and passed all five tests. The other four cover a
-disconnect during a pending read, backpressure and write failure, a rejected cancellation
-notification, and a failed read. The simulated receiver isolates the adapter from the engine and
+**Observed on macOS arm64 with Node 22.23.5 and 24.23.0.** The original kept all 100 buffers and also
+pulled again after a disconnect during a pending write. The patched adapter kept one buffer
+and passed all seven tests. The other five cover a disconnect during a pending read,
+backpressure and write failure, a cancellation notification rejected with and without a
+reason, and a failed read. CI first runs just the retention test on the original and checks
+the failure message and count. It then runs every test on the patched copy.
+The simulated receiver isolates the adapter from the engine and
 network. These counts measure live source buffers. They exclude other process memory.
 
 **Likely cause and proposed fix.** In `src/registry/native-http.ts` at lines 124–132,
