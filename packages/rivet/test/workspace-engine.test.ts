@@ -201,7 +201,7 @@ before(async () => {
 
 after(async () => {
   await running?.stop();
-  await rm(dir, { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
 const BIG = randomBytes(BIG_BYTES);
