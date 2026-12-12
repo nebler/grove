@@ -149,6 +149,43 @@ hashes, serialize each row in field order using Python's
 `json.dumps(row)` for push runs or `json.dumps(row, separators=(",", ":"))`
 for isolated runs. Include a newline after each row.
 
+### What incremental hashing costs on its own
+
+We repeated the comparison between the scratch-only prototype and
+`ee8cf67` in twelve paired rounds. Both builds skip unused scratch
+initialization. Adding incremental hashing cost 53.5 ms of Node CPU
+at the median in the first experiment. In this repeat the two medians
+were 23 ms apart. Within pairs, the change ranged from −69 to +79 ms.
+The first experiment's CPU saving came mostly from skipping unused
+scratch space. Neither experiment establishes a consistent cost for
+incremental hashing in Node or explains the difference from Rust.
+
+All figures are milliseconds. The first two columns give medians and
+ranges. The last two show the median of the twelve within-pair differences
+and how often the incremental build took longer.
+
+| Workerd | Scratch only | Also hash during inflation | Paired change | Longer |
+| --- | ---: | ---: | ---: | ---: |
+| Rust replay wall | 3,513.5 (3,488–3,596) | 3,508.5 (3,485–3,528) | -8.5 | 4/12 |
+| Rust process CPU | 3,565.5 (3,538–3,660) | 3,559.5 (3,537–3,580) | -7.0 | 4/12 |
+| Node replay wall | 3,962.5 (3,913–4,069) | 3,988.5 (3,921–4,033) | +16.5 | 7/12 |
+| Node replay CPU | 4,009.5 (3,955–4,117) | 4,032.5 (3,968–4,077) | +12.5 | 7/12 |
+| Node process CPU | 4,121.5 (4,062–4,228) | 4,144.0 (4,076–4,189) | +7.0 | 7/12 |
+
+The [48 labeled samples](inflate-replay-2026-12-12.json) reuse the pack,
+binaries and drivers above. We alternated which runtime went first and
+balanced build order within each runtime. Each sample ran in a fresh
+process in one container. The replay timer starts after loading the pack.
+Process CPU adds user and system time from Bash for the entire command,
+including startup and exit. It puts Rust and Node on the same clock.
+Every sample resolved the same object count with the same reread counts.
+
+To repeat, use the `script` in the data with Bash in the directory containing
+`workerd.pack` and `direct.mjs`. Build the scratch-only prototype in `skip/`
+and `ee8cf67` in `fresh/`. Each directory needs its release `grove-format.node`,
+`index.js` and a `direct` binary compiled from `direct.rs` with that build's
+release `grove-format` library, optimizations and overflow checks enabled.
+
 ## Why pack chunks still flush separately (2026-12-12)
 
 Writing pending whole chunks with each batch of index rows increased
@@ -191,6 +228,36 @@ and hashes of the two changed files. From the disposable copy, with
 python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidateDiff"], end="")' "$RESULTS" | git apply -
 python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" direct engine engine direct direct engine engine direct direct engine
 python3 scripts/perf/push-clone.py --trace-store workerd "$WORKERD_REPO" "$BASELINE" engine
+```
+
+### Which process grew at the push peak
+
+In [three further pairs](chunk-batch-peaks-2026-12-12.json), both Node
+and the engine used more anonymous memory at the container peak with
+combined writes. The increase within pairs was 9.69–15.31 MiB for Node
+and 7.25–20.95 MiB for the engine. We could not isolate the allocations
+responsible. This run included probes, so compare only within these pairs.
+
+| MiB at the sampled peak, median (range) | Separate | Combined |
+| --- | ---: | ---: |
+| Container | 431.45 (427.05–436.76) | 458.20 (455.71–460.36) |
+| Node | 259.84 (253.97–261.05) | 271.43 (263.66–275.15) |
+| Engine | 158.90 (157.88–163.24) | 174.29 (170.49–179.85) |
+
+The runner read each process's `RssAnon` when the container sample set
+a new high. The reads happen in sequence and the container can include
+other processes. The medians need not add up. Twelve seconds later the
+pager reported 86.51 MiB in every run. V8 heap usage had fallen below
+38 MiB in two combined runs and was above 73 MiB in the other four,
+so the later samples mix different heap states.
+
+To repeat, apply `runnerDiff` from the peak data to two copies of
+`ba025b7`. Apply the earlier `candidateDiff` to just the combined copy.
+In the recorded order, run the following from the matching copy,
+keeping the separate `12dee74` baseline unchanged.
+
+```sh
+python3 scripts/perf/push-clone.py --trace-store --profile workerd "$WORKERD_REPO" "$BASELINE" engine
 ```
 
 ## Where a workerd push spends its storage time (2026-12-12)

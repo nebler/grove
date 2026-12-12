@@ -149,6 +149,28 @@ fn a_blob_across_scratch_boundaries_matches_git_and_obeys_the_same_limit_with_or
 }
 
 #[test]
+fn a_tree_larger_than_one_mib_fed_in_small_pieces_keeps_the_body_and_id_git_reports() {
+    let git = Git::new();
+    let blob = git.run_with(b"shared", &["hash-object", "-w", "--stdin"]);
+    let entries: String = (0..32_768)
+        .map(|n| format!("100644 blob {blob}\tfile-{n:05}\n"))
+        .collect();
+    let tree = git.run_with(entries.as_bytes(), &["mktree"]);
+    let objects = git.objects();
+    let pack = git.pack(&[&tree], &["--window=0"]);
+    let expected = kept_by_git(&pack, &objects, pack.len() - 20);
+    let limits = Limits {
+        max_base_bytes: 0,
+        ..NO_LIMITS
+    };
+
+    assert_eq!(objects[&git.id(&tree)].1.len(), 38 * 32_768);
+    let read = stream_all(&pack, &BTreeMap::new(), limits, 8 << 20, 17).unwrap();
+
+    assert_eq!(kept_by_ingest(&read), expected);
+}
+
+#[test]
 fn each_delta_a_pack_holds_names_its_base() {
     let git = history_with_deltas();
     let pack = git.pack(&["main", "v1"], &["--delta-base-offset"]);
