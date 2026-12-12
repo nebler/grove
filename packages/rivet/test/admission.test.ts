@@ -197,8 +197,8 @@ describe("rivet process admission", () => {
 
   it("does not fail on import with a bad setting, and fails server start with one clear line", () => {
     const imported = spawnSync(
-      "npx",
-      ["tsx", "-e", 'import("./packages/rivet/src/registry.ts").then(() => console.log("ok"))'],
+      process.execPath,
+      ["--import", "tsx", "-e", 'import("./packages/rivet/src/registry.ts").then(() => console.log("ok"))'],
       { cwd: ROOT, env: { ...process.env, GROVE_REQUEST_MEMORY_MIB: "bogus" }, encoding: "utf8" },
     );
 
@@ -207,8 +207,8 @@ describe("rivet process admission", () => {
 
     for (const bad of ["bogus", "500", "1e308"]) {
       const started = spawnSync(
-        "npx",
-        ["tsx", SERVER],
+        process.execPath,
+        ["--import", "tsx", SERVER],
         { cwd: ROOT, env: { ...process.env, GROVE_REQUEST_MEMORY_MIB: bad }, encoding: "utf8" },
       );
 
