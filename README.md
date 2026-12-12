@@ -1,6 +1,8 @@
-# grove
+# [![Grove — Git workspaces on Rivet](demo/replay/grove-header.png)](https://nebler.github.io/grove/)
 
 grove gives each AI agent a workspace that it can rewind and fork.
+
+**[Try the interactive demo](https://nebler.github.io/grove/)** · Compare three agents' changes to the same project, choose a fork and clone its full Git history. The demo replays a recorded run in your browser.
 
 A workspace is one [Rivet](https://rivet.dev) actor: the `workspace` actor of [`grove-rivet`](packages/rivet/src/workspace.ts). The agent's files and their whole history live in that actor's own SQLite database, stored in git's formats.
 

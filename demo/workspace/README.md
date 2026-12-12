@@ -2,6 +2,8 @@
 
 A scripted agent builds a small project in a grove workspace actor, one commit per step. You rewind it to any commit, fork it into three actors that go on with different plans, keep one, and clone any of them with git.
 
+[Compare three forks in your browser](https://nebler.github.io/grove/) without starting an engine. The [replay](../replay/index.html) shows recorded timings, changes and command output from a local run. Each download is a Git bundle with the six shared commits and that fork's three commits.
+
 ```sh
 pnpm install && scripts/build-addon.sh      # once, from the checkout's root
 pnpm --dir demo/workspace start             # then open http://127.0.0.1:8790

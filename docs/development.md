@@ -29,6 +29,16 @@ npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list
 npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's reads, in its shapes
 ```
 
+## Browser demo
+
+The [fork replay](https://nebler.github.io/grove/) is a static copy of one run of the
+[workspace demo](../demo/workspace/README.md). Open `demo/replay/index.html` locally.
+To check a download, clone its bundle into an empty directory, run `git fsck --full --strict`
+there and compare `git log --oneline` with the three fork commits and the shared tip in the replay.
+
+GitHub Pages serves the root of `gh-pages`. To publish a reviewed revision from the repository root,
+use `git subtree push --prefix=demo/replay origin gh-pages`. Only the replay directory goes on that branch.
+
 ## The Rust format layer in the store
 
 grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack ingestion, and graph walks live in the Rust crate `crates/format` (the core), called through its Node addon `crates/format-napi`.
