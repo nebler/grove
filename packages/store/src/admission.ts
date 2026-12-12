@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, CONTENT_ALLOWANCE_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, CONTENT_ALLOWANCE_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
 import type { CommitSize } from "./commit.js";
 import type { Listing } from "./staged.js";
 import type { Limits } from "./seams.js";
@@ -48,7 +48,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
   switch (kind) {
     case "push":
       return limits.maxRefBytes + PUSH_HELD_BYTES + limits.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT * limits.maxFileBytes
-        + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES;
+        + STEP_BYTES + CHECK_BYTES + RUN_BYTES;
     case "unbundle":
       return worstCase("push", limits) + bodyBytes(limits.maxPushBytes);
     case "fetch":
@@ -62,23 +62,36 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
   }
 }
 
-export interface Tier {
-  first: boolean;
-  writes: boolean;
+interface TierBudget {
   edit: number;
   treeBytes: number;
   tipBytes: number;
 }
 
+export interface TierOne extends TierBudget {
+  name: "one";
+}
+
+export interface TierTwo extends TierBudget {
+  name: "two";
+}
+
+export type Tier = TierOne | TierTwo;
+
+export interface Tiers {
+  one: TierOne;
+  two: TierTwo;
+}
+
 const compressing = (bytes: number) => bytes + 2 * deflateBound(bytes);
 
-export function commitTiers(size: CommitSize, limits: Limits): [Tier, Tier] {
+export function commitTiers(size: CommitSize, limits: Limits): Tiers {
   const trees = Math.min(PUSH_BYTES, size.trees * limits.maxFileBytes);
 
-  return [
-    { first: true, writes: true, edit: Math.min(EDIT_BYTES, 2 * (size.newState + EXISTING_TREE_BYTES)), treeBytes: TREE_READ_BYTES, tipBytes: TIP_READ_BYTES },
-    { first: false, writes: true, edit: 2 * (size.newState + DEFAULT_METER_ITEMS * EDITED_ENTRY_BYTES + 4 * trees), treeBytes: trees, tipBytes: limits.maxFileBytes },
-  ];
+  return {
+    one: { name: "one", edit: Math.min(EDIT_BYTES, 2 * (size.newState + EXISTING_TREE_BYTES)), treeBytes: TREE_READ_BYTES, tipBytes: TIP_READ_BYTES },
+    two: { name: "two", edit: 2 * (size.newState + DEFAULT_METER_ITEMS * EDITED_ENTRY_BYTES + 4 * trees), treeBytes: trees, tipBytes: limits.maxFileBytes },
+  };
 }
 
 export function tierReservation(size: CommitSize, limits: Limits, tier: Tier): number {
@@ -100,7 +113,7 @@ export function attemptReservation(size: CommitSize, limits: Limits, tier: Tier)
 export function listedReservation(listing: Listing, limits: Limits): number {
   const size = { declared: listing.pathBytes, staging: listing.keys.length * STAGED_FILE_BYTES, trees: listing.trees, largest: 0, newState: listing.newState };
 
-  return attemptReservation(size, limits, commitTiers(size, limits)[0]);
+  return attemptReservation(size, limits, commitTiers(size, limits).one);
 }
 
 export function minBudget(limits: Limits): number {
@@ -118,6 +131,7 @@ export class Admission {
   readonly pushIdleMs: number;
   #used = 0;
   readonly #queue: Waiter[] = [];
+  readonly #held = new WeakMap<Release, { bytes: number }>();
 
   constructor(budgetBytes: number, opts: AdmissionOptions = {}) {
     if (!Number.isFinite(budgetBytes) || budgetBytes < 0) throw new RangeError(`invalid admission budget: ${budgetBytes}`);
@@ -183,6 +197,16 @@ export class Admission {
     });
   }
 
+  shrink(release: Release, bytes: number): void {
+    const held = this.#held.get(release);
+
+    if (held === undefined || !Number.isFinite(bytes) || bytes < 0 || bytes > held.bytes) throw new RangeError(`a reservation can shrink only while held, and only to fewer bytes: ${bytes}`);
+
+    this.#used -= held.bytes - bytes;
+    held.bytes = bytes;
+    this.#serve();
+  }
+
   #serve() {
     while (this.#queue.length > 0) {
       const next = this.#queue[0];
@@ -196,14 +220,17 @@ export class Admission {
   }
 
   #releaser(bytes: number): Release {
-    let held = true;
+    const held = { bytes };
 
-    return () => {
-      if (!held) return;
+    const release = () => {
+      if (!this.#held.delete(release)) return;
 
-      held = false;
-      this.#used -= bytes;
+      this.#used -= held.bytes;
       this.#serve();
     };
+
+    this.#held.set(release, held);
+
+    return release;
   }
 }

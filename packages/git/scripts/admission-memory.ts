@@ -7,12 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
-import { Admission, worstCase } from "../src/admission.js";
-import { FLUSH, pkt } from "../src/format/requests.js";
+import { Admission, type Limits, Repository, type Row, type Sql, type SqlValue, worstCase } from "grove-store";
+import { FLUSH, pkt } from "grove-store/transport";
 import { gitHttp } from "../src/git-http.js";
-import { Repository } from "../src/repository.js";
-import type { Limits } from "../src/seams.js";
-import type { Row, Sql, SqlValue } from "../src/sql.js";
 
 const MIB = 1 << 20;
 const CONCURRENCY = 15;

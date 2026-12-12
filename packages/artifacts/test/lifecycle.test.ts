@@ -25,7 +25,7 @@ describe("lifecycle races", () => {
     assert.equal(await first, true);
     assert.equal((await ns.get("r")).id, again.repo.id);
     assert.ok(host.repos.has(again.repo.id));
-    assert.deepEqual(await ns.checkToken(again.repo.id, again.token.plaintext), { read: true, write: true });
+    assert.deepEqual(await ns.gitRoute("r", again.token.plaintext), { id: again.repo.id, access: { read: true, write: true } });
   });
 
   it("a delete can't overtake a make under way; the make finishes whole", async () => {
@@ -271,7 +271,7 @@ describe("lifecycle: a fork past the host's depth is a clone", () => {
   it("a source over the clone cap is refused with INVALID_INPUT, and nothing is left", async () => {
     const s = await withSource();
 
-    await s.src.commit({ changes: { big: randomBytes(100_000) }, message: "100 KB" });
+    await s.src.commit({ expect: "any", changes: { big: randomBytes(100_000) }, message: "100 KB" });
     s.host.depth.set((await s.ns.get("src")).id, 16);
     s.host.limits = { ...unlimited, maxPushBytes: 64 << 10 };
     await assert.rejects(forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({})), { ...code("INVALID_INPUT"), message: /too large to fork this deep/ });

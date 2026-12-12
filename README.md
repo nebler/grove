@@ -1,84 +1,91 @@
-# grove
+# [![Grove — Git workspaces on Rivet](demo/replay/grove-header.png)](https://nebler.github.io/grove/)
 
-A file store with history that lives in one SQLite database. An agent writes files, commits them, reads any earlier version, sees the log and what changed, moves back to an old commit, and forks the whole store by forking its database. Everything is kept in git's formats, so any git client can clone it and push to it, but nothing needs git to use it.
+grove gives each AI agent a workspace that it can rewind and fork.
 
-On [RivetKit](https://rivet.dev) the database is an actor's own: a workspace per actor, forked with the actor, asleep when idle.
+**[Try the interactive demo](https://nebler.github.io/grove/)** · Compare three agents' changes to the same project, choose a fork and clone its full Git history. The demo replays a recorded run in your browser.
+
+A workspace is one [Rivet](https://rivet.dev) actor: the `workspace` actor of [`grove-rivet`](packages/rivet/src/workspace.ts). The agent's files and their whole history live in that actor's own SQLite database, stored in git's formats.
+
+- **Commit** files, read any earlier version, and see the log and the diff.
+- **Rewind** a branch to an old commit in one call. The old line is kept as a branch.
+- **Fork** the workspace with Rivet's copy-on-write actor fork. No object is copied, and the history comes along.
+- **Clone** it with any git client, from a read-only URL with a token of its own.
+- **Sleep** when idle, like any actor.
+
+On an Apple M4 Pro, the workspace actor took **10.91 ms** for a small commit, **2.37 ms** to read a small file and **51.49 ms** to fork. These are medians on a warm local engine. [Workload and results](docs/perf.md#workspace-actor-on-apple-m4-pro-2026-12-11) · [Three findings from Rivet](#notes-from-building-on-rivet)
+
+**Verify a fork with real Git.** With Node 22.16+ or 24, pnpm, Rust and Git installed, run these commands from a checkout.
 
 ```sh
-pnpm install && scripts/build-addon.sh && pnpm --dir demo/workspace start    # then open http://127.0.0.1:8790
+pnpm install --frozen-lockfile
+scripts/build-addon.sh
+pnpm verify:workspace
 ```
 
-[The demo](demo/workspace/README.md) is a scripted agent working in a workspace on real Rivet actors, on a laptop with no container, account or key. You rewind it to any commit, fork it into three agents that go on at once, keep one, and `git clone` any of them.
+Four tests start a local Rivet engine, rewind a branch, fork a workspace, write to both sides, restart the server and clone both histories. Git checks the commits and runs `fsck --full --strict`. On the M4 Pro, all three commands took 110 seconds from a clean copy with cached dependencies (Node 22.23.5). [What they check](docs/development.md#checks)
+
+To try the same operations in [the demo](demo/workspace/README.md), run `pnpm --dir demo/workspace start` and open [localhost:8790](http://127.0.0.1:8790). Rewind a scripted agent to any commit, let three forks run in parallel, keep one and clone it. The demo runs locally without a container, account or key.
+
+## Use it
 
 ```ts
-const ws = new Repository(sql);
-await ws.init({ defaultBranch: "main" });
-const first = await ws.commit({ expect: null, message: "Start", changes: { "plan.md": "Monday: read\n" } });
-const next = await ws.commit({ expect: first.commit, message: "Go on", changes: { "plan.md": "Monday: write\n" } });
-await ws.read(first.commit, "plan.md");
-await ws.log("main");
-await ws.diff(first.commit, next.commit);
+import { forkWorkspace, workspaceClient, workspaceRemote } from "grove-rivet";
+
+const ws = workspaceClient(client.workspace.getOrCreate(["agent-42"]));
+const a = await ws.commit({ expect: null, message: "Start", changes: { "plan.md": "read\n" }, bytes: {} });
+const b = await ws.commit({ expect: a.commit, message: "Go on", changes: { "plan.md": "write\n" }, bytes: {} });
+await ws.log("main", { limit: 50 });
+await ws.diff(a.commit, b.commit);
+await ws.read(a.commit, "plan.md");
+await ws.rewind("refs/heads/main", { expect: b.commit, to: a.commit, keepAs: "before-rewind" });
+await forkWorkspace(client.workspace, "agent-42", "agent-42-try");
+const url = workspaceRemote(publicUrl, "agent-42");
 ```
 
-`expect` names the commit a writer built on: a writer that did not see the tip gets a conflict to retry, and cannot overwrite it.
+`workspaceClient` wraps the actor's handle: each refusal is grove-store's own error class (`ConflictError`, `LimitError`, `NotFoundError`, `InputError`). `expect` names the commit a writer built on. A writer that missed a newer commit gets a `ConflictError` to retry; it cannot overwrite that commit. File reads stream raw bytes. The clone URL's password is the actor's `readToken()`, and a fork gets a token of its own. The actor's actions and their limits are in [design.md](docs/design.md#rivet-host-grove-rivet).
 
-**Why not plain git, Cloudflare Artifacts or S3?** Plain git needs a file system and a process for each workspace, and its history lives beside the application's state, not in it. Artifacts and S3 are services outside your process. grove is a library: the history is rows in the SQLite database the actor already has, it commits in the same place the actor's other state does, it is forked when the actor is, and you host it yourself. What it adds to a database fork is the history: log, diff, any earlier version, and a clone by any git client.
+The store does not need Rivet. [`grove-store`](packages/store/README.md) is a `Repository` on any SQLite with transactions. [This example](examples/workspace/workspace.ts) uses `node:sqlite` and forks with `VACUUM INTO` (`npx tsx examples/workspace/workspace.ts`, after `scripts/build-addon.sh`).
 
-| On one 4-vCPU server, 2026-11-25 | grove | plain git | Cloudflare Artifacts, published |
-|---|---|---|---|
-| push a repository of cloudflare/workerd's size (94 MiB of packs) | 17.2 s | 8.9 s | 27 s |
-| clone it | 6.6 s | 6.5 s | 8 s |
-| the container's anonymous memory at the peak of that push | 763 MiB | 59 MiB | 40 MB peak, of what is not published |
+## Why not plain git, Cloudflare Artifacts or S3?
 
-Cloudflare's figures are the ones it published; they were not measured here, and its service is replicated and global where this is one machine. grove's memory is far above theirs. A push of that size is over grove's default limits, which are Cloudflare's (64 MiB and 50,000 objects a push); the run raised them.
+Plain git needs a file system and a process for each workspace, and its history sits beside the app's state, not in it. Artifacts and S3 are services outside your process. grove is a library. The history is rows in the SQLite database the actor already has. A commit lands in the same place as the actor's other state, the history forks when the actor does, and you host it yourself. What grove adds to a database fork is the history: the log, the diff, any earlier version, and a clone by any git client.
 
-Where that memory goes, measured: in two pushes of that size grove's process peaked near 455 MiB of anonymous memory; separate post-GC snapshots suggest roughly 130–135 MiB of incremental live data during the check, including 64 MiB of retained bodies, 31 MiB of object-index entries and 17 MiB of caches. About 90 MiB was accounted to RivetKit's SQLite caches; GC, idle release and actor sleep brought the process to 112–125 MiB in the observed idle period, though the peak was not fully attributed. The rest of the container is the engine's own process ([the tables](docs/perf.md#where-a-pushs-memory-goes-on-rivet-2026-11-24-34e05ee)). [Every figure, the method, and the command that reruns it](docs/benchmarks.md).
+## How it is built
 
-Two things are built on the store: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
+- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQLite. Refs move by compare-and-set.
+- A Rust core ([`crates/format`](crates/format)) reads and writes git's formats. It treats every byte a client sends as hostile: no panics, no `unsafe`, and a limit on everything the input sizes. Real git judges its tests ([AGENTS.md](AGENTS.md)). It runs as a Node addon, not WebAssembly: as WebAssembly it pushed a repository of workerd's size 31% slower, because SHA-1 there gets none of the processor's SHA instructions. [The measurement](docs/perf.md#the-core-as-webassembly-against-the-native-addon-2026-11-23-06a76f0).
+- [`grove-git`](packages/git/src/index.ts) serves git's smart HTTP over the store. A workspace serves clone and fetch only.
+- [`grove-rivet`](packages/rivet/src/registry.ts) holds the actors and a front door that routes git's HTTP to them.
 
-Independent project, with no affiliation with Rivet or Cloudflare.
+## Notes from building on Rivet
 
-## The store
+Three findings from RivetKit 3.1.1 and its embedded engine. [All twelve findings](docs/rivet-notes.md) · [Reproduction scripts](repros/README.md)
 
-```sh
-scripts/build-addon.sh
-npx tsx examples/workspace/workspace.ts
-```
+1. [RivetKit's response pump keeps every chunk of a streamed response alive until the response ends.](docs/rivet-notes.md#a-streamed-response-keeps-every-chunk-until-it-ends) Four clones at once of an 80 MiB pack held 317 to 338 MiB. [Run the regression test and candidate patch](repros/README.md#test-the-rivetkit-adapter).
+2. [The engine's block cache keeps what an actor wrote, after the actor sleeps.](docs/rivet-notes.md#the-engines-block-cache-keeps-what-was-written) After three workerd-sized pushes the engine held 805 to 811 MiB of anonymous memory with defaults, and 186 to 192 MiB with two caches capped. ([repro 10](repros/README.md#10-the-engines-caches-after-a-write))
+3. [Action bytes cost memory and hit several limits.](docs/rivet-notes.md#action-bytes-cost-memory-and-hit-several-limits) A 16 MiB argument added 674 MiB to client RSS. A 12 MiB result encoded as 16 MiB of base64 failed at the gateway. ([repro 1](repros/README.md#1-action-messages-and-bytes))
 
-[The example](examples/workspace/workspace.ts) makes a workspace on a SQLite file, commits, reads, changes a file, prints the log and a diff, races two writers on one branch, and forks the workspace with `VACUUM INTO`. It needs Node 22.13 or later, for `node:sqlite` without a flag.
-[Its README](packages/store/README.md) gives the API, what the store guarantees, what it needs from its host, and what it does not do.
+## Also built on the store
 
-On an Apple M4 Pro shared with other work, with a project of 10,000 files (79 MiB), medians over three runs of the benchmark: committing the first tree took 1.40 to 1.62 s, a commit of 1 to 5 files 3.7 to 4.1 ms, reading a small file 0.22 to 0.23 ms, and `log` of 50 commits 1.19 to 1.25 ms. A fork by copy-on-write clone of the 38.5 MiB file took 3.7 to 5.3 ms, most of it starting `cp`, and the first commit on the clone then took 25 to 28 ms; `VACUUM INTO`, the copy the example makes, took 107 to 179 ms. [Method, every figure and the weak spots](docs/perf.md#the-store-as-an-agents-workspace-2026-11-22-cdf61fd).
-
-- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQLite. Ref moves use compare-and-set. It does not depend on Rivet.
-- git's formats are read and written by a Rust core, called through a Node addon and not WebAssembly: built as WebAssembly, the same core pushed a repository of workerd's size 31% slower on the server (23.5 s against 17.9 s), mostly because SHA-1 there has none of the processor's SHA instructions, while clones, fetches, reads and small pushes cost the same. The addon's price is one build per platform. [The measurement](docs/perf.md#the-core-as-webassembly-against-the-native-addon-2026-11-23-06a76f0).
-
-## The Artifacts API on Rivet
-
-Here grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
-Forking express took the server 146 ms on 2026-11-22; with 8 forks at once a fork's whole call took 239 ms at the median on 2026-11-23 ([earlier runs](docs/benchmarks.md#earlier-runs)).
-
-- [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
-- [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
-
-The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own Cloudflare-compatible runtime, on a branch that has not been submitted.
+- **Cloudflare's Artifacts API on Rivet.** A git server with one repository per actor, and namespaces, tokens and Artifacts' error codes on top: [`grove-artifacts`](packages/artifacts/src/index.ts) and `grove-rivet`'s repository and namespace actors. The same layer serves `env.ARTIFACTS` in OpenOrange, Rivet's Cloudflare-compatible runtime, on a branch not yet submitted. The measurements below are of this server.
+- **Releases for Rivet's Dynamic Apps.** [`grove-releases`](packages/releases/src/index.ts) keeps an app's source, releases and active release as git branches. A remix forks the app's actor; a rollback moves a ref. [Its demo](demo/dynamic-apps/).
 
 ### Measurements
 
-One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-11-25T00:17:29Z,
-grove at `ab61d49`. Each part started on a fresh instance.
+One run of `scripts/bench.sh` on one server (grove's machine: 4 cpus aarch64, 7720 MiB, container limit 3072 MiB), client and servers on the same machine: 2026-12-11T12:37:58Z,
+grove at `afde0a4+`. Each part started on a fresh instance.
 Medians; workerd's push is 1 run. Written from the run's `summary.md` by `scripts/bench-page.sh`.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| express: whole-repository push | 2.28 s | 0.98 s |
-| express: clone, awake / after 45 s idle | 0.70 s / 0.95 s | 0.64 s |
-| express: 10 clones at once | 3.85 s | 2.97 s |
-| workerd: push | 17.2 s | 8.9 s |
-| workerd: clone, awake / after 45 s idle | 6.6 s / 7.1 s | 6.5 s |
-| workerd: container anon peak during the push | 763 MiB | 59 MiB |
-| A session's small push, p50 | 252 ms | |
-| Forks a second, 8 at once | 27 | |
+| express: whole-repository push | 1.96 s | 0.97 s |
+| express: clone, awake / after 45 s idle | 0.65 s / 0.81 s | 0.64 s |
+| express: 10 clones at once | 3.36 s | 2.99 s |
+| workerd: push | 12.5 s | 8.6 s |
+| workerd: clone, awake / after 45 s idle | 6.5 s / 6.8 s | 6.4 s |
+| workerd: container anon peak during the push | 561 MiB | 54 MiB |
+| A session's small push, p50 | 149 ms | |
+| Forks a second, 8 at once | 30 | |
 
 workerd's figures need three limits raised for a test run. Cloudflare published 27 s for workerd's push, 8 s for its clone and
 a 40 MB memory peak of unpublished scope. [docs/benchmarks.md](docs/benchmarks.md) gives the whole table, how each part started,
@@ -86,8 +93,7 @@ what each figure measures, and the command.
 
 ### Try it
 
-From a checkout, with Docker or Podman and a configured git identity.
-Set `TOKEN` to the create result's token before cloning. The empty clone is expected.
+The Artifacts server, from a checkout, with Docker or Podman and a git identity. Set `TOKEN` to the token `create` prints. The first clone is empty.
 
 ```sh
 scripts/quickstart.sh up
@@ -101,48 +107,27 @@ scripts/quickstart.sh api demo/hello-fork read main README.md
 ```
 
 The last command prints `hello from grove`. [Quickstart and cleanup](docs/quickstart.md).
-To run directly from a checkout without containers, build the Rust Node addon first with `scripts/build-addon.sh` ([development and checks](docs/development.md#run-directly-with-node)).
 
-### Notes from building on Rivet
+## Check it
 
-1. [With 32 MiB limits, a 16 MiB argument costs +674 MiB client RSS; results pass at 11.9 MiB and fail at 12 MiB in the gateway.](docs/rivet-notes.md#action-bytes-cost-memory-and-hit-several-limits)
-2. [Raw requests share the action timeout; the handler keeps running unless it acts on its request signal.](docs/rivet-notes.md#raw-requests-share-the-action-timeout)
-3. [Unreachable engine metadata retries forever without cancellation; an absent actor connection stops.](docs/rivet-notes.md#unreachable-engine-metadata-retries-without-end)
-4. [Open connections keep actors awake; the hibernation option makes no difference in the probe.](docs/rivet-notes.md#open-connections-keep-actors-awake)
-5. [Request external memory remains until sleep; storing the body also raises engine memory.](docs/rivet-notes.md#request-memory-remains-until-sleep)
-6. [Forks can need a 100 ms transition retry, stop at depth 16, and show slower first reads with depth.](docs/rivet-notes.md#forks-need-transition-retries-and-stop-at-depth-16)
-7. [The client fetch wrapper buffers stream bodies; the gateway streams into the actor.](docs/rivet-notes.md#the-client-fetch-wrapper-buffers-stream-bodies)
-8. [A failed serve ends the process; shutdown can leave the process running.](docs/rivet-notes.md#a-failed-serve-ends-the-process)
-9. [SQLite execute latency in an actor: 0.22 ms for `SELECT 1` with no VFS page request, against 0.006 ms on a local file; small reads after a sleep fetch from the engine.](docs/rivet-notes.md#sqlite-execute-latency-with-no-vfs-page-requests-and-after-actor-sleep)
+```sh
+scripts/build-addon.sh && scripts/build-addon.sh --counting && pnpm check
+cargo fmt --check && cargo clippy --all-targets && cargo test
+```
 
-Each finding has a script in [repros/](repros/README.md).
-
-## Releases for Dynamic Apps
-
-An app's source and deployed release can be remixed or rolled back without a rebuild.
-
-- [`grove-releases`](packages/releases/src/index.ts) keeps source, release history and the active release as git branches. Remix forks an app's actor; rollback moves its active ref. Events tell Dynamic Apps to reload. [The demo](demo/dynamic-apps/) uses this package.
+`pnpm check` runs strict TypeScript, Oxlint and the unit tests. The 32-bit build, the fuzzer and the end-to-end script are in [development.md](docs/development.md#checks).
 
 ## What it does not do
 
-By default a push is capped at 64 MiB and 50,000 objects (three variables read at start raise them for benchmarks); a file at 32 MiB. The copy past the fork-depth limit has the push cap.
-Release artifacts are capped at 10 MiB; remixes past the fork-depth limit are refused.
-Release hooks trust their caller. The demo server has no authentication.
-
-No `import()`, REST API, shallow clones, durable events, push protocol v2, Cloudflare folder-entry quotas or per-repository quotas.
-Disconnected listeners miss broadcasts. Fetches reuse pushed deltas; grove computes no new ones.
-Cloudflare's service was measured once, on 2026-11-22, from one server ([docs/benchmarks.md](docs/benchmarks.md#earlier-runs)); its API shapes and declarations are the reference for behavior.
-[Unconfirmed behavior](docs/design.md#not-confirmed-against-cloudflare) includes read errors, path handling and size refusals.
-
-Older database layouts have migration limits.
-A crash during garbage collection can hide reachable objects from reads by id until the next garbage collection after wake.
-[The contract and known limits](docs/design.md#known-limits) give the details.
+- A workspace's commit sends its files as base64 in one action message, so they come to at most about 24 MiB on Rivet. The client's `commit` refuses a larger one as a limit before it is sent.
+- A workspace forks at most 16 deep, Rivet's limit. The 17th fork is refused, with no full copy to fall back on.
+- A workspace's git URL is read-only, and its token is never rotated. To cut a reader off, fork the workspace and drop the old one.
+- Actor actions are for trusted callers only. The engine's port must not be reachable from outside.
+- The Artifacts server caps a push at 64 MiB and 50,000 objects by default, and a file at 32 MiB. Its memory during a large push is far above Cloudflare's published figure. grove has no `import()`, REST API, shallow clones, push over protocol v2, or quotas. Fetches reuse pushed deltas; grove computes no new ones. Cloudflare's service was measured once, on 2026-11-22. [Unconfirmed behavior](docs/design.md#not-confirmed-against-cloudflare) includes read errors, path handling and size refusals.
+- A crash during garbage collection can hide reachable objects from reads by id until the next garbage collection after a wake. [Known limits](docs/design.md#known-limits).
 
 ## Read more
 
-- [Notes from building on Rivet](docs/rivet-notes.md): evidence, file pointers and workarounds.
-- [Design and contract](docs/design.md): reads, releases, crash recovery and limits.
-- [Performance and method](docs/perf.md): measurements and experiments not kept.
-- [Development and checks](docs/development.md), and the [end-to-end result](e2e-result.txt) at `a9f8032`.
+[Design and contract](docs/design.md) (invariants, storage, crash recovery, limits), [notes from building on Rivet](docs/rivet-notes.md) and [their repros](repros/README.md), [performance](docs/perf.md) and [benchmarks](docs/benchmarks.md) (every figure and its method), and [development](docs/development.md).
 
-Written with coding agents under the author's direction.
+Independent project, with no affiliation with Rivet or Cloudflare. Written with coding agents under the author's direction.

@@ -6,6 +6,7 @@
   "license": "Apache-2.0",
   "packageManager": "pnpm@10.33.0",
   "scripts": {
+    "verify:workspace": "tsx --test --test-name-pattern='a rewind over a real engine|a workspace forked over a real engine|outlive grove.s process|a workspace and its fork clone' packages/rivet/test/workspace-engine.test.ts",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
@@ -14,6 +15,7 @@
   "devDependencies": {
     "@oxlint/plugins": "1.94.0",
     "@types/node": "22.20.5",
+    "grove-store": "workspace:*",
     "oxlint": "1.94.0",
     "tsx": "4.19.2",
     "typescript": "5.9.3"

@@ -1,8 +1,8 @@
-import { READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
+import { READ_BATCH_IDS, READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
 import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
-import { LimitError } from "./errors.js";
-import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
-import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
+import { LimitError, MissingObject, NotFoundError } from "./errors.js";
+import { commitAt, listTree, pathOf, readCommitAt, readCommitObject, resolve } from "./files.js";
+import { type Commit, OID_HEX_BYTES, type TreeEntry, isOid, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
 
 export interface CommitInfo {
@@ -12,6 +12,12 @@ export interface CommitInfo {
   author: string;
   committer: string;
   message: string;
+}
+
+export interface LogOptions {
+  limit?: number;
+  offset?: number;
+  after?: string;
 }
 
 export interface Change {
@@ -43,10 +49,60 @@ async function skipped(d: Db, from: string, most: number): Promise<{ at: string 
   return { at: c?.parents[0] ?? null, skipped: 1 };
 }
 
-export async function log(d: Db, ref: string, limit: number, skip: number): Promise<CommitInfo[]> {
+async function firstParentOf(d: Db, oid: string): Promise<string | null> {
+  const found = await readCommitAt(d, oid);
+
+  if (found === null) throw new NotFoundError(`no commit ${oid} to log after`);
+
+  return found.commit.parents[0] ?? null;
+}
+
+interface Paging {
+  unindexed: boolean;
+}
+
+async function* commitPage(d: Db, from: string, limit: number, paging: Paging): AsyncGenerator<CommitInfo> {
+  const most = Math.min(limit, READ_BATCH_IDS, d.meter.left("items"));
+
+  if (most === 0) d.meter.refuse("items");
+
+  if (paging.unindexed || most === 1 || !isOid(from)) {
+    d.meter.charge("items", 1);
+
+    const commit = await readCommitObject(d, from);
+
+    if (commit !== null) yield commitInfo(from, commit);
+
+    return;
+  }
+
+  const ids = await d.firstParentPage(from, most);
+
+  if (ids.length === 1) {
+    const commit = await readCommitObject(d, from);
+
+    if (commit === null) return;
+
+    paging.unindexed = commit.parents.length === 1;
+    yield commitInfo(from, commit);
+
+    return;
+  }
+
+  for await (const [id, body] of d.bodiesInOrder(ids)) {
+    if (body === undefined) throw new MissingObject(`missing object ${id}`);
+
+    if (body.type !== "commit") break;
+
+    yield commitInfo(id, parseCommit(body.data));
+  }
+}
+
+export async function log(d: Db, ref: string, limit: number, skip: number, after?: string): Promise<CommitInfo[]> {
   const out: CommitInfo[] = [];
-  let at = await resolve(d, ref);
+  let at = after === undefined ? await resolve(d, ref) : await firstParentOf(d, after);
   let returnedCodeUnits = 0;
+  const paging: Paging = { unindexed: false };
 
   for (let left = skip; at && left > 0; ) {
     const step = await skipped(d, at, left);
@@ -56,18 +112,18 @@ export async function log(d: Db, ref: string, limit: number, skip: number): Prom
   }
 
   while (at && out.length < limit) {
-    d.meter.charge("items", 1);
+    const page = commitPage(d, at, limit - out.length, paging);
 
-    const c = await readCommitObject(d, at);
+    at = null;
 
-    if (!c) break;
+    for await (const c of page) {
+      returnedCodeUnits += commitInfoCodeUnits(c);
 
-    returnedCodeUnits += commitInfoCodeUnits(c);
+      if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
 
-    if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
-
-    out.push(commitInfo(at, c));
-    at = c.parents[0] ?? null;
+      out.push(c);
+      at = c.parents[0] ?? null;
+    }
   }
 
   return out;
@@ -97,9 +153,9 @@ export async function diff(d: Db, from: string, to: string): Promise<Change[]> {
 }
 
 export async function commitById(d: Db, oid: string): Promise<CommitInfo | null> {
-  const c = (await resolve(d, oid)) === oid ? await readCommitObject(d, oid) : null;
+  const found = await readCommitAt(d, oid);
 
-  return c ? commitInfo(oid, c) : null;
+  return found === null ? null : commitInfo(oid, found.commit);
 }
 
 export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> {
@@ -107,5 +163,5 @@ export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> 
 }
 
 export async function blobById(d: Db, oid: string): Promise<Buffer | null> {
-  return (await d.publishedType(oid)) === "blob" ? ((await d.publishedObject(oid))?.data ?? null) : null;
+  return d.fileBytes(oid, true);
 }

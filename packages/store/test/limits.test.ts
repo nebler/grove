@@ -1,20 +1,18 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { deflateSync, gzipSync } from "node:zlib";
+import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { listDir, readFile } from "../src/files.js";
 import { hashObject } from "../src/format/addon.js";
 import { type Commit, encodeCommit, encodeTree } from "../src/format/objects.js";
-import { DELIM, FLUSH, pkt, readFetchV2, readPush } from "../src/format/requests.js";
-import { gitHttp } from "../src/git-http.js";
+import { pkt } from "../src/format/requests.js";
 import { diff, log } from "../src/history.js";
 import { READ_BATCH_IDS } from "../src/limits.js";
 import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
-import type { Limits } from "../src/seams.js";
-import { blobEntry, entryHead, ingestBuffer, ofsBytes, pack, varint } from "./packs.js";
+import { type Limits, unlimited } from "../src/seams.js";
+import { blobEntry, entryHead, ingestBuffer, pack, varint } from "./packs.js";
 import { author, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
@@ -28,12 +26,6 @@ it("rejects an inline lookup above its batch limit before issuing SQL", () => {
 });
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
-const ALL = { read: true, write: true };
-
-const post = (service: string, body: Buffer, headers: Record<string, string> = {}) =>
-  new Request(`http://x/r.git/${service}`, { method: "POST", body: new Uint8Array(body), headers });
-
-const answer = async (repo: Repository, r: Request) => Buffer.from(await (await gitHttp(repo, r, ALL)).response.arrayBuffer()).toString("latin1");
 
 async function countedRepo(limits: Limits = LIMITS) {
   const n = { statements: 0 };
@@ -81,27 +73,6 @@ describe("limits charged where bytes are read", () => {
     }
   });
 
-  it("pkt-lines are charged as they are read: a body of empty ones stops at the meter's items, or at a push's ref updates", async () => {
-    const empty = (n: number) => Buffer.from("0004".repeat(n));
-    const items = meterOf({ items: 10 });
-
-    assert.throws(() => readFetchV2(empty(1000), items), /over 10 pkt-lines/);
-    assert.equal(items.left("items"), 0, "ten lines read, the eleventh refused");
-
-    const capped = meterOf();
-
-    assert.throws(() => readPush(empty(1000), capped, 1024), /ref updates over 1 KiB/);
-    assert.equal(capped.left("items"), Infinity, "refused by its offset");
-
-    const repo = await newRepo();
-    const mib = (n: number) => empty((n << 20) / 4);
-
-    assert.match(await answer(repo, post("git-receive-pack", mib(16))), /^[0-9a-f]{4}unpack ref updates over 1024 KiB\n0000$/);
-    assert.match(await answer(repo, post("git-receive-pack", gzipSync(mib(64)), { "content-encoding": "gzip" })), /^[0-9a-f]{4}unpack ref updates over 1024 KiB\n0000$/);
-    assert.match(await answer(repo, post("git-upload-pack", gzipSync(mib(8)), { "content-encoding": "gzip", "git-protocol": "version=2" })), /ERR upload-pack: over 1048576 pkt-lines/);
-    assert.equal((await gitHttp(repo, post("git-receive-pack", Buffer.from("000400040000")), ALL)).response.status, 400);
-  });
-
   it("thin-pack bases are charged before they are read: 40 of 32 MiB from a 4 KiB pack are refused at 1 GiB", async () => {
     const repo = await newRepo();
     const size = 32 << 20;
@@ -110,7 +81,7 @@ describe("limits charged where bytes are read", () => {
     for (let i = 0; i < 40; i++) {
       const data = Buffer.alloc(size - i);
 
-      await repo.commit({ message: `m${i}`, author, changes: { [`f${i}`]: data } });
+      await repo.commit({ expect: "any", message: `m${i}`, author, changes: { [`f${i}`]: data } });
 
       const delta = Buffer.from([...varint(size - i), 2, 2, 120, 48 + (i % 10)]);
 
@@ -125,7 +96,7 @@ describe("limits charged where bytes are read", () => {
 
   it("a fetch's pack is charged as it is read, though sent as stored: a 1 MiB blob doesn't fit 512 KiB", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { big: randomBytes(1 << 20) }, message: "big" });
+    const { commit } = await repo.commit({ expect: "any", changes: { big: randomBytes(1 << 20) }, message: "big" });
 
     const drain = async (bytes: number) => {
       for await (const c of (await repo.send([commit], [], { ofs: true, thin: false }, meterOf({ bytes }))).chunks) void c;
@@ -144,83 +115,14 @@ describe("limits charged where bytes are read", () => {
     await assert.rejects(ingestBuffer(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), (e) => e instanceof LimitError && e.message === "the request inflates to over 1024 MiB");
   });
 
-  it("100 blobs of 30 MiB of zeros and a delta of each, pushed as git does: refused in the first pass at 1 GiB in the meter's words, nothing stored", async () => {
-    const size = 30 << 20;
-    const blob = blobEntry(Buffer.alloc(size));
-    const delta = deflateSync(Buffer.from([...varint(size), 1, 1, 0x78]));
-    const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
-    const deltas: Buffer[][] = [];
-    let at = 12 + 100 * length(blob);
-
-    for (let i = 0; i < 100; i++) {
-      const entry = [entryHead(6, 7), ofsBytes(at - (12 + i * length(blob))), delta];
-
-      deltas.push(entry);
-      at += length(entry);
-    }
-
-    const writes = { n: 0 };
-    const repo = new Repository(spied(memorySql(), (q) => void (/^\s*insert/i.test(q) && writes.n++)), { limits: LIMITS });
-
-    await repo.init({ defaultBranch: "main" });
-    writes.n = 0;
-
-    const command = pkt(`${"0".repeat(40)} ${hashObject("blob", Buffer.from("x"))} refs/heads/bases\0report-status\n`);
-    const said = await answer(repo, post("git-receive-pack", Buffer.concat([command, FLUSH, pack([...Array(100).fill(blob), ...deltas])])));
-
-    assert.deepEqual({ said, writes: writes.n }, {
-      said: "0031unpack the request inflates to over 1024 MiB\n003eng refs/heads/bases the request inflates to over 1024 MiB\n0000",
-      writes: 0,
-    });
-  });
-
-  it("9 blobs of 30 MiB, each the base of a delta after all of them, are read back as their deltas come: the push lands, in git's report", async () => {
-    const size = 30 << 20;
-    const blobs = Array.from({ length: 9 }, (_, i) => blobEntry(Buffer.alloc(size, i)));
-    const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
-    const starts = blobs.map((_, i) => 12 + blobs.slice(0, i).reduce((n, b) => n + length(b), 0));
-    const deltas: Buffer[][] = [];
-    let at = 12 + blobs.reduce((n, b) => n + length(b), 0);
-
-    for (const [i, start] of starts.entries()) {
-      const entry = [entryHead(6, 7), ofsBytes(at - start), deflateSync(Buffer.from([...varint(size), 1, 1, 0x61 + i]))];
-
-      deltas.push(entry);
-      at += length(entry);
-    }
-
-    const repo = await newRepo();
-    const a = hashObject("blob", Buffer.from("a"));
-    const command = pkt(`${"0".repeat(40)} ${a} refs/tags/bases\0report-status\n`);
-    const said = await answer(repo, post("git-receive-pack", Buffer.concat([command, FLUSH, pack([...blobs, ...deltas])])));
-
-    assert.equal(said, `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/bases\n").toString()}0000`);
-    assert.deepEqual(await repo.refs(), new Map([["refs/tags/bases", a]]));
-  });
-
-  it("maxPushInflatedBytes replaces a push's 1 GiB: a blob of 2 MiB is refused at 1 MiB over git HTTP and by receive, and lands at 4 MiB and without it", async () => {
-    const blob = pack([blobEntry(Buffer.alloc(2 << 20))]);
-    const oid = hashObject("blob", Buffer.alloc(2 << 20));
-    const command = pkt(`${"0".repeat(40)} ${oid} refs/tags/big\0report-status\n`);
-    const body = Buffer.concat([command, FLUSH, blob]);
-    const small = (await countedRepo({ ...LIMITS, maxPushInflatedBytes: 1 << 20 })).repo;
-    const plain = (await countedRepo()).repo;
-    const larger = (await countedRepo({ ...LIMITS, maxPushInflatedBytes: 4 << 20 })).repo;
-
-    assert.equal(await answer(small, post("git-receive-pack", body)), `${pkt("unpack the request inflates to over 1 MiB\n").toString()}${pkt("ng refs/tags/big the request inflates to over 1 MiB\n").toString()}0000`);
-    assert.equal((await small.receive(blob, [])).unpack, "the request inflates to over 1 MiB");
-    assert.equal(await answer(plain, post("git-receive-pack", body)), `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/big\n").toString()}0000`);
-    assert.equal(await answer(larger, post("git-receive-pack", body)), `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/big\n").toString()}0000`);
-  });
-
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {
     const repo = new Repository(memorySql(), { limits: { ...LIMITS, maxPushBytes: 1024 } });
 
     await repo.init({ defaultBranch: "main" });
-    await assert.rejects(repo.commit({ changes: {}, message: "m".repeat(2048) }), LimitError);
-    await assert.rejects(repo.commit({ changes: { a: "x" }, message: "m", author: { name: "n".repeat(600), email: "e" } }), LimitError);
+    await assert.rejects(repo.commit({ expect: "any", changes: {}, message: "m".repeat(2048) }), LimitError);
+    await assert.rejects(repo.commit({ expect: "any", changes: { a: "x" }, message: "m", author: { name: "n".repeat(600), email: "e" } }), LimitError);
     assert.equal((await repo.metrics()).objects, 0);
-    await repo.commit({ changes: { a: "x" }, message: "m", author });
+    await repo.commit({ expect: "any", changes: { a: "x" }, message: "m", author });
   });
 
   it("a commit is held to a push's objects, counting the distinct ones it makes: at the limit it lands, one more is refused with nothing written", async () => {
@@ -235,16 +137,16 @@ describe("limits charged where bytes are read", () => {
     const outcomes = [];
 
     for (const [limit, changes] of [[8, eight], [2, { "p/q/r/s/t/u/v/w": null }], [3, { x: "same", y: "same" }], [2, { a: null, b: null, x: null, y: null, d: null }]] as const) {
-      outcomes.push((await limited(limit).commit({ changes, message: "at the limit" })).moved.to === (await limited(limit).resolve("main")));
+      outcomes.push((await limited(limit).commit({ expect: "any", changes, message: "at the limit" })).moved.to === (await limited(limit).resolve("main")));
     }
 
     assert.deepEqual(outcomes, [true, true, true, true]);
     assert.deepEqual(await limited(2).list("main", ""), []);
 
     writes.length = 0;
-    await assert.rejects(limited(8).commit({ changes: { ...eight, g: "5" }, message: "nine" }), over(9, 8));
-    await assert.rejects(limited(3).commit({ changes: { x: "1", y: "2" }, message: "four" }), over(4, 3));
-    await assert.rejects(limited(1).commit({ changes: { "p/q": null }, message: "two" }), over(2, 1));
+    await assert.rejects(limited(8).commit({ expect: "any", changes: { ...eight, g: "5" }, message: "nine" }), over(9, 8));
+    await assert.rejects(limited(3).commit({ expect: "any", changes: { x: "1", y: "2" }, message: "four" }), over(4, 3));
+    await assert.rejects(limited(1).commit({ expect: "any", changes: { "p/q": null }, message: "two" }), over(2, 1));
     assert.deepEqual(writes, []);
   });
 
@@ -255,14 +157,14 @@ describe("limits charged where bytes are read", () => {
 
     const changes = Object.fromEntries(Array.from({ length: 49_898 }, (_, i) => [`d${i % 100}/f${i}`, String(i)]));
 
-    await repo.commit({ changes, message: "50,000 objects" });
+    await repo.commit({ expect: "any", changes, message: "50,000 objects" });
     assert.equal((await repo.metrics()).objects, 50_000);
   });
 
   it("a commit of 200,000 deletions, which main accepts, lands", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { ...Object.fromEntries(Array.from({ length: 199_999 }, (_, i) => [`p${i}`, null])), kept: "x" }, message: "200,000" });
+    await repo.commit({ expect: "any", changes: { ...Object.fromEntries(Array.from({ length: 199_999 }, (_, i) => [`p${i}`, null])), kept: "x" }, message: "200,000" });
     assert.equal(text(await repo.read("main", "kept")), "x");
   });
 
@@ -310,12 +212,12 @@ describe("limits charged where bytes are read", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 5; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 5; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const runs = await Promise.all([[0, 3], [3, 3], [100, 3], [100, 10]].map(async ([items = 0, skip = 0]) => {
       const meter = meterOf({ items });
       const leftAsItRan: number[] = [];
-      const watched = spied(sql, (q) => void (q.includes("FROM parents") && leftAsItRan.push(meter.left("items"))));
+      const watched = spied(sql, (q) => void (q.includes("max(n) AS n") && leftAsItRan.push(meter.left("items"))));
       const logged = await log(dbOf(watched, meter), "main", 1, skip).then((c) => c.length, (e: Error) => e.message);
 
       return { items, skip, leftAsItRan, logged, left: meter.left("items") };
@@ -329,11 +231,25 @@ describe("limits charged where bytes are read", () => {
     ]);
   });
 
+  it("a log's page charges the commits it may select before its query runs, and refuses the page after the meter runs out", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 8; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
+
+    const meter = meterOf({ items: 5 });
+    const leftAsItRan: number[] = [];
+    const watched = spied(sql, (q) => void (q.includes("WITH RECURSIVE page") && leftAsItRan.push(meter.left("items"))));
+    const logged = await log(dbOf(watched, meter), "main", 10, 0).then((c) => c.length, (e: Error) => e.message);
+
+    assert.deepEqual({ leftAsItRan, logged }, { leftAsItRan: [0], logged: "over 5 pkt-lines, refs, tree entries or commits" });
+  });
+
   it("a log's walk, skipped commits too, is charged as items", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 20; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 20; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     assert.equal((await log(dbOf(sql, meterOf({ items: 10 })), "main", 1, 9)).length, 1);
     await assert.rejects(log(dbOf(sql, meterOf({ items: 10 })), "main", 1, 15), /over 10 pkt-lines, refs, tree entries or commits/);
@@ -355,7 +271,7 @@ describe("limits charged where bytes are read", () => {
     let rows = 0;
     const sql = spied(memorySql(), (q, r) => void (rows += q.includes("FROM refs") ? r.length : 0));
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
     for (let i = 0; i < 10_000; i += 500) {
       await sql.execute(`INSERT INTO refs (name, oid) VALUES ${Array.from({ length: 500 }, (_, j) => `('refs/tags/t${i + j}', '${commit}')`).join(",")}`);
@@ -399,11 +315,11 @@ describe("limits charged where bytes are read", () => {
 
     const sql = spied(memorySql(), (q, rows) => {
       refScans += q.includes("SELECT name, oid FROM refs") ? 1 : 0;
-      bodies += rows.filter((r) => q.includes("hex(z)") && r.compressedHex !== null).length;
+      bodies += rows.filter((r) => q.includes("AS compressedHex") && r.compressedHex !== null).length;
     });
 
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
     await repo.updateRefs([{ name: "refs/heads/other", expect: null, to: commit }]);
     bodies = 0;
@@ -431,7 +347,7 @@ describe("arguments checked at the door, before any work", () => {
     const { repo, n } = await countedRepo();
     const path = (bytes: number) => `${"d/".repeat((bytes - 2) / 2)}ff`;
 
-    await repo.commit({ changes: { [path(4096)]: "at the limit" }, message: "m" });
+    await repo.commit({ expect: "any", changes: { [path(4096)]: "at the limit" }, message: "m" });
     assert.equal(Buffer.from((await repo.read("main", path(4096))) ?? []).toString(), "at the limit");
 
     n.statements = 0;
@@ -442,8 +358,8 @@ describe("arguments checked at the door, before any work", () => {
       () => repo.list("main", "é".repeat(2049)),
       () => repo.read("x".repeat(4097), "a"),
       () => repo.log("main".repeat(2000)),
-      () => repo.commit({ changes: { [path(4098)]: "x" }, message: "m" }),
-      () => repo.commit({ changes: { [`${"d/".repeat(8 << 20)}f`]: "x" }, message: "m" }),
+      () => repo.commit({ expect: "any", changes: { [path(4098)]: "x" }, message: "m" }),
+      () => repo.commit({ expect: "any", changes: { [`${"d/".repeat(8 << 20)}f`]: "x" }, message: "m" }),
       () => repo.readBlob("z".repeat(40)),
       () => repo.readCommit("a".repeat(1 << 20)),
     ]) await assert.rejects(call(), InputError);
@@ -451,8 +367,18 @@ describe("arguments checked at the door, before any work", () => {
     assert.equal(n.statements, 0);
   });
 
-  it("a file over 64 MiB is refused by readBlob and read from its stored size, never inflated; the rest of the repo reads", async () => {
+  it("a repository given no limits holds a push to 64 MiB, 50,000 objects and 1 MiB of ref commands and a file to 32 MiB, so a commit of a file one byte over is refused", async () => {
     const repo = new Repository(memorySql());
+
+    await repo.init({ defaultBranch: "main" });
+
+    assert.deepEqual(repo.limits, { maxPushBytes: 67_108_864, maxObjects: 50_000, maxFileBytes: 33_554_432, maxRefBytes: 1_048_576 });
+    await assert.rejects(repo.commit({ expect: null, changes: { big: Buffer.alloc(33_554_433) }, message: "m" }), LimitError);
+    assert.equal(await repo.resolve("main"), null);
+  });
+
+  it("a file over 64 MiB is refused by readBlob and read from its stored size, never inflated; the rest of the repo reads", async () => {
+    const repo = new Repository(memorySql(), { limits: unlimited });
     const big = Buffer.alloc((64 << 20) + 1);
     const blob = hashObject("blob", big);
     const tree = encodeTree([{ mode: "100644", name: Buffer.from("big"), oid: blob }, { mode: "100644", name: Buffer.from("small"), oid: hashObject("blob", Buffer.from("s")) }]);
@@ -473,13 +399,13 @@ describe("arguments checked at the door, before any work", () => {
     const largest = randomBytes(32 << 20);
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: { f: largest }, message: "largest" });
+    await repo.commit({ expect: "any", changes: { f: largest }, message: "largest" });
     assert.ok(largest.equals((await repo.read("main", "f")) ?? Buffer.alloc(0)));
 
     const before = await repo.metrics();
     const over = (e: Error) => e instanceof LimitError && e.message === "g is over the limit of 32 MiB per file";
 
-    await assert.rejects(repo.commit({ changes: { g: Buffer.concat([largest, Buffer.from("x")]) }, message: "over" }), over);
+    await assert.rejects(repo.commit({ expect: "any", changes: { g: Buffer.concat([largest, Buffer.from("x")]) }, message: "over" }), over);
     assert.deepEqual(await repo.metrics(), before);
   });
 
@@ -488,53 +414,17 @@ describe("arguments checked at the door, before any work", () => {
 
     await repo.init({ defaultBranch: "main" });
 
-    for (const n of ["1", "2", "3"]) await repo.commit({ changes: { f: n }, message: "m".repeat(30 << 20) });
+    for (const n of ["1", "2", "3"]) await repo.commit({ expect: "any", changes: { f: n }, message: "m".repeat(30 << 20) });
 
-    await repo.commit({ changes: { f: "4" }, message: "small" });
+    await repo.commit({ expect: "any", changes: { f: "4" }, message: "small" });
 
     await assert.rejects(repo.log("main", { limit: 4 }), LimitError);
     assert.equal((await repo.log("main", { limit: 2 })).length, 2);
     assert.equal((await repo.log("main", { limit: 1, offset: 3 })).length, 1);
   });
 
-  it("a protocol-v2 advertisement reads no ref; v0's lists them", async () => {
-    const { repo, sql } = await countedRepo();
-    let refReads = 0;
-    const spy = spied(sql, (q) => void (refReads += q.includes("FROM refs") ? 1 : 0));
-    const watched = new Repository(spy, { limits: LIMITS });
-    const get = (v2: boolean) => new Request("http://x/r.git/info/refs?service=git-upload-pack", { headers: v2 ? { "git-protocol": "version=2" } : {} });
-
-    await repo.commit({ changes: { a: "a" }, message: "a" });
-    assert.match(await answer(watched, get(true)), /version 2/);
-    assert.equal(refReads, 0);
-    assert.match(await answer(watched, get(false)), /refs\/heads\/main/);
-    assert.ok(refReads > 0);
-  });
-
   it("pkt() refuses a payload over 65,516 bytes", () => {
     assert.equal(pkt(Buffer.alloc(65516)).length, 65520);
     assert.throws(() => pkt(Buffer.alloc(65517)), /over 65516/);
-  });
-
-  it("a want of 60,000 hex digits, a commit's id first: git and grove read its first 40 and send the commit", async () => {
-    const git = source();
-
-    try {
-      const repo = await newRepo();
-      const commit = git.run("rev-parse", "main");
-
-      await push(git, repo, ["main"]);
-
-      const body = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}${"a".repeat(59_960)}\n`), pkt("done\n"), FLUSH]);
-      const got = await answer(repo, post("git-upload-pack", body, { "git-protocol": "version=2" }));
-      const env = { ...process.env, GIT_PROTOCOL: "version=2", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
-      const theirs = spawnSync("git", ["upload-pack", "--stateless-rpc", "."], { cwd: git.dir, env, input: body, maxBuffer: 64 << 20 });
-
-      assert.equal(theirs.status, 0);
-      assert.ok(theirs.stdout.includes("packfile\n"), "git sends the commit");
-      assert.ok(got.includes("packfile\n"), got.slice(0, 200));
-    } finally {
-      git.remove();
-    }
   });
 });

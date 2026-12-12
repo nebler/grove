@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { gateOf } from "../src/sql.js";
 import { randomBytes } from "node:crypto";
-import { type Server, createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { Db } from "../src/db.js";
-import { gitHttp } from "../src/git-http.js";
 import { type Allowance, Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import type { ObjectType } from "../src/format/objects.js";
@@ -93,50 +90,6 @@ export async function readsAsGitDoes(repo: Repository, git: Git, file: string, c
   }
 }
 
-export async function served(repo: Repository): Promise<{ url: string; server: Server }> {
-  const server = createServer((req, res) => {
-    const parts: Buffer[] = [];
-
-    req.on("data", (c: Buffer) => parts.push(c));
-    req.on("end", () => {
-      const headers = new Headers();
-
-      for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
-
-      const init: RequestInit = req.method === "POST" ? { method: "POST", headers, body: Buffer.concat(parts) } : { method: req.method ?? "GET", headers };
-
-      void gitHttp(repo, new Request(`http://localhost${req.url ?? "/"}`, init), { read: true, write: true }).then(async ({ response }) => {
-        res.writeHead(response.status, Object.fromEntries(response.headers));
-
-        if (response.body) for await (const chunk of response.body) res.write(chunk);
-
-        res.end();
-      });
-    });
-  });
-
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-
-  // SAFETY: a TCP server's address is an AddressInfo once it listens.
-  const { port } = server.address() as AddressInfo;
-
-  return { url: `http://127.0.0.1:${port}/ns/repo.git`, server };
-}
-
-export async function clonesWhole(repo: Repository, tip: string) {
-  const { url, server } = await served(repo);
-  const clone = new Git();
-
-  try {
-    await clone.runAsync("clone", "-q", "--bare", url, `${clone.dir}/c.git`);
-    await clone.runAsync("-C", `${clone.dir}/c.git`, "fsck", "--full", "--strict", "--no-dangling");
-    assert.equal(await clone.runAsync("-C", `${clone.dir}/c.git`, "rev-parse", "main"), tip);
-  } finally {
-    clone.remove();
-    await new Promise((r) => server.close(r));
-  }
-}
-
 export async function storedPack(sql: Sql, pack: number): Promise<Buffer> {
   const rows = await sql.execute<{ hex: string }>("SELECT hex(z) AS hex FROM pack_chunks WHERE pack = ? ORDER BY seq", pack);
 
@@ -207,4 +160,15 @@ export async function smallPushes(git: Git, repo: Repository, count: number) {
     await repo.receive(git.pack(had === null ? [tip] : [tip, `^${had}`], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: had, to: tip }]);
     had = tip;
   }
+}
+
+export async function copiedIntoGit(repo: Repository): Promise<Git> {
+  const refs = await repo.refs();
+  const { pack } = await fetchInto(repo, [...new Set(refs.values())]);
+  const git = new Git();
+
+  git.bytes(pack, "index-pack", "--strict", "--stdin");
+  git.bytes(Buffer.from([...refs].map(([name, oid]) => `update ${name} ${oid}\n`).join("")), "update-ref", "--stdin");
+
+  return git;
 }

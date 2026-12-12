@@ -3,8 +3,11 @@ import { describe, it } from "node:test";
 import { LocalWatch, Releases } from "grove-releases";
 import { BusyError, ConflictError } from "grove-store";
 import { RivetError, UserError } from "rivetkit";
-import { runStoreAction } from "../src/app.js";
+import type { AppRefs } from "../src/app.js";
+import { action } from "../src/artifacts-errors.js";
+import { runStoreAction } from "../src/errors.js";
 import { type AppActors, RivetHost, RivetWatch } from "../src/releases.js";
+import { decodeWireCommit, encodeWireCommit } from "../src/wire-commit.js";
 import type { BranchMoved } from "../src/upkeep.js";
 
 type Status = "idle" | "connecting" | "connected" | "disconnected";
@@ -56,8 +59,8 @@ const unused = (): never => {
   throw new Error("not called here");
 };
 
-function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<string>, to: string) => void)[]) {
-  const refs = new Map<string, (string | null)[]>([["app", ["s1", "r1", "r1"]]]);
+function host(forks: ((refs: Map<string, AppRefs>, unreadable: Set<string>, to: string) => void)[]) {
+  const refs = new Map<string, AppRefs>([["app", { source: "s1", releases: "r1", active: "r1" }]]);
   const unreadable = new Set<string>();
   const conns: FakeConn[] = [];
 
@@ -84,8 +87,12 @@ function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<str
 
       return c;
     },
-    resolveRef: async (ref) => readable(id)[["refs/heads/source", "refs/heads/releases", "refs/heads/active"].indexOf(ref)] ?? null,
-    appRefs: async () => [...readable(id)],
+    resolveRef: async (ref) => {
+      const { source, releases, active } = readable(id);
+
+      return new Map([["refs/heads/source", source], ["refs/heads/releases", releases], ["refs/heads/active", active]]).get(ref) ?? null;
+    },
+    appRefs: async () => ({ ...readable(id) }),
     commit: unused,
     updateRefs: unused,
     read: unused,
@@ -111,7 +118,12 @@ function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<str
 const overloaded = () => new RivetError("guard", "overloaded", "overloaded");
 const duplicate = () => new RivetError("actor", "duplicate_key", "duplicate key");
 
-const copy = (refs: Map<string, (string | null)[]>, to: string) => refs.set(to, [...(refs.get("app") ?? [])]);
+function copy(refs: Map<string, AppRefs>, to: string) {
+  const app = refs.get("app");
+
+  assert.ok(app);
+  refs.set(to, { ...app });
+}
 
 describe("remix on Rivet", () => {
   it("a remix onto an id someone else created after remix looked: a conflict, though it is a copy", async () => {
@@ -145,7 +157,7 @@ describe("remix on Rivet", () => {
         throw overloaded();
       },
       (refs, _, to) => {
-        refs.set(to, [null, "p1", "p1"]);
+        refs.set(to, { source: null, releases: "p1", active: "p1" });
         throw duplicate();
       },
     ]);
@@ -284,6 +296,46 @@ describe("RivetWatch", () => {
 });
 
 describe("app actor store error boundary", () => {
+  it("a commit's text, bytes, modes and deletions cross the app actor's wire as they were given", () => {
+    const changes = {
+      "a.txt": "a\n",
+      "b.bin": Buffer.from([1, 2]),
+      "run.sh": { mode: "100755" as const, content: "#!/bin/sh\n" },
+      link: { mode: "120000" as const, content: Buffer.from("a.txt") },
+      gone: null,
+    };
+
+    assert.deepEqual(decodeWireCommit(JSON.parse(JSON.stringify(encodeWireCommit({ expect: "any", message: "m", changes })))), { expect: "any", message: "m", changes });
+  });
+
+  it("a conflict leaves the app actor and the repo and namespace actors in one shape: the ref, the tip expected and the tip found", async () => {
+    const conflict = async () => {
+      throw new ConflictError("refs/heads/main", null, "c".repeat(40));
+    };
+
+    const thrown = async (run: Promise<never>) => {
+      const e: Error = await run.catch((caught: Error) => caught);
+
+      return e instanceof UserError ? [e.code, e.message, e.metadata] : e;
+    };
+
+    const expected = ["conflict", `refs/heads/main moved: expected none, is ${"c".repeat(40)}`, { ref: "refs/heads/main", expected: null, current: "c".repeat(40) }];
+
+    assert.deepEqual([await thrown(runStoreAction(conflict)), await thrown(action(conflict))], [expected, expected]);
+  });
+
+  it("an app commit over one RivetKit message is refused as a limit before it is sent", async () => {
+    const neverSent = (): ReturnType<AppActors["get"]> => ({
+      resolve: unused, connect: unused, resolveRef: unused, appRefs: unused, commit: unused, updateRefs: unused, read: unused, inHistory: unused, files: unused, log: unused, diff: unused,
+    });
+
+    const nine = Buffer.alloc(9 << 20);
+    const repo = await new RivetHost({ get: neverSent, getOrCreate: neverSent, fork: unused }).create("app");
+    const refused = await repo.commit({ expect: null, message: "big", changes: { a: nine, b: nine, c: nine, d: nine } }).then(() => new Error("sent"), (e: Error) => e);
+
+    assert.deepEqual([refused.constructor.name, refused.message], ["LimitError", "the commit comes to 50331741 bytes sent, over the 33488896 one RivetKit message takes: commit fewer files at once"]);
+  });
+
   it("a BusyError crosses the actor boundary as busy, not limit, and unwraps back to BusyError", async () => {
     await assert.rejects(
       runStoreAction(async () => {
@@ -296,7 +348,7 @@ describe("app actor store error boundary", () => {
       resolve: async () => "actor-app",
       connect: unused,
       resolveRef: async () => {
-        throw new RivetError("actor", "busy", "server busy");
+        throw new RivetError("user", "busy", "server busy");
       },
       appRefs: unused,
       commit: unused,

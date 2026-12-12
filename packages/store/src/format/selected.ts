@@ -2,9 +2,9 @@ import { walkBody } from "../storage.js";
 import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
 import { chunks } from "../sql.js";
-import { type Addon, addon, asBuffer, selectsOf, withHandle } from "./addon.js";
-import { OID_HEX_BYTES, type ObjectType, ZERO, isOid } from "./objects.js";
-import { Answers, packIds, unpackIds } from "./walk-wire.js";
+import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
+import { type ObjectType, isOid } from "./objects.js";
+import { Answers, packBasePairs, packIds, unpackIds, unpackPlanEntries } from "./walk-wire.js";
 
 export interface Entry {
   oid: string;
@@ -90,22 +90,6 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   answers.flush();
 }
 
-function entriesOf(packedEntries: Uint8Array): Entry[] {
-  const out: Entry[] = [];
-
-  const text = asBuffer(packedEntries).toString("latin1");
-
-  for (let at = 0; at < text.length; at += 2 * OID_HEX_BYTES + 1) {
-    const baseAt = at + OID_HEX_BYTES;
-    const flagAt = baseAt + OID_HEX_BYTES;
-    const base = text.slice(baseAt, flagAt);
-
-    out.push({ oid: text.slice(at, baseAt), base: base === ZERO ? undefined : base, isBase: text[flagAt] === "1" });
-  }
-
-  return out;
-}
-
 export function rustSelected(newSelect: NewSelect, counted?: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
     const walk = newSelect({ maxBytes }, packIds(wants), packIds(common), includeTag);
@@ -142,7 +126,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
 
       for (let ask = plan.step(DELTA_BASE_BATCH_IDS); ask !== "done"; ask = plan.step(DELTA_BASE_BATCH_IDS)) {
         if (ask === "send") {
-          first = entriesOf(plan.entries());
+          first = unpackPlanEntries(plan.entries());
           break;
         }
 
@@ -151,7 +135,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         const ids = unpackIds(plan.ids());
         const bases = await d.deltaBases(ids);
 
-        plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? ZERO)).join(""), "latin1"));
+        plan.answer(packBasePairs(ids, bases));
       }
 
       const planned: Planned = {
@@ -163,7 +147,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
           for (let ask = plan.step(READ_BATCH_IDS); ask !== "done"; ask = plan.step(READ_BATCH_IDS)) {
             if (ask !== "send") throw new Error(`the plan asks for ${ask} once made`);
 
-            yield entriesOf(plan.entries());
+            yield unpackPlanEntries(plan.entries());
           }
 
           close();

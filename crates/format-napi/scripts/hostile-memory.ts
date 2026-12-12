@@ -38,7 +38,7 @@ interface Peaks {
 
 async function child(dir: string) {
   const { Repository } = await import("../../../packages/store/src/repository.js");
-  const { gitHttp } = await import("../../../packages/store/src/git-http.js");
+  const { gitHttp } = await import("../../../packages/git/src/git-http.js");
   const { memorySql } = await import("../../../packages/store/test/sqlite.js");
   const limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
   const repos = { lim: new Repository(memorySql(), { limits }), thin: new Repository(memorySql(), { limits }) };

@@ -1,7 +1,7 @@
 use super::cache::{Held, Key};
 use super::errors::{At, IngestError, ReadError, delta_error, no_room_for_one_more, out_of_memory};
 use super::inflate::{Inflating, Sink, Taken};
-use super::stream::{Asked, Base, Open, READ_BYTES, bytes_of};
+use super::stream::{Base, Open, READ_BYTES, Stored, bytes_of};
 use crate::delta;
 use crate::object::ObjectId;
 use flate2::Crc;
@@ -12,6 +12,12 @@ pub(super) struct Rebuild {
     bottom: Bottom,
     base: Option<(Key, Held)>,
     reading: Option<Reread>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Needs {
+    Read { at: usize, len: usize },
+    Base(ObjectId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,9 +54,9 @@ impl Rebuild {
 
             let bottom = match below {
                 Key::Id(id) => Bottom::Outside(id),
-                Key::Entry(entry) => match open.entry(entry)?.base {
-                    Base::Whole => Bottom::Whole(entry),
-                    Base::Entry(_) | Base::Id(_) => {
+                Key::Entry(entry) => match open.entry(entry)?.stored {
+                    Stored::Whole(_) => Bottom::Whole(entry),
+                    Stored::Delta { .. } => {
                         if chain.len() > open.entries.len() {
                             return Err(ReadError::Invariant("a chain of bases that loops"));
                         }
@@ -82,7 +88,7 @@ impl Rebuild {
             .checked_add(self.reading.as_ref().map_or(0, |r| r.inflating.bytes()))
     }
 
-    pub(super) fn step(&mut self, open: &mut Open) -> Result<Option<Asked>, ReadError> {
+    pub(super) fn step(&mut self, open: &mut Open) -> Result<Option<Needs>, ReadError> {
         loop {
             if let Some(r) = &self.reading {
                 let left = r
@@ -91,14 +97,14 @@ impl Rebuild {
                     .filter(|&left| left > 0)
                     .ok_or(ReadError::Invariant("a read-back past its entry"))?;
 
-                return Ok(Some(Asked::Read {
+                return Ok(Some(Needs::Read {
                     at: r.next,
                     len: left.min(READ_BYTES),
                 }));
             }
 
             match (&self.base, self.bottom) {
-                (None, Bottom::Outside(id)) => return Ok(Some(Asked::Base(id))),
+                (None, Bottom::Outside(id)) => return Ok(Some(Needs::Base(id))),
                 (None, Bottom::Whole(entry)) => self.reread(open, entry)?,
                 (None, Bottom::Cached) => {
                     return Err(ReadError::Invariant("a cached base that went missing"));
@@ -190,9 +196,9 @@ impl Rebuild {
         let e = open.entry(entry)?;
 
         let Some((key, held)) = self.base.take() else {
-            let kind = e
-                .kind
-                .ok_or(ReadError::Invariant("a whole entry of no type"))?;
+            let Stored::Whole(kind) = e.stored else {
+                return Err(ReadError::Invariant("a delta read back with no base"));
+            };
 
             self.base = Some((Key::Entry(entry), Held { kind, data }));
 
@@ -242,15 +248,20 @@ fn push(chain: &mut Vec<u32>, entry: u32) -> Result<(), ReadError> {
 }
 
 fn key_below(open: &Open, entry: u32) -> Result<Key, ReadError> {
-    match open.entry(entry)?.base {
-        Base::Entry(base) => {
-            if open.entry(base)?.kind.is_none() {
+    match open.entry(entry)?.stored {
+        Stored::Delta {
+            base: Base::Entry(base),
+            ..
+        } => {
+            if open.entry(base)?.kind().is_none() {
                 return Err(ReadError::Invariant("a base not yet resolved"));
             }
 
             Ok(Key::Entry(base))
         }
-        Base::Id(id) => Ok(Key::Id(id)),
-        Base::Whole => Err(ReadError::Invariant("a whole entry rebuilt as a delta")),
+        Stored::Delta {
+            base: Base::Id(id), ..
+        } => Ok(Key::Id(id)),
+        Stored::Whole(_) => Err(ReadError::Invariant("a whole entry rebuilt as a delta")),
     }
 }

@@ -6,8 +6,8 @@ import { ArtifactsError } from "../src/errors.js";
 import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
 import { checkName, checkTtl, commitInput, createOpts, forkOpts, listOpts } from "../src/input.js";
 import { Namespace } from "../src/namespace.js";
-import { KEEP_ENDED_MS } from "../src/tokens.js";
-import { code, repoOf, setup, withSource } from "./fake-host.js";
+import { KEEP_ENDED_MS, TOKEN_GRANT_OF_REPO } from "../src/tokens.js";
+import { FakeHost, code, repoOf, setup, withSource } from "./fake-host.js";
 
 it("migrates existing and new token stores to an ordered repository lookup", async () => {
   const sql = memorySql();
@@ -127,7 +127,7 @@ describe("create, get, list, delete", () => {
     assert.equal(await deleteRepo(ns, host, "r"), true);
     assert.equal(await deleteRepo(ns, host, "r"), false);
     await assert.rejects(ns.get("r"), code("NOT_FOUND"));
-    assert.equal(await ns.checkToken(r.repo.id, r.token.plaintext), null);
+    await assert.rejects(ns.gitRoute("r", r.token.plaintext), code("NOT_FOUND"));
 
     host.failNext = "destroy";
     await assert.rejects(deleteRepo(ns, host, "s"), /destroy crashed/);
@@ -148,7 +148,7 @@ describe("fork", () => {
     const repo = new Repository(sql);
 
     await repo.init({ defaultBranch: "main" });
-    const { commit } = await repo.commit({ changes: { a: "one" }, message: "initial" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "one" }, message: "initial" });
 
     await repo.updateRefs([{ name: defaultBranch, expect: null, to: commit }]);
     await sql.execute("UPDATE meta SET v = ? WHERE k = 'defaultBranch'", defaultBranch);
@@ -164,8 +164,8 @@ describe("fork", () => {
       assert.equal(child.mode, mode);
       assert.equal(child.repo.default_branch, defaultBranch);
       assert.equal(await copy.resolve("HEAD"), commit);
-      await assert.rejects(copy.commit({ changes: {}, message: "implicit" }), /specify a branch/);
-      const written = await copy.commit({ branch: "topic", changes: { b: "two" }, message: "explicit" });
+      await assert.rejects(copy.commit({ expect: "any", changes: {}, message: "implicit" }), /specify a branch/);
+      const written = await copy.commit({ expect: "any", branch: "topic", changes: { b: "two" }, message: "explicit" });
 
       assert.equal(await copy.resolve("topic"), written.commit);
       assert.equal(await copy.resolve("HEAD"), commit);
@@ -183,7 +183,7 @@ describe("fork", () => {
     assert.deepEqual(await fork.refs(), new Map([["refs/heads/main", s.commit]]));
     assert.equal((await fork.settings()).readOnly, true);
     assert.deepEqual([...(await s.src.refs()).keys()], ["refs/heads/feature", "refs/heads/main"]);
-    assert.deepEqual(await s.ns.checkToken(f.repo.id, f.token.plaintext), { read: true, write: false });
+    assert.deepEqual(await s.ns.gitRoute("f", f.token.plaintext), { id: f.repo.id, access: { read: true, write: false } });
   });
 
   it("forks a missing repo: NOT_FOUND; onto a taken name: ALREADY_EXISTS", async () => {
@@ -223,19 +223,73 @@ describe("tokens", () => {
     const { token: other, repo: ro } = await createRepo(ns, host, "ro", createOpts({ readOnly: true }));
     const read = await ns.createToken("r", "read", 60);
 
-    assert.deepEqual(await ns.checkToken(repo.id, write.plaintext), { read: true, write: true });
-    assert.deepEqual(await ns.checkToken(repo.id, read.plaintext), { read: true, write: false });
-    assert.deepEqual(await ns.checkToken(ro.id, other.plaintext), { read: true, write: false });
-    assert.deepEqual(await ns.gitAccess("r", read.plaintext), { id: repo.id, access: { read: true, write: false } });
-    assert.equal(await ns.checkToken(repo.id, other.plaintext), null);
-    assert.equal(await ns.checkToken(repo.id, "art_v1_wrong"), null);
+    assert.deepEqual(await ns.gitRoute("r", write.plaintext), { id: repo.id, access: { read: true, write: true } });
+    assert.deepEqual(await ns.gitRoute("r", read.plaintext), { id: repo.id, access: { read: true, write: false } });
+    assert.deepEqual(await ns.gitRoute("ro", other.plaintext), { id: ro.id, access: { read: true, write: false } });
+    assert.deepEqual(await ns.gitRoute("r", other.plaintext), { id: repo.id, access: null });
+    assert.deepEqual(await ns.gitRoute("r", "art_v1_wrong"), { id: repo.id, access: null });
 
     assert.equal(await ns.revokeToken("r", read.id), true);
     assert.equal(await ns.revokeToken("r", read.id), false);
     assert.equal(await ns.revokeToken("r", write.plaintext), true);
-    assert.equal(await ns.checkToken(repo.id, read.plaintext), null);
+    assert.deepEqual(await ns.gitRoute("r", read.plaintext), { id: repo.id, access: null });
     assert.deepEqual((await ns.listTokens("r")).tokens.map((t) => t.state), ["revoked", "revoked"]);
     await assert.rejects(ns.createToken("nope", "read", 60), code("NOT_FOUND"));
+  });
+
+  it("a git request is routed to the repository's id with what its token may do: nothing for no token, another repository's or a revoked one, and NOT_FOUND for no repository", async () => {
+    const { ns, host } = await setup();
+    const { token: write, repo } = await createRepo(ns, host, "r", createOpts({}));
+    const { token: other, repo: ro } = await createRepo(ns, host, "ro", createOpts({ readOnly: true }));
+    const read = await ns.createToken("r", "read", 60);
+
+    assert.deepEqual(await ns.gitRoute("r", write.plaintext), { id: repo.id, access: { read: true, write: true } });
+    assert.deepEqual(await ns.gitRoute("r", read.plaintext), { id: repo.id, access: { read: true, write: false } });
+    assert.deepEqual(await ns.gitRoute("ro", other.plaintext), { id: ro.id, access: { read: true, write: false } });
+    assert.deepEqual(await ns.gitRoute("r", other.plaintext), { id: repo.id, access: null });
+    assert.deepEqual(await ns.gitRoute("r", null), { id: repo.id, access: null });
+    await assert.rejects(ns.gitRoute("nope", write.plaintext), code("NOT_FOUND"));
+
+    assert.equal(await ns.revokeToken("r", write.plaintext), true);
+    assert.deepEqual(await ns.gitRoute("r", write.plaintext), { id: repo.id, access: null });
+
+    await deleteRepo(ns, host, "r");
+    await assert.rejects(ns.gitRoute("r", read.plaintext), code("NOT_FOUND"));
+  });
+
+  it("a token gives its access until the second it expires and nothing after", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
+    const { ns, host } = await setup();
+    const { repo } = await createRepo(ns, host, "r", createOpts({}));
+    const short = await ns.createToken("r", "write", 60);
+
+    t.mock.timers.tick(60_000);
+    assert.deepEqual(await ns.gitRoute("r", short.plaintext), { id: repo.id, access: { read: true, write: true } });
+    t.mock.timers.tick(1);
+    assert.deepEqual(await ns.gitRoute("r", short.plaintext), { id: repo.id, access: null });
+  });
+
+  it("a git request's route and its token's access are read in one statement", async () => {
+    const sql = memorySql();
+    const statements: string[] = [];
+
+    const ns = new Namespace({
+      execute: (text, ...params) => {
+        statements.push(text);
+
+        return sql.execute(text, ...params);
+      },
+      transaction: (fn) => sql.transaction(fn),
+    });
+
+    await ns.migrate();
+
+    const { token, repo } = await createRepo(ns, new FakeHost(), "r", createOpts({}));
+
+    statements.length = 0;
+    assert.deepEqual(await ns.gitRoute("r", token.plaintext), { id: repo.id, access: { read: true, write: true } });
+    assert.deepEqual(statements, [TOKEN_GRANT_OF_REPO]);
   });
 
   it("deletes a repo's tokens that ended over 30 days ago when it issues one", async (t) => {

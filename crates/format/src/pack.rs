@@ -7,7 +7,7 @@ mod rebuild;
 mod stream;
 
 pub use errors::{At, IngestError, ReadError};
-pub use stream::{BASE_BYTES, Batch, Content, Counts, DeltaBase, Ingested, Limits, Next, Stream};
+pub use stream::{Batch, Content, Counts, DeltaBase, Ingested, Limits, Next, Stream};
 
 use crate::object::ObjectType;
 

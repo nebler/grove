@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Admission, Repository, type GcOutcome } from "grove-store";
+import { Admission, Repository, type GcOutcome, defaultLimits } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { appActor } from "../src/app.js";
 import { repoActor } from "../src/repo.js";
 import { type BranchMoved, GC_SOON_MS, type UpkeepCtx, gcIfNeeded, runGc } from "../src/upkeep.js";
+import { workspaceActor } from "../src/workspace.js";
 
 function upkeep(state: UpkeepCtx["state"] = { gcAt: 0 }) {
   const alarms = new Map<string, { ms: number; action: string }>();
@@ -32,8 +33,8 @@ function upkeep(state: UpkeepCtx["state"] = { gcAt: 0 }) {
 
 async function repoNeedingGc(repo = new Repository(memorySql())) {
   await repo.init({ defaultBranch: "main" });
-  const { commit: tip } = await repo.commit({ changes: { a: "a" }, message: "m" });
-  const { commit: gone } = await repo.commit({ branch: "gone", changes: { b: "b" }, message: "gone" });
+  const { commit: tip } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "m" });
+  const { commit: gone } = await repo.commit({ expect: "any", branch: "gone", changes: { b: "b" }, message: "gone" });
 
   await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
 
@@ -51,20 +52,22 @@ function assertCollected(outcome: GcOutcome) {
 
 for (const schedulerFails of [false, true]) {
   const title = schedulerFails
-    ? "both actors preserve a refused commit when scheduling collection also fails"
-    : "both actors schedule collection when a file commit leaves objects in quarantine";
+    ? "the repository, app and workspace actors preserve a refused commit when scheduling collection also fails"
+    : "the repository, app and workspace actors schedule collection when a file commit leaves objects in quarantine";
 
   it(title, async () => {
     const admission = new Admission(2 ** 30);
     const repoActions = repoActor(admission).config.actions;
     const appActions = appActor(admission).config.actions;
+    const workspaceActions = workspaceActor(admission, defaultLimits).config.actions;
 
-    assert.ok(repoActions && appActions);
+    assert.ok(repoActions && appActions && workspaceActions);
 
     const repoCommit = repoActions.commit;
     const appCommit = appActions.commit;
+    const workspaceCommit = workspaceActions.commit;
 
-    for (const commit of [repoCommit, appCommit]) {
+    for (const commit of [repoCommit, appCommit, workspaceCommit]) {
       const db = memorySql();
       const repo = new Repository(db);
       const { context, alarms } = upkeep();
@@ -77,10 +80,10 @@ for (const schedulerFails of [false, true]) {
 
       await repo.init({ defaultBranch: "main" });
 
-      const input = { changes: { ".gitmodules": '[submodule "../../x"]\npath = x\nurl = https://x/y\n' }, bytes: {}, message: "refused" };
+      const input = { expect: "any", changes: { ".gitmodules": '[submodule "../../x"]\npath = x\nurl = https://x/y\n' }, bytes: {}, message: "refused" };
 
-      // SAFETY: the fake supplies every context field either commit action reads.
-      const fake = ctx as typeof ctx & Parameters<typeof repoCommit>[0] & Parameters<typeof appCommit>[0];
+      // SAFETY: the fake supplies every context field each commit action reads.
+      const fake = ctx as typeof ctx & Parameters<typeof repoCommit>[0] & Parameters<typeof appCommit>[0] & Parameters<typeof workspaceCommit>[0];
 
       await assert.rejects(commit(fake, input), /commit refused/);
       assert.equal(await repo.needsGc(), true);
@@ -125,7 +128,7 @@ it("both actors return committed ref moves even if scheduling GC fails", async (
 
     await repo.init({ defaultBranch: "main" });
 
-    const { commit } = await repo.commit({ branch: "gone", changes: { a: "a" }, message: "gone" });
+    const { commit } = await repo.commit({ expect: "any", branch: "gone", changes: { a: "a" }, message: "gone" });
     const change = { name: "refs/heads/gone", from: commit, to: null };
 
     // SAFETY: the fake supplies every context field either ref action reads.
@@ -167,7 +170,7 @@ it("a committed file change stays successful when its GC alarm fails", async () 
 
   // SAFETY: the fake supplies every context field the commit action reads.
   const fake = ctx as typeof ctx & Parameters<typeof actions.commit>[0];
-  const { commit, moved: change } = await actions.commit(fake, { changes: { a: "updated" }, message: "next" });
+  const { commit, moved: change } = await actions.commit(fake, { expect: "any", changes: { a: "updated" }, message: "next" });
 
   assert.deepEqual(change, { name: "refs/heads/main", from: tip, to: commit });
   assert.deepEqual(moved, [{ branch: "refs/heads/main", from: tip, to: commit }]);
@@ -175,6 +178,27 @@ it("a committed file change stays successful when its GC alarm fails", async () 
   assert.deepEqual(await repo.read("main", "a"), Buffer.from("updated"));
   assert.deepEqual(attempted.map(({ action }) => action), ["gc"]);
   assert.equal(await repo.needsGc(), true);
+});
+
+it("the repository actor returns base64 for binary bytes and an empty string for an empty file", async () => {
+  const db = memorySql();
+  const repo = new Repository(db);
+  const { ctx } = failedScheduler(repo, db);
+  const actions = repoActor(new Admission(2 ** 30)).config.actions;
+
+  assert.ok(actions);
+  await repo.init({ defaultBranch: "main" });
+  await repo.commit({ expect: "any", changes: { bin: Uint8Array.of(0, 128, 255), empty: "" }, message: "files" });
+
+  // SAFETY: the fake supplies every context field these read actions use.
+  const fake = ctx as typeof ctx & Parameters<typeof actions.readBlob>[0];
+  const blob = (await repo.stat("main", "bin"))?.oid ?? "";
+
+  assert.deepEqual([
+    await actions.read(fake, "main", "bin"), await actions.readBlob(fake, blob), await actions.artifactsReadBlob(fake, blob),
+    await actions.artifactsReadFile(fake, { ref: "main", path: "bin" }), await actions.read(fake, "main", "empty"),
+    await actions.read(fake, "main", "missing"),
+  ], ["AID/", "AID/", "AID/", { bytes: "AID/", type: "application/octet-stream" }, "", null]);
 });
 
 it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {

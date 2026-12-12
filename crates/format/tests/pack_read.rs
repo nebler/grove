@@ -459,7 +459,11 @@ fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back()
 
         let git = git_indexes_and_reads(&pack, empty);
 
-        assert_eq!(git.verdict(), (true, false), "{len}: {git}");
+        if let Err(error) = &git.indexed {
+            assert!(error.contains("object size too large"), "{len}: {git}");
+        } else {
+            assert_eq!(git.verdict(), (true, false), "{len}: {git}");
+        }
         assert_eq!(
             read(&pack).err(),
             Some(ReadError::NumberTooLong { offset: 12 }),

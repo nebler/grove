@@ -1,23 +1,16 @@
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { hashObject } from "./format/addon.js";
-import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, deflateBound } from "./limits.js";
-import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
+import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, READ_BATCH_IDS, deflateBound } from "./limits.js";
+import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree, rawEntries } from "./format/objects.js";
 import { KeptMap, meterBudget } from "./kept.js";
 import type { Meter } from "./meter.js";
-import { type PathKey, treeEntries } from "./files.js";
+import { type PathKey, readTreeBatch, readTrees, treeEntries } from "./files.js";
+import { chunks } from "./sql.js";
 import type { ObjectBatch } from "./storage.js";
-import { type Content, byteLengthOf } from "./staged.js";
+import { type Content, type FileMode, byteLengthOf } from "./staged.js";
 
 const entryBytes = (name: string) => EDITED_ENTRY_BYTES + 4 * name.length;
-
-async function readTree(d: Db, oid: string): Promise<Map<PathKey, RawEntry>> {
-  const out = new Map<PathKey, RawEntry>();
-
-  for await (const e of treeEntries(d, oid)) out.set(e.name.toString("latin1"), e);
-
-  return out;
-}
 
 interface NewFile {
   mode: string;
@@ -55,6 +48,96 @@ function place(dir: Dir, name: PathKey, e: RawEntry | NewFile | Dir) {
   dir.entries.add(name, e);
 }
 
+function chargedDirOf(d: Db, tree: Buffer, edit: Meter): Dir {
+  const entries = new KeptMap<PathKey, RawEntry | NewFile | Dir>(meterBudget(edit, "bytes"), entryBytes);
+
+  for (const e of rawEntries(tree)) {
+    d.meter.charge("items", 1);
+    entries.add(e.name.toString("latin1"), e);
+  }
+
+  return { entries };
+}
+
+interface Unopened {
+  dir: Dir;
+  name: PathKey;
+}
+
+async function openRoot(d: Db, oid: string | null, edit: Meter): Promise<Dir> {
+  let root: Dir | undefined;
+
+  if (oid === null) return openDir(d, null, edit);
+
+  edit.charge("bytes", EDITED_DIR_BYTES);
+  await readTrees(d, [oid], (_, tree) => { root = chargedDirOf(d, tree, edit); });
+
+  return root ?? openDir(d, null, edit);
+}
+
+function openAll(d: Db, unopened: Map<string, Unopened[]>, edit: Meter): Promise<void> {
+  for (const at of unopened.values()) edit.charge("bytes", EDITED_DIR_BYTES * at.length);
+
+  return readTrees(d, [...unopened.keys()], (oid, tree) => {
+    for (const { dir, name } of unopened.get(oid) ?? []) place(dir, name, chargedDirOf(d, tree, edit));
+  });
+}
+
+interface Walk {
+  dir: Dir;
+  names: PathKey[];
+  depth: number;
+  change: number;
+}
+
+function unopenedOn(walks: Walk[]): Map<string, Unopened[]> {
+  const unopened = new Map<string, Unopened[]>();
+  const placed = new Map<Dir, Set<PathKey>>();
+
+  for (const { dir, names, depth } of walks) {
+    const name = names[depth] ?? "";
+    const e = dir.entries.get(name);
+    const seen = placed.get(dir) ?? new Set<PathKey>();
+
+    if (isDir(e) || e?.mode !== TREE_MODE || seen.has(name)) continue;
+
+    const at = unopened.get(e.oid) ?? [];
+
+    at.push({ dir, name });
+    unopened.set(e.oid, at);
+    seen.add(name);
+    placed.set(dir, seen);
+  }
+
+  return unopened;
+}
+
+async function openAlongPaths(d: Db, root: Dir, changes: [PathKey, Content | null, FileMode | undefined][], edit: Meter): Promise<void> {
+  const firstChange = new Map<PathKey, number>();
+
+  for (const [change, [path]] of changes.entries()) if (!firstChange.has(path)) firstChange.set(path, change);
+
+  const changedBefore = (w: Walk) => (firstChange.get(w.names.slice(0, w.depth + 1).join("/")) ?? w.change) < w.change;
+  const goesOn = (w: Walk) => w.depth < w.names.length && !changedBefore(w);
+
+  let walks = changes.flatMap(([path], change) => {
+    const w: Walk = { dir: root, names: path.split("/").slice(0, -1), depth: 0, change };
+
+    return goesOn(w) ? [w] : [];
+  });
+
+  while (walks.length) {
+    await openAll(d, unopenedOn(walks), edit);
+
+    walks = walks.flatMap((w) => {
+      const e = w.dir.entries.get(w.names[w.depth] ?? "");
+      const next: Walk | null = isDir(e) ? { dir: e, names: w.names, depth: w.depth + 1, change: w.change } : null;
+
+      return next && goesOn(next) ? [next] : [];
+    });
+  }
+}
+
 function bytesOf(c: Content): Uint8Array {
   if ("text" in c) return Buffer.from(c.text);
 
@@ -65,7 +148,7 @@ function bytesOf(c: Content): Uint8Array {
   return c.bytes;
 }
 
-async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, edit: Meter) {
+async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, given: FileMode | undefined, edit: Meter) {
   const parts = path.split("/");
   const name = parts.pop() ?? path;
   let dir = root;
@@ -86,16 +169,18 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
   }
 
   const was = dir.entries.get(name);
-  const mode = !isDir(was) && was?.mode === "100755" ? "100755" : "100644";
+  const mode = given ?? (!isDir(was) && was?.mode === "100755" ? "100755" : "100644");
 
   if (content === null) dir.entries.drop(name);
   else place(dir, name, { mode, name: Buffer.from(name, "latin1"), oid: hashObject("blob", bytesOf(content)), content });
 }
 
-export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], edit: Meter): Promise<Dir> {
-  const dir = await openDir(d, root, edit);
+export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null, FileMode | undefined][], edit: Meter): Promise<Dir> {
+  const dir = await openRoot(d, root, edit);
 
-  for (const [path, content] of changes) await applyChange(d, dir, path, content, edit);
+  await openAlongPaths(d, dir, changes, edit);
+
+  for (const [path, content, mode] of changes) await applyChange(d, dir, path, content, mode, edit);
 
   return dir;
 }
@@ -154,6 +239,8 @@ function* below(dir: Dir): Generator<Dir> {
 export interface Made {
   tree: string;
   made: Set<string>;
+  writing: number;
+  encoded: number;
 }
 
 function held<T>(edit: Meter, bytes: number, use: () => T): T {
@@ -191,9 +278,19 @@ export function objectsMade(root: Dir, max: number, edit: Meter): Made {
     for (const e of dir.entries.values()) if (!isDir(e) && isNew(e)) add(e.oid);
   }
 
-  edit.reserve("bytes", writingBytes(root, made.size)).settle(0);
+  const writing = writingBytes(root, made.size);
 
-  return { tree: ids.get(root) ?? "", made };
+  edit.reserve("bytes", writing).settle(0);
+
+  return { tree: ids.get(root) ?? "", made, writing, encoded: encodedTrees(root) };
+}
+
+function encodedTrees(root: Dir): number {
+  let bytes = 0;
+
+  for (const dir of below(root)) bytes += encodedAtMost(dir);
+
+  return bytes;
 }
 
 function writingBytes(root: Dir, made: number): number {
@@ -242,54 +339,75 @@ interface TreeDiffFrame {
   pathPrefix: PathKey;
 }
 
+type Trees = Map<string, Map<PathKey, RawEntry>>;
+
+function diffEntries(d: Db, oid: string | null, loaded: Trees, seen: Trees): Map<PathKey, RawEntry> {
+  if (oid === null) return new Map();
+
+  const cached = seen.get(oid);
+
+  if (cached) {
+    d.meter.charge("items", cached.size);
+
+    return cached;
+  }
+
+  const entries = loaded.get(oid);
+
+  if (!entries) throw new Error(`diff did not load tree ${oid}`);
+
+  seen.set(oid, entries);
+
+  return entries;
+}
+
+function compareEntries(leftEntries: Map<PathKey, RawEntry>, rightEntries: Map<PathKey, RawEntry>, pathPrefix: PathKey, changes: PathChange[], next: TreeDiffFrame[]) {
+  for (const name of new Set([...leftEntries.keys(), ...rightEntries.keys()])) {
+    const leftEntry = leftEntries.get(name);
+    const rightEntry = rightEntries.get(name);
+    const leftFile = leftEntry?.mode === TREE_MODE ? undefined : leftEntry;
+    const rightFile = rightEntry?.mode === TREE_MODE ? undefined : rightEntry;
+    const path = pathPrefix + name;
+
+    if (leftFile && rightFile && (leftFile.oid !== rightFile.oid || leftFile.mode !== rightFile.mode)) changes.push({ path, status: "modified" });
+    else if (leftFile && !rightFile) changes.push({ path, status: "deleted" });
+    else if (rightFile && !leftFile) changes.push({ path, status: "added" });
+
+    const leftSubtree = leftEntry?.mode === TREE_MODE ? leftEntry.oid : null;
+    const rightSubtree = rightEntry?.mode === TREE_MODE ? rightEntry.oid : null;
+
+    if (leftSubtree !== rightSubtree) next.push({ leftTree: leftSubtree, rightTree: rightSubtree, pathPrefix: `${path}/` });
+  }
+}
+
 export async function diffTrees(d: Db, fromTree: string, toTree: string): Promise<PathChange[]> {
   const changes: PathChange[] = [];
-  const cachedTrees = new Map<string, Map<PathKey, RawEntry>>();
+  const seen: Trees = new Map();
+  let level: TreeDiffFrame[] = fromTree === toTree ? [] : [{ leftTree: fromTree, rightTree: toTree, pathPrefix: "" }];
 
-  const entriesOf = async (oid: string | null) => {
-    if (oid === null) return new Map<PathKey, RawEntry>();
+  while (level.length) {
+    const next: TreeDiffFrame[] = [];
 
-    const cachedEntries = cachedTrees.get(oid);
+    for (const frames of chunks(level, READ_BATCH_IDS / 2)) {
+      const need = new Set<string>();
 
-    if (cachedEntries) {
-      d.meter.charge("items", cachedEntries.size);
+      for (const { leftTree, rightTree } of frames) {
+        if (leftTree !== null && !seen.has(leftTree)) need.add(leftTree);
 
-      return cachedEntries;
+        if (rightTree !== null && !seen.has(rightTree)) need.add(rightTree);
+      }
+
+      const loaded = await readTreeBatch(d, [...need]);
+
+      for (const { leftTree, rightTree, pathPrefix } of frames) {
+        const left = diffEntries(d, leftTree, loaded, seen);
+        const right = diffEntries(d, rightTree, loaded, seen);
+
+        compareEntries(left, right, pathPrefix, changes, next);
+      }
     }
 
-    const entries = await readTree(d, oid);
-
-    cachedTrees.set(oid, entries);
-
-    return entries;
-  };
-
-  const pending: TreeDiffFrame[] = [{ leftTree: fromTree, rightTree: toTree, pathPrefix: "" }];
-
-  for (let frame = pending.pop(); frame; frame = pending.pop()) {
-    const { leftTree, rightTree, pathPrefix } = frame;
-
-    if (leftTree === rightTree) continue;
-
-    const leftEntries = await entriesOf(leftTree);
-    const rightEntries = await entriesOf(rightTree);
-
-    for (const name of new Set([...leftEntries.keys(), ...rightEntries.keys()])) {
-      const leftEntry = leftEntries.get(name);
-      const rightEntry = rightEntries.get(name);
-      const leftFile = leftEntry?.mode === TREE_MODE ? undefined : leftEntry;
-      const rightFile = rightEntry?.mode === TREE_MODE ? undefined : rightEntry;
-      const path = pathPrefix + name;
-
-      if (leftFile && rightFile && (leftFile.oid !== rightFile.oid || leftFile.mode !== rightFile.mode)) changes.push({ path, status: "modified" });
-      else if (leftFile && !rightFile) changes.push({ path, status: "deleted" });
-      else if (rightFile && !leftFile) changes.push({ path, status: "added" });
-
-      const leftSubtree = leftEntry?.mode === TREE_MODE ? leftEntry.oid : null;
-      const rightSubtree = rightEntry?.mode === TREE_MODE ? rightEntry.oid : null;
-
-      if (leftSubtree !== rightSubtree) pending.push({ leftTree: leftSubtree, rightTree: rightSubtree, pathPrefix: `${path}/` });
-    }
+    level = next;
   }
 
   return changes;

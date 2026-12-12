@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { Access, Sql } from "grove-store";
+import type { Sql } from "grove-store";
+import type { Access } from "grove-git";
 import type { Scope } from "./input.js";
 
 export interface TokenResult {
@@ -30,7 +31,7 @@ const TOKEN_PREFIX = "art_v1_";
 const TOKEN_RANDOM_BYTES = 30;
 const TOKEN_ID_BYTES = 12;
 
-const hashToken = (s: string) => createHash("sha256").update(s).digest("hex");
+export const hashToken = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export async function issueToken(d: Sql, repoId: string, scope: Scope, ttl: number): Promise<TokenResult> {
   const pruneBeforeMs = Date.now() - KEEP_ENDED_MS;
@@ -65,12 +66,15 @@ export async function revokeToken(d: Sql, repoId: string, tokenOrId: string): Pr
   return revoked.length > 0;
 }
 
-export async function tokenAccess(d: Sql, repoId: string, token: string, readOnly: boolean): Promise<Access | null> {
-  const [t] = await d.execute<TokenRow>("SELECT id, scope, created_at, expires_at, revoked FROM tokens WHERE hash = ? AND repo_id = ?", hashToken(token), repoId);
+export type TokenGrant = { token_scope: Scope | null; token_expires_at: number | null; token_revoked: number | null };
 
-  if (!t || t.revoked || t.expires_at < Date.now()) return null;
+export const TOKEN_GRANT_OF_REPO =
+  "SELECT repos.*, tokens.scope AS token_scope, tokens.expires_at AS token_expires_at, tokens.revoked AS token_revoked FROM repos LEFT JOIN tokens ON tokens.repo_id = repos.id AND tokens.hash = ? WHERE repos.name = ?";
 
-  return { read: true, write: t.scope === "write" && !readOnly };
+export function grantedAccess(t: TokenGrant, readOnly: boolean): Access | null {
+  if (t.token_scope === null || t.token_expires_at === null || t.token_revoked || t.token_expires_at < Date.now()) return null;
+
+  return { read: true, write: t.token_scope === "write" && !readOnly };
 }
 
 export async function deleteTokens(d: Sql, repoId: string) {

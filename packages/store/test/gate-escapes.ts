@@ -25,7 +25,7 @@ export const escapes = [
   // @ts-expect-error a charged read takes the meter it charges
   () => gate.charged("chunksBetween", 1, 0, 0),
   // @ts-expect-error a statement takes the parameters it declares
-  () => gate.write("setMeta", "k"),
+  () => gate.write("setMeta", "clean"),
   // @ts-expect-error the gate exposes no way to run text
   () => gate.execute("SELECT z FROM objects"),
   // @ts-expect-error a Db is made from a Gate, never from the host's Sql

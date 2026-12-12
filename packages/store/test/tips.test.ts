@@ -70,7 +70,7 @@ async function admissionsOn(tip: Tip): Promise<{ admissions: number; parents: st
   admission.enter = (bytes, waitMs) => (admissions++, enter(bytes, waitMs));
 
   const repo = new Repository(sql, { limits: LIMITS, admission });
-  const { commit } = await repo.commit({ changes: { a: "1" }, message: "on it" });
+  const { commit } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "on it" });
 
   return { admissions, parents: (await repo.readCommit(commit))?.parents };
 }

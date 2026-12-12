@@ -1,26 +1,26 @@
-export { Repository } from "./repository.js";
+export { Repository, checkPath } from "./repository.js";
 
 export type { GcOutcome, RepositoryOptions } from "./repository.js";
 
 export type { Metrics, Settings } from "./storage.js";
 
-export type { CommitInput, Person } from "./commit.js";
+export type { CommitInput, CommitOptions, CommitTime, Committed, FileChange, Person } from "./commit.js";
 
-export type { Change, CommitInfo } from "./history.js";
+export type { FileMode } from "./staged.js";
 
-export { type PathStat } from "./files.js";
+export type { Change, CommitInfo, LogOptions } from "./history.js";
 
-export { type Access, type GitHttpResult, gitHttp } from "./git-http.js";
+export { type ExportedFile, type PathStat } from "./files.js";
 
 export type { SealOptions } from "./seal.js";
 
-export type { ReceiveResult } from "./receive.js";
-
 export type { RefChange, RefMove, RefResult } from "./refs.js";
 
-export { validRefName } from "./format/requests.js";
+export type { ReceiveResult } from "./receive.js";
 
 export type { PackStream, SendOptions } from "./send.js";
+
+export { validRefName } from "./format/requests.js";
 
 export type { GcResult } from "./gc.js";
 
@@ -30,10 +30,12 @@ export { Admission, minBudget, worstCase } from "./admission.js";
 
 export { ConflictError, BusyError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
 
-export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
+export { type Hooks, type Limits, type Log, defaultLimits, silent, unlimited } from "./seams.js";
 
-export { type Row, type Sql, type SqlValue } from "./sql.js";
+export { type Lent, type LentSql, type Row, type Sql, type SqlValue } from "./sql.js";
+
+export { closeOnStreamEnd } from "./stream.js";
 
 export { fullRef } from "./storage.js";
 
-export { MAX_PATH_BYTES as MAX_PATH, NEGOTIATION_BYTES } from "./limits.js";
+export { DEFAULT_METER_ITEMS as MAX_READ_PATHS, ERROR_TEXT_LIMIT, fileLimit, READ_BYTES as MAX_READ_BYTES, READ_HELD_PER_BYTE, STREAM_IDLE_MS } from "./limits.js";

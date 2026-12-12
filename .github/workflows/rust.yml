@@ -1,0 +1,137 @@
+name: rust
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/rust.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  WASMTIME_VERSION: v49.0.3
+  CARGO_FUZZ_VERSION: 0.13.2
+  MIN_GIT_VERSION: 2.47.0
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup show active-toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets
+      - run: cargo clippy -p grove-format-napi --all-targets --features counting
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: git is recent enough to be the oracle
+        run: |
+          have=$(git --version | awk '{print $3}')
+          echo "git $have, need $MIN_GIT_VERSION or later"
+          [ "$(printf '%s\n%s\n' "$MIN_GIT_VERSION" "$have" | sort -V | head -n1)" = "$MIN_GIT_VERSION" ]
+      - run: rustup toolchain install && rustup show active-toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo test
+
+  wasm32:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup show active-toolchain
+      - name: Install wasmtime
+        run: |
+          curl -sSfL https://wasmtime.dev/install.sh | bash -s -- --version "$WASMTIME_VERSION"
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+      - run: wasmtime --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-wasm32-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo check --target wasm32-wasip1 -p grove-format
+      - run: cargo build --tests --target wasm32-wasip1 -p grove-format
+      - run: >-
+          cargo test --target wasm32-wasip1 -p grove-format --lib
+          --test git_deltas --test errors --test pack_crafted --test checks_crafted
+          --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted
+          --test walk_check --test connect_vectors --test walk_select --test walk_plan
+          --test select_vectors
+
+  fuzz:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the nightly toolchain fuzz.sh names
+        run: |
+          nightly=$(grep -oE '^NIGHTLY=.*nightly-[0-9-]+' crates/format/fuzz/fuzz.sh | grep -oE 'nightly-[0-9-]+$')
+          test -n "$nightly"
+          rustup toolchain install "$nightly" --profile minimal
+      - run: rustup toolchain install && rustup show active-toolchain
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-fuzz
+            crates/format/fuzz/target
+          key: rust-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('crates/format/fuzz/fuzz.sh', 'crates/format/fuzz/Cargo.lock') }}
+      - run: cargo fuzz --version || cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - run: crates/format/fuzz/fuzz.sh all 30
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fuzz-artifacts
+          path: crates/format/fuzz/artifacts
+          if-no-files-found: ignore

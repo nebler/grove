@@ -1,22 +1,36 @@
 # grove: design
 
-grove is a git server whose repositories live in actors. One repository is one actor with its
-own SQLite database, so forking a repository is the host's copy-on-write fork of that actor: no
-object is copied. `grove-store` is the primitive (git's formats, a `Repository` on a SQL seam,
-git's smart HTTP). `grove-artifacts` adds Cloudflare Artifacts' rules (namespaces, the lifecycle
-of a repository, tokens, names, limits, error codes). Two hosts run them: `grove-rivet` (Rivet
+grove is an agent workspace: files with history in one SQLite database, kept in git's formats so
+a git client can clone from it and push to it. One repository is one database; on Rivet it is one
+actor with its own SQLite database, so forking a repository is the host's copy-on-write fork of that
+actor: no object is copied. `grove-store` is the file store (git's formats, a `Repository` on a SQL
+seam, and packs in and out: `send`, `receive`, `bundle`, `unbundle`). `grove-git` is the transport:
+git's smart HTTP (`gitHttp`, and the reading of a request's body, `http-body.ts`) on top of the store,
+taking what it needs of the store's insides through one entry of the store's, `grove-store/transport`
+(the request parsers and writers over the addon, the limits and meters a request is held to, the
+buffer a body is read into, admission's release and a refused push's results), that a host keeping only files never imports
+(the store's `entries.test.ts` holds each entry's names, grove-git's `source.test.ts` grove-git's). `grove-artifacts` adds Cloudflare Artifacts' rules (namespaces, the lifecycle
+of a repository, tokens, names, limits, error codes) on top of both. Two hosts run them: `grove-rivet` (Rivet
 actors, this repository) and OpenOrange's `env.ARTIFACTS` binding (Durable Objects).
 `grove-releases` keeps the releases of apps made with Rivet's Dynamic Apps on the store alone
-(see "Releases"); grove-rivet hosts it in an app actor, apart from grove-artifacts. On Rivet,
+(see "Releases"); grove-rivet hosts it in an app actor, apart from grove-artifacts. A workspace,
+an agent's files with their history, is grove-rivet's workspace actor and grove's product: the
+store, one workspace per actor keyed by its name, with no namespace or lifecycle, and a read-only
+git URL with one token of its own (Rivet host, below). The repository and namespace actors are the
+Cloudflare Artifacts compatibility layer on top. On Rivet,
 actors' actions are for trusted callers only (the host's own code), and `registry.ts` allows
 messages of up to 32 MiB to every actor, so the engine's port must not be reachable from outside:
 on the VPS it listens on 127.0.0.1 only.
 
 ```
-grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespace actor, front door)
-  ▲  ▲                   ▲
-  │  └────────────── OpenOrange's binding (Durable Objects)
+grove-store  <──  grove-git  <╌╌  grove-artifacts  <──  grove-rivet (repo actor, namespace actor, front door)
+  ▲  ▲  ▲                              │  ▲
+  │  │  └──────────────────────────────┘  │
+  │  └───────────────────────────── OpenOrange's binding (Durable Objects)
+  ├── grove-rivet (workspace actor; grove-git for its read-only git URL)
   └── grove-releases  <──  grove-rivet (app actor, releases.ts)
+
+<╌╌  the type Access alone
 ```
 
 ## Threat model
@@ -51,7 +65,18 @@ verdict. Only then are the checked objects published (`publish`, `publishPacks`)
 rows go, and a pack in quarantine or dead that holds one of them becomes live, after a quarantine
 row is put for each of its objects that no landed move checked and that is not already stored
 elsewhere. A push none of whose moves landed marks its pack dead. An object out of quarantine was
-found whole before, so the walk stops there. Every ref move goes through `moveRefs` (`refs.ts`):
+found whole before, so the walk stops there. A file-API commit hands its check the objects it has
+just stored, as a push hands its own: their ids and types, and the bodies of its trees and commit,
+so the walk reads none of them back and looks up in SQLite only the ids it inherits (its parent and
+the unchanged entries of the trees it wrote), each of which must still be stored with the type its
+entry names, and is walked into if it is still in quarantine (`test/committed.test.ts`: a commit over
+an inherited blob or tree that is missing, or of another type, or under a tree still in quarantine
+whose blob is missing, is refused, and one over a published tree whose blob is missing lands, as before).
+It hands over only the objects whose rows it inserted: since the insert skips an id already stored, the
+row SQLite keeps for such an id is not the commit's copy, so the commit asks, in one statement before it
+writes (`storedAlready`), which of its ids are stored loose or in a live pack, and the check looks those
+up like inherited ones (a stored row of another type, or a tree in quarantine whose blob is missing,
+under an id the commit makes refuses the commit). Every ref move goes through `moveRefs` (`refs.ts`):
 pushes, `updateRefs`, the file API's `commit`, a clone's refs and a seal. Reads by id see only
 objects out of quarantine. A fetch refuses a want that is in quarantine and sends what the want
 reaches; after a gc that crashed, that can include an object still in quarantine (Known limits).
@@ -71,21 +96,69 @@ branch to it" (`stored.test.ts`); e2e "a branch at a commit whose tree is missin
 whole commit whose parent is that refused one: refused too".
 
 **2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
-none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). Each
-move of a call lands or is refused on its own; deletions go first. *Tests:* "creates, moves and
-deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes race on one branch".
+none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). A push naming the same destination twice fails as a batch, as in Git 2.53. Its unpacked pack
+becomes dead in the ref transaction (`request-differences.test.ts`, `batches.test.ts`). For other
+pushes and for `updateRefs`, moves succeed or fail individually, with deletions first. `createBranch`, `moveBranch` and `deleteBranch`
+are one move each, as `updateRefs` makes it, and tell a conflict from another refusal by the tip
+that move's own transaction read (`observedMoves`), never by reading the refs again after it, when
+another call may have moved the branch. *Tests:* "creates, moves and deletes branches by
+compare-and-set" (`repository.test.ts`); "are compare-and-set: a create where the branch is, or a
+delete whose expected tip moved, is a conflict", "move a branch back to an older commit at its
+expected tip" and "tell a conflict by the tip their own transaction saw" (`branches.test.ts`); e2e
+"two pushes race on one branch". A workspace's
+`rewind(name, { expect, to, keepAs })` is the one call whose moves land together or not at all: it
+creates `keepAs` at `expect` and moves `name` from `expect` to `to` in one transaction, and if either
+move is refused it throws that refusal (`ConflictError` or `InputError`, told apart as `moveBranch`
+tells them) from inside the transaction, so neither lands: a kept branch without the move, or a move
+whose old tip no branch keeps, is never left behind. *Tests:* "rewind moves a branch back and keeps its
+old tip as a new branch, both in one transaction" and "a rewind refused for either branch changes
+neither" (`branches.test.ts`). A commit through the file API names its expected tip as a move
+does: one that leaves `expect` out is refused, and `"any"` is the one way to say the tip does not
+matter, so no caller overwrites a commit it never saw by forgetting a field. *Test:* "a commit
+that names no expected tip is refused and writes nothing" (`staged.test.ts`). A repository given
+no limits takes `defaultLimits` (64 MiB a push, 50,000 objects, 32 MiB a file, 1 MiB of ref
+commands), never none. *Test:* "a repository given no limits holds a push to 64 MiB"
+(`limits.test.ts`).
+
+A host that keeps rows of its own beside a repository (an actor's state, an index of what each
+commit holds) can make them land with a commit or not at all: `commit`'s `alongside` is a function
+the store calls with the commit's transaction handle and the commit's id, after the ref has moved
+and before the transaction ends. The host's statements then apply with the objects, their
+publication and the ref move, all or nothing, and the invariants above hold unchanged: the function
+runs only once the ref's compare-and-set and its check have passed (a stale `expect` or a refused
+check never calls it), if it throws the transaction rolls back and no object, quarantine row or ref
+change lands, and it runs under the commit's share of the lock and its admission, so a gc waits for
+it. It is the host's code, trusted, and unmetered; it must run its statements on the handle it is
+given, since a statement outside the open transaction waits for it to end, and call nothing of the
+repository's. The store lends it the transaction's `execute` alone and runs nothing on it
+(`Gate.lend`, which a gate outside a transaction refuses): the handle has no `transaction()`, so a
+host helper cannot ask through it for a nested transaction and wait behind the one it is in; it
+refuses a statement once the function has settled, so a handle kept past it cannot write outside the
+transaction after the commit; and the transaction ends only once every statement it started has
+settled, so a statement the function started and did not await lands inside it. A callback is the simplest shape that keeps every rule: the alternative,
+a store that runs inside a transaction the host opened, would have to take its lock and admission
+inside the host's transaction and could not keep a host from moving a ref around `moveRefs`.
+*Tests:* `alongside.test.ts`.
 
 **3. A crash leaves a repository that is correct as it is, or that the next start cleans up.**
 Recovery restarts work; it never resumes it. A push writes its pack's chunks as its bytes arrive and
 its index rows as its objects resolve, all under a pack in quarantine, then moves its refs: a push
 that fails before its refs deletes that pack, and a crash at any of its transactions leaves it in
-quarantine, which nothing reads and `needsGc` reports on the next start, and which gc deletes whole. gc first stores whole, as loose objects, the live
+quarantine, which nothing reads and `needsGc` reports on the next start, and which gc deletes whole.
+A push whose pack is still unwritten at its end (under 8 MiB and 2,000 objects) writes it in the
+transaction that checks it and moves its refs, so a crash or a failure there leaves nothing of the
+push ("a small push whose one transaction fails at any of its statements …", `batches.test.ts`). gc first stores whole, as loose objects, the live
 objects whose delta chain reaches an entry it will delete, and only then deletes anything, so a crash
 at any step leaves every live object readable; it puts all dead objects back into quarantine before
 deleting any. A crash during deletion then leaves no published object whose dependencies GC has
 removed. If the plan contains deletions, GC sets `gcNeeded` before deleting those rows. It deletes
-a pack's index rows before its chunks, so a crash between leaves chunks no row reaches, which the
-next gc deletes. A repack (gc step 7) writes its pack under a `packs` row in quarantine and makes
+a pack (one in quarantine, a dead one, or a live one with no index row left) first by putting it in
+quarantine, in a transaction of its own, so from then on nothing reads it and `needsGc` reports it;
+then its index rows, 10,000 a transaction (`LOCATED_TRANSACTION_ROWS`, the bound a push writes
+them under, below), then its chunks, then its row, so a crash between any two leaves a pack in
+quarantine with some of its rows and chunks, which the next gc deletes whole ("a pack of 25,000
+index rows is deleted in six transactions …", "a deletePack killed after its third transaction …",
+`batches.test.ts`). A repack (gc step 7) writes its pack under a `packs` row in quarantine and makes
 it live in the transaction that marks the packs it copied dead: a crash before that leaves a pack
 in quarantine and its sources live, a crash after it leaves dead packs whose objects the live one
 holds, and the next gc deletes either whole, so every live object has a row in a live pack at every
@@ -117,7 +190,17 @@ dead and gc copies its live entries into a new pack (step 7), so a secret pushed
 stays on disk inside its pack until then. `Repository`
 holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
 method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
-goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
+goes unread for 30 s, and so does a file API export (`exportFiles`) until its files are, which
+waits 30 s for each 2 MiB of the file it last handed out, since a reader takes a file in such
+pieces. A direct caller that stops after a 32 MiB file can therefore hold the share for eight minutes
+("waits its idle limit for each 2 MiB of the file it last handed out …",
+`bulk-reads.test.ts`). A stream
+closed while a read of its own is under way (a statement the host has not answered) gives its share
+back once that read settles or the idle limit passes, whichever is first, rather than wait for the
+read as a generator's `return` would; what the read brings is dropped, and nothing it would have
+written exists, since a stream only reads. An export resolves its commit under its share when it
+opens and returns that commit's id with its files, so a commit that lands before its first read is
+not exported. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
 nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
 
 Each public method acquires the lock once. If a method holding a share tried to acquire another
@@ -152,6 +235,9 @@ then collects the branch" (`reads.test.ts`).
 "gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed"
 and "a fetch whose pack nobody reads is aborted after its idle limit and frees its share"
 (`gc.test.ts`).
+"holds its share of the lock until read to the end, closed, or left unread past the idle limit",
+"closed while its read of a file is paused frees its share within the idle limit" and "exports the
+commit its ref named when it opened" (`exportFiles`, `bulk-reads.test.ts`).
 For well-formed trees, gc keeps what `git rev-list --objects --all` lists and deletes what
 `git fsck --unreachable` finds. For legacy gitlinks, GC and the file API's `read` skip the
 exact mode `160000`. GC keeps blobs that `read` serves under other spellings, including
@@ -167,15 +253,17 @@ request's `Db` (`db.ts`) carries it. Every statement the store runs is declared 
 its text with the `LIMIT` that bounds it, whether it reads or writes, the rows it may return, the width
 of each column it returns or writes, and, for a read of stored bytes, the charge it makes before it
 runs and what of that its rows keep. The gate (`sql.ts`) holds the host's `Sql` in a private field and
-runs a statement by its name; it takes no SQL text, so a read of stored bytes cannot be written without
+runs a statement by its name (the one other thing it does with it is lend a transaction's handle to the
+host's own function, a commit's `alongside`, above); it takes no SQL text, so a read of stored bytes cannot be written without
 its declared charge, nor a write that returns rows: each is a type error (`gate-escapes.ts`, which the
-typecheck covers). A test reads the store's source through the TypeScript compiler, under the
+typecheck covers). A test reads the store's source, and another grove-git's, through the TypeScript compiler, under the
 repository's tsconfig, and fails on any diagnostic, the tsconfig's own included, so no unresolved type passes it; it refuses any
 value whose type is assignable to the host's `Sql` (an `any` among them) outside `sql.ts`, the public
 entry and the `Repository` constructor that hands it to `gateOf`, however it was imported or named,
 and any identifier or bracket read `execute` however it is spelled;
 lint refuses an import of the `Sql` type, of the public entry, of `node:sqlite` or of a test helper
-inside the store (`gate.test.ts`). Before a write runs, the gate holds each value it writes to the
+inside the store, and the same but the public entry inside grove-git's source, where lint also refuses
+the addon (`gate.test.ts`, grove-git's `source.test.ts`). Before a write runs, the gate holds each value it writes to the
 width its column declares (its lists of ids and rows are made by helpers that check each one), so a
 fixed read of what the store wrote cannot be wider than declared. After a read, it checks what the
 host returned: the first row's columns by name, each value's width, the rows against the bound for
@@ -184,7 +272,7 @@ bytes a charged read returned against what it charged; a write that returns a ro
 `statements.test.ts` holds the catalogue to its rules: no comment or second statement in a text, every
 read ending in the `LIMIT` it declares, every write an `INSERT`, `UPDATE`, `DELETE`, `CREATE` or `DROP`
 that SQLite says returns no column, and every read's columns as SQLite reports them. A class field or a
-module-level value of the store that grows with data is a `KeptMap` or `KeptList` (`kept.ts`), made
+module-level value of the store or of grove-git that grows with data is a `KeptMap` or `KeptList` (`kept.ts`), made
 with a budget (the request's meter, or an `Allowance` of its own) and charged on every insert; a kept
 value is a string, a number, a boolean, null, bytes, a `KeptMap` or `KeptList`, or a plain record of
 those, checked in one function and frozen as it is kept (a `Map`, a `Set`, an array, a class instance,
@@ -193,14 +281,15 @@ refused by the build in an object literal or through `Object.defineProperty`, an
 class; one in a record made outside the store's source is not seen), so its cost, a function of its
 primitive key and its value, is what is given back when it goes; a list builds an item for keeping only
 after its charge is taken.
-The pack caches evict within their budget, a push's index refuses past `maxObjects` entries and stops
-keeping bodies past `PUSHED_BODY_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
+The pack caches evict within their budget, a push's index refuses past `maxObjects` entries, the push's check holds its graph
+within `CHECK_BYTES`, gc's plan refuses past `GC_PLAN_BYTES`, a splice's gaps and a
 commit's edited directories are charged to the request's meter. A test reads the source's types and
 fails on any class field or module-level value from whose type it reaches, through properties, index
 signatures, union and intersection members, type arguments, base types and type parameters'
 constraints and defaults, a type assignable to a `Map`, `Set`, `WeakMap`, `WeakSet`, array or tuple,
 or `any`; it stops at `KeptMap`, `KeptList` and the store's classes, whose own fields are checked where
-each is declared. What it finds outside a short list, each with its reason, fails (`kept.test.ts`). What remains discipline: that a declaration's widths,
+each is declared. What it finds outside a short list, each with its reason, fails (`kept.test.ts`, and
+for grove-git's source its `source.test.ts`). What remains discipline: that a declaration's widths,
 charge, `used` and cost function are the right ones (they sit in one file and the gate checks values
 against them, but whether a charge covers what is made from the rows, an inflated body, is its
 author's claim, and a cost must be a function of the key and the frozen value alone); that a value
@@ -237,12 +326,20 @@ memory, refused before it is trusted".
 | `packs` | id, state (`quarantine`, `live`, `dead`), bytes | one a push: the pack as it arrived, and one a repack: the live entries of the packs it copied. In quarantine while its push stores and checks it or its repack writes it, live once a move it carries lands or its repack ends, dead if none does or a repack copied it, until gc deletes it |
 | `pack_chunks` | pack, seq, 256 KiB of the pack | the pack's bytes, header and trailer included, never updated: deleted whole with their pack. A table with rowids (below) |
 | `located` | pack, at, oid, type, size, len, base_at or base | one row an entry: where it lies in its pack, and, for a delta, the entry it was resolved from (`base_at`) or the id outside the pack it was resolved against (`base`, a thin pack's) |
+| `thinned` | pack (the key) | the live packs whose index rows were deleted, marked by a trigger on `located` (`located_thinned`) in the statement that deletes a live pack's row, whatever code runs it, so an older version's gc, run on a store a newer version migrated, still marks what it deletes; forgotten with the pack's row. A pack not in it has a row for each object its header counts. The migration that makes it marks every pack an older version stored |
 | `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's base dies |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
 | `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query, and a `log` skip its offset |
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy`, `clean` (the clean clone, below), `forkedAt` (the highest pack id a fork inherited, gc step 7) |
+
+`objects` has a second index, `objects_type` on (oid, type), so the check finds an object it
+inherits, and its type, in an index page alone: its lookup (`checkCandidates`) reads the table's
+row, where the compressed body begins, only for an object in quarantine, whose body it walks
+(SQLite seeks the row lazily, `DeferredSeek`), and its packed half asks the same index whether an
+id is loose, so a loose id costs the pages of one index (`test/committed.test.ts`). On a fork every page is
+fetched from its parent the first time it is touched, so a page saved this way is a fetch saved.
 
 Queries return stored bodies and chunks as `hex(z)`. RivetKit 3.1.1 returns a BLOB as a
 JavaScript array of numbers: 32 MiB took 5.9 s that way and 0.22 s as hex (step 0 of the storage
@@ -256,8 +353,25 @@ a thin one). 256 KiB rows read fastest cold in step 0's measurements through Riv
 700 MiB against 36 s at 64 KiB) and cost a small read that misses the cache 3.8 ms against 16 ms at
 2 MiB. Ids in `located` are 20-byte BLOBs (`unhex`, SQLite 3.41; RivetKit has 3.46), half the size of
 hex. Index rows go in 2,000 a statement as one JSON parameter, which step 0 measured 2.4 times as
-fast as bound parameters. A pack's id is `AUTOINCREMENT`, never reused, because a repository keeps
-its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each). `pack_chunks` has
+fast as bound parameters. Each row adds an entry at a random place in the index on `oid`, so a
+transaction of rows rewrites up to a page of that index a row: workerd's push of 140,304 objects
+spent 3.0 s writing its rows at 2,000 a transaction and 1.0 s at 10,000 on a local Rivet engine, and
+the engine's CPU fell from 4.7 to 2.2 s. Counting only the index on `oid`, 10,000 rows change
+about 40 MiB of 4 KiB pages when each lands on a page of its own (more where a page splits), under
+Rivet's 128 MiB limit on a transaction's changed pages. This estimate covers one index.
+The engine counts all changed pages at commit. In the engine test a single 129 MiB write
+rolls back with zero rows visible, then the same rows land in transactions of 64, 64 and
+1 MiB (`engine-limits.ts`, run by `workspace-engine.test.ts`). The first 2,000 rows still go alone, in a
+transaction of their own, while the pack is unwritten (`LOCATED_INSERT_ROWS`): a small push's one
+transaction also writes its chunks, its `quarantine` and `parents` rows and their index pages, so
+its bound stays where it was. A pack's id is `AUTOINCREMENT`, never reused once its row is committed, because a repository keeps
+its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each, and 16 MiB of the runs
+of chunks its fetches have streamed). A transaction rolled back gives its id to the next pack, so
+the one transaction that reads a pack it wrote, a small push's, drops what that memory holds of its
+pack when it fails, before the rollback and again after it ("… and another push then lands as git
+has it under the pack id the failed one had", `batches.test.ts`), and nothing of another pack's, so
+a push made to fail costs no later clone a read ("a small push whose transaction fails leaves what
+the repository remembers of its other packs …", `batches.test.ts`). `pack_chunks` has
 rowids, as it has had since stored packs existed: in a table `WITHOUT ROWID` a row lives in an index
 b-tree, whose overflow pages SQLite walks without its cache, and on this Mac (node:sqlite) a whole
 256 KiB chunk took 611 µs there against 284 µs, a 300-byte `substr` of one 375 µs against 45 µs.
@@ -281,15 +395,33 @@ chunk is read whole into the cache while the cache has room, or when the batch w
 its entries or 32 KiB of it; otherwise its entries are read with `substr`, so a walk that touches a
 few small trees in every chunk of a pack larger than the cache does not read each chunk again and
 again (on workerd's `main`, 132,651 objects: 34,135 chunk rows read for one clone before, 2,040 and
-19,928 slices after). A fetch's stream reads its chunks whole. It inflates each entry in Node's zlib
+19,928 slices after). A fetch's stream reads its chunks whole, four a statement (`STREAM_READ_CHUNKS`),
+into one buffer the fetches streaming that pack share: the repository keeps the last 16 MiB of such runs
+(`STREAM_CACHE_BYTES`) and a fetch that wants a run another is reading waits for that read, so ten
+clones at once read a pack's chunks about once, and a clone of stored packs of up to 16 MiB that
+follows another while the repository is awake reads no chunk from SQLite (docs/perf.md; `test/packed-reads.test.ts`,
+"a fetch streaming a stored pack of 12 MiB after another streamed it"). Each fetch is charged a run's bytes
+whether it read them or found them, and is handed its own copy of them, so what a
+host does to the bytes it was given changes no other fetch's: a fetch answered in side-band packets
+has each run framed into packets of its own straight from the shared buffer, the one copy made of it
+(`SendOptions.shared`, which `Repository.send` takes and so a host can set: the rule for whoever
+sets it is that the chunks it gets are the repository's own memory, to be read and copied and never
+written to or handed on, as `git-http.ts`, its one caller, frames each into packets before a host
+sees a byte; left unset, every chunk is the caller's own.
+`test/packed-reads.test.ts`, "fetches cloning one stored pack at once through side-band", overwrites
+one fetch's packets), and any other is given copies 256 KiB at a time (`test/packed-reads.test.ts`,
+"fetches streaming one stored pack at once"). A copy the stream made and then joined and framed was
+three allocations of a pack's size for each clone, and V8 marks its whole heap once for about every
+12 MiB of buffers allocated (docs/perf.md). The reader inflates each entry in Node's zlib
 and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
 on the object asked for, not on its bases. It charges the meter for each chunk it reads whole a full 256 KiB before the read, and gives back
 after it what the chunk did not hold (a pack's last chunk is short), so a chunk costs what it stores
 and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
-Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
-cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
-caller a copy, so a caller that edits what it was given changes no later read. The other way, a commit
+Internal reads take the pack cache's buffers as they are. File reads and exports hand out owned
+buffers, so editing returned bytes changes no later read. A single loose file can use the fresh
+inflate buffer directly. Packed files use a copy of the cache's bytes. `readMany` gives each path
+its own editable buffer, even when two paths name the same blob. The other way, a commit
 reads its caller's object once, as `commit` is called and before it awaits anything (`staged.ts`:
 the branch, the expected tip, the message and the author's name and email, each a primitive string,
 and each own key of its changes with its content, a string, `null` or a `Uint8Array` (a `Buffer` is
@@ -311,7 +443,19 @@ Every host's `Sql` implementation runs transactions one at a time. Standalone st
 for an open transaction to finish, run atomically, and are seen in the order the caller awaits
 them. OpenOrange queues statements that its transaction API would otherwise refuse.
 Request writes use a transaction handle. Schema migration and initial settings use standalone
-statements under the same SQL contract.
+statements under the same SQL contract. The migration makes the trigger `located_thinned` last, so a
+start that finds it and none of the tables and trigger older versions left (`exports`, `pinned`,
+`captured`, `quarantine_new`) asks SQLite that one question and stops: every start of an actor runs
+it, a fork's first among them. A step added to the migration must therefore come with a new mark,
+made last, that the start's question asks for, or a store that has the old mark never runs it.
+*Tests:* "a start of a store that holds the migration's mark asks SQLite one question, and a first
+start runs all 21 steps …" and "a start of a store that holds a table an older version left runs
+every step of the migration …" (`writes.test.ts`).
+
+For a named file read, SQLite checks the branch, literal ref, and tag in that order. The same
+statement can read the winning ref's loose commit within the request's remaining byte budget.
+An id lookup checks the type and publication before reading the body's bytes. An annotated tag
+still goes through the tag walk.
 
 A `log` skips its offset along the index: one recursive query follows up to 4,096 commits
 (`SKIP_PAGE_COMMITS`, and no more than the meter's items left: all of them charged before the query
@@ -320,8 +464,33 @@ one parent row, since the index does not record which parent is first; at a merg
 row, it reads the commit for its first parent. It trusts the index as it trusts the database: the rows
 are written from checked commits in the transaction that publishes them and deleted with them by gc,
 so a wrong row (one a host's own SQL wrote) would send it down that edge, unchecked against the
-commit's body. 50 commits at offset 500 of 1,000 file-API commits took
-53 statements against 552 when every skipped commit was read.
+commit's body. The result page reads up to 400 first-parent ids in one query and reads their
+bodies in batches. The page can include a merge or a commit with no index row as its last entry.
+The body's first parent starts the next page. Both queries charge the commits they may select
+before SQL runs.
+
+`diff` reads differing trees together at each depth, at most 400 tree ids per statement. It
+charges the entries again when another path uses the same tree. `readMany` resolves its paths
+in groups of up to 400, shares the parsed trees across the call, and returns files in request order.
+It copies the paths it is given as it checks them, before it awaits anything, so a path added to
+the array after the call is neither checked nor read, and it charges each path an item, an item for
+each of its parts and its bytes as it copies it: a part is a lookup in a parsed tree, and the parsed
+trees are shared, so without that charge 262,144 paths of 2,048 parts would be half a billion
+lookups for 262,144 items. *Tests:* "reads the paths as the array held them when it was called"
+and "charges an item for each path and each of its parts" (`bulk-reads.test.ts`).
+`exportFiles` looks up siblings together and keeps Git's depth-first file order. It retains the
+stream's separate meter for each exported file.
+
+`exportFiles` and `filePaths` name each file by a path relative to the root, with `/` between its
+names and the directory asked for in its canonical spelling (empty parts dropped, as a read drops
+them), so no path starts with `/`; a stored tree passed git's checks, so no name is empty, `.`, `..`,
+`.git` or holds a `/`. A name may hold a `\`, which git does not take for a separator and Windows
+does: a host that writes to Windows refuses such a path itself. A name that is not UTF-8, which
+`git fsck --strict` accepts, has no string of its own (the bytes 0x80 and 0x81 both decode to
+U+FFFD), so the walk refuses it with `InputError` when it reaches it rather than yield a path that
+names another file or none; an export has then yielded the files before it. *Tests:* "yields paths
+relative to the directory's canonical spelling" and "refuses a tree holding a name that is not
+UTF-8" (`bulk-reads.test.ts`).
 
 The parents index gives a root commit a row with an empty parent, so an indexed root is
 distinguishable from a commit with no index row. The migration drops the old quarantine
@@ -333,25 +502,253 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 
 ### Rivet host (`grove-rivet`)
 
+- `workspace.ts` is the workspace actor, registered alone by `startWorkspaces` in the demo or beside
+  `repo`, `namespace` and `app` by `startGrove`. The workspace-only front door serves the
+  workspace git route and answers repository routes with 404. There is one
+  workspace per actor, its key the workspace's name, its `Repository` on the actor's own SQLite
+  with the registry's limits (the store's defaults, `limitsFrom`, and the test limits beside them)
+  and its shared admission budget, as the repository actor has. Its
+  actions are the store's file API without file bytes: `commit` (bytes in as base64, as the app
+  actor takes them), `list`, `stat`, `filePaths`, `log`, `diff`, `readCommit`, `branches`,
+  `createBranch`, `moveBranch` and `deleteBranch` (the store's, each with its `expect`, so the
+  branch a `rewind` keeps can be deleted), `rewind`, `gc` and `readToken`. The store actions the
+  repository, app and workspace actors share (`commit` and `updateRefs` then gc, `rewind`, `read`
+  as base64, `list`, `stat`, `log`, `diff`, `readCommit`, `branches`, `gc`, and the one
+  `Repository` an actor keeps) are written once
+  (`store-actions.ts`); each actor gives its limits, its log, its commit's and its ref moves' decoding and its error
+  mapping: the app and workspace actors the store's (`runStoreAction`, in `errors.ts`, which imports
+  nothing of Artifacts, nor does the workspace's admission, whose default limits are the store's
+  `defaultLimits`; the app's limits it also covers are in `limits.ts`, so neither the workspace
+  actor, its client nor its admission imports grove-artifacts or grove-releases: "the workspace
+  actor, its client and the admission …", `workspace.test.ts`), the repository and namespace actors Artifacts' codes (`action`, in
+  `artifacts-errors.ts`, beside them). Each reads an error's class, never its message: a
+  `UserError` as it is, a conflict with its ref and both tips and `read_only` the store's in either
+  (`userErrorOf`), and the rest the store's code or the Artifacts code of it. A caller's side maps a
+  store code back to the store's own error class, the app host's (`releases.ts`) and the workspace's
+  client alike (`unwrapStoreError`, `storeErrorOf`), and only a code of RivetKit's `user` group:
+  RivetKit's own `actor.not_found` stays RivetKit's, so `isActorNotFound` still sees it ("a RivetKit
+  error of its own …", `workspace.test.ts`). A workspace's caller reaches it through one client,
+  `workspaceClient(handle)` (`workspace-client.ts`), which wraps every action so, and the README and
+  the demo use it ("through the workspace's client …", `workspace.test.ts`). Its reads of file bytes are requests to the actor (`onRequest`), as the
+  repository actor's `/bundle` is: `/read`, `/read-many` (the paths in the body, UTF-8, each ended by NUL, which no git path holds) and
+  `/export`, which the client's `read`, `readMany` and `exportFiles` call
+  (`workspace-client.ts`, the caller's side; it and the actor share only the header lines' shape,
+  `workspace-frames.ts`). A request is matched by its whole path after RivetKit's `/request` and by its method
+  (`GET` `/read`, `/export` and `/info/refs`, `POST` `/read-many` and `/git-upload-pack`; never
+  `/git-receive-pack`, which the front door answers 403 and the actor 404): another method on a known path is 405 with `Allow`, and any other path 404
+  ("a workspace's requests are matched by their whole path …", `workspace.test.ts`). Every
+  answer goes through `pumped`, as the repository actor's do (Known limits, "Memory"), so a large
+  export holds one buffer of at most 2 MiB, not every chunk ("an export of 32 files of 256 KiB is
+  handed to RivetKit's pump in two buffers …", `workspace.test.ts`). An action's result is
+  carried by the engine's gateway, which failed one of 16 MiB as `core.internal_error`, for a
+  reason not known, where 15.9 MiB passed (rivet-notes.md, "Action bytes"); an action whose answer
+  grows with the repository (`list`, `log`, `diff`, `readCommit`, `branches`, the workspace's
+  `filePaths`, the app's `files`, and the repository actor's `info`, `readTree`, `artifactsReadTree`
+  and `artifactsLog`) counts its answer's JSON an element at a time, stopping at the first past
+  12 MiB (`carried`, run for every such action by `runCarried`, `store-actions.ts`), and refuses it
+  as `limit` rather than let it fail as an internal error. CBOR is no longer than that JSON for strings under 64 KiB (below), and
+  12 MiB leaves a quarter of the 16 MiB that failed, since its cause is not known ("answers over a
+  real engine past what one action's result carries …", `workspace-engine.test.ts`). The app's
+  file as base64 (`read`, an action of the app actor's alone) is bounded by its largest file
+  instead: its 10 MiB come to 13.4 MiB, which passed, so it refuses a file whose base64 would pass
+  14 MiB ("the app's read hands back a file of 10 MiB …", `app.test.ts`). The repository actor's files are as large as its host's `maxFileBytes` (32 MiB by
+  default, 43 MiB as base64), so its `read`, `readBlob`, `artifactsReadBlob` and `artifactsReadFile`
+  refuse a file whose base64 would pass the same 12 MiB, from its length before it is encoded
+  (`carriedBase64`), as a limit, which Artifacts' codes call `INVALID_INPUT` ("a repository actor's
+  file of 10 MiB …", `workspace-engine.test.ts`). An
+  action's value is one message, capped at 32 MiB (`registry.ts`), and RivetKit 3.1.1 sends a
+  `Uint8Array` in one as base64 made a byte at a time (`encodeJsonCompatValue` in its
+  `src/common/encoding.ts`; on an M4 Pro, in process, 21 ms for 1 MiB and 264 ms for 8 MiB, where
+  Buffer's base64 and its CBOR took 0.6 and 8.5 ms), a third larger either way; a request's answer
+  is a stream of the raw bytes. Each answer is a header line of JSON, then the bytes it counts, per file,
+  and a last line that says it is done or carries the store's error; an export streams one file at a
+  time, so it has no total of its own (the store's per-file read, 64 MiB), and a caller that stops
+  reading it closes the store's export, which gives back its share of the lock. The paths of a
+  `/read-many` are refused with `limit` past 32 MiB or 262,144 paths (`MAX_READ_PATHS`).
+  The client counts the paths and their UTF-8 bytes including each terminating NUL before
+  joining them. An oversized upload can fail in transit before the actor's refusal arrives.
+  The actor checks the size independently and counts the body's NULs before splitting it,
+  so a body of NULs never becomes millions of empty strings ("a
+  /read-many body of a million NULs …", `workspace.test.ts`); an empty path, and a body that is not
+  UTF-8 paths each ended by NUL, are `invalid_input`. They are read under the actor's admission,
+  496 MiB held from before they arrive until their files are read (112 MiB for the paths: the body;
+  the paths decoded from it, at most twice its bytes in UTF-16; and 64 bytes for each path's string
+  and slot; and 384 MiB for the store read, six times the 64 MiB read meter, `MAX_READ_BYTES`), waiting as a
+  git request does and refused `busy` without room, and
+  within a fetch's body deadline (`fetchBodyMs`), past which they are refused as `limit` ("the paths
+  of /read-many are read under the workspace's admission …", `workspace.test.ts`); they
+  are read whole before the answer starts: RivetKit 3.1.1 cancels a request's body once `onRequest`
+  returns (`src/registry/native.ts:5394-5400`). Once its files are read, a `/read-many` keeps only
+  what its answer holds: their bytes, 256 bytes a file for its slot and view (a `Uint8Array` with a
+  buffer of its own measured 234 bytes in Node 22), and 64 KiB for its lines, which are made one at
+  a time and are each under the 64 KiB the client reads of one. It shrinks its 496 MiB to that in
+  place (`Admission.shrink`), which serves the admission's queue with the rest, so a request
+  waiting for room does not keep it at 496 MiB ("a /read-many of one byte read while another
+  request waits …", `workspace.test.ts`). A `/read` checks the path length even for a missing ref. It then resolves the ref to a commit (and answers a
+  ref that names none as a file not found at once), states the file there, and holds six times
+  its size and 64 KiB while the store reads it, as much as the store's read holds
+  (`READ_HELD_PER_BYTE`, below), then shrinks to its size and 64 KiB; it reads that commit's file,
+  so a branch moved meanwhile cannot hand it a larger one. The trees on the way to the file are
+  read as a direct `stat` reads them (Known limits, "Outside the budget"). An `/export` holds one
+  file at a time and cannot know the largest before it walks the tree, so it reserves six times the largest file
+  the store writes (`fileLimit`, at most 32 MiB) and 64 KiB for the whole walk ("a
+  /read holds six times its file …", `workspace.test.ts`). So a read's answer is counted while it streams, and a hundred reads of one byte fit
+  where a hundred of 64 MiB would not ("a hundred reads of one byte at once …", "a read's answer
+  is counted by the workspace's admission until it ends …", `workspace.test.ts`). The room is
+  given back once: when the answer ends, fails or is cancelled, when the request is aborted with
+  its answer unread, and when the answer is not pulled for 30 s (`STREAM_IDLE_MS`, the store's idle
+  for a fetch or an export, whose own abort ends the store's side without a pull).
+  The client closes an export even if the caller returns or throws before asking for the
+  first file. An async generator skips its finally block in that case, so the client uses the
+  store's `closeOnStreamEnd`. Both streams have zero high-water marks. A queued slice or even
+  an empty view of a file would keep its whole buffer alive after the idle timeout, so each
+  stream drops the last view as it hands the piece on (`pumped.test.ts`, “a stalled reader …”).
+  `asyncGeneratorToReadableStream` ends on one `AbortSignal`, which fires its listener once ("a
+  read's room is given back when its request is aborted …", "an answer held for more than it turns
+  out to need …", `workspace.test.ts`). It hands its answer on in pieces of at most 2 MiB, one a
+  pull, as `pumped` sends them, so its idle time counts from the reader's last piece and not from
+  the last file: a reader that takes a 32 MiB file at under 1 MiB/s, slow but steady, keeps its
+  room ("a reader that takes one 2 MiB piece of a 16 MiB answer every 60 ms …",
+  `pumped.test.ts`). An answer ended while its generator is reading (the request aborted, the
+  idle time passed) gives its room back once that read settles, since the read's bytes are held
+  until then ("an answer aborted while its generator reads …", `pumped.test.ts`). RivetKit 3.1.1 pumps an answer's body to the engine and
+  cancels it when the engine drops the receiver (`pumpResponseBody`, `src/registry/native-http.ts`),
+  but a receiver that is alive and stops reading leaves the pump waiting on its write, which the
+  idle time ends. A
+  store error crosses as the store's codes (`runStoreAction`, `userErrorOf`: `conflict`
+  with the ref and both tips, `busy`, `limit`, `invalid_input`, `not_found`, `read_only`), not
+  Artifacts' codes, since a workspace has none of Artifacts' rules; a request's caller gets the
+  store's error of that code, as the client's `commit` gives a commit's. A write schedules gc as the repository actor's
+  do (`gcAfterWrite`), and a wake schedules it soon if it is due. A host forks a workspace with
+  `forkWorkspace`, Rivet's actor fork of the workspace's own actor retried while Rivet answers
+  "overloaded", as the namespace forks a repository, without the namespace (`forkActor` in
+  `overload.ts` reads Rivet's fork refusals for the namespace, the app host and the workspace, and
+  `RIVET_MAX_FORK_DEPTH` is its one constant): past Rivet's fork depth (16) it refuses with
+  `LimitError`, since the namespace's fallback, a clone through the
+  repository actor's `/bundle` and `/clone` requests, belongs to the repository actor, and onto a
+  name that has an actor it refuses with `ConflictError`. A `commit`'s bytes travel in its one
+  message as base64, so a commit's files come to at most about 24 MiB on Rivet, under the store's
+  32 MiB a file. RivetKit's client refuses a larger message before sending it as
+  `rivetkit.internal_error` ("too large buffer", bare-ts's 32 MiB), so the workspace client's
+  commit and the app host's (`sendableCommit`, `wire-commit.ts`, written once) refuse it first with `LimitError` when the commit's JSON is over 32 MiB less
+  64 KiB (`MAX_WIRE_COMMIT_BYTES`): the CBOR RivetKit sends is no longer than that JSON for strings
+  under 64 KiB (a key and its value each gain at most one byte of header over their quotes, and lose
+  JSON's `:` and `,`), at most 3 bytes more for each longer string, of which a message holds at most
+  512, and the 64 KiB covers that and the envelope ("errors over a real engine …",
+  `workspace-engine.test.ts`). A `commit` as it travels
+  (`WireCommit`, `wire-commit.ts`, the app actor's too) is hostile input: its changes are text or
+  null, its bytes strict base64 (a string Buffer's base64 gives back unchanged, so no padding left
+  out and no character skipped), a mode is for a path it writes, never one it deletes, and a path is in its changes or its
+  bytes, not both; anything else is `invalid_input`, the caller's, before the store sees it, which
+  checks the rest of the commit as it checks one made in process.
+- **A workspace has a read-only git URL**, `<public URL>/_workspace/<its name, percent-encoded>.git`
+  (`workspaceRemote`; no namespace's name begins with `_`, so it is no repository's), for git's
+  fetch, clone and ls-remote. The front door sends its `info/refs?service=git-upload-pack` and its
+  `git-upload-pack` to the workspace actor by its key, asking no namespace, with the Basic password
+  or Bearer token as `x-grove-token` (a client's own `x-grove-token` is not sent on), and answers
+  `git-receive-pack` and its advertisement itself with 403; the actor serves git with `gitHttp` and
+  read-only `Access`, so it refuses a push too. The workspace checks the token itself against its
+  read token (`readToken`), comparing the two's SHA-256 digests with `timingSafeEqual`, and answers
+  401 to none or any other. The token is 32 random bytes kept in the actor's state with the actor's
+  key, saved before it is returned. An actor whose key is not the one stored with the token makes a
+  new one before it answers, so a fork, whose key is its own whatever of its source's state Rivet
+  copies, never takes its source's token. A workspace that does not exist is the gateway's 404. The
+  token is never revoked or rotated, and a workspace has no Artifacts codes, tokens of several
+  scopes or lifecycle: a host that must cut a reader off forks the workspace and drops the old one.
+  *Tests:* "a workspace serves git's upload-pack to its own read token alone, which a fork does not
+  inherit, and never receive-pack" (`workspace.test.ts`), "a front door sends a workspace's fetch
+  to the workspace actor by its key …" (`front-door.test.ts`), and "a workspace and its fork clone
+  through the front door with each one's read token, by git's reading their histories, …" and "… and
+  read tokens outlive grove's process …" (`workspace-engine.test.ts`).
+- *Tests of the workspace actor:* `test/workspace.test.ts` (among them "an export of 24 MiB, past what one action's
+  message holds as base64, streams every file whole", "an export its caller stops reading releases
+  the workspace, so gc deferred while it was open then runs" and "a store error reaches a request's
+  caller with the action's code and message, and paths over 32 MiB are refused as a limit", and "a
+  branch is made, moved and deleted through the workspace actor …"),
+  `test/workspace-engine.test.ts`, the same calls against a real engine (a 20 MiB file read whole by
+  all three requests and judged by git, eight clients racing on one tip, sixteen forks of forks and
+  a seventeenth refused, a sleep and a restart on the same storage), and `test/upkeep.test.ts` in
+  grove-rivet.
 - `sqlite-settings.ts` checks RivetKit 3.1.1's undocumented
   `RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES` setting on first wake and warns if ignored.
-- `scripts/dev.sh` (`restart` and `start`, so the server's instances and those `bench.sh` starts;
-  not `quickstart.sh`, which does not use it) caps the embedded engine's cold-store data block cache
-  at 32 MiB (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`; RivetKit 3.1.1's default is 512 MiB).
-  The engine inherits the container's environment; neither the grove library nor a self-hosted
-  engine (`SELFHOST=1`) is changed by it. The block cache is shared by every database of the
+- `scripts/dev.sh` starts the server with a young heap of 4 MiB a half (`--max-semi-space-size=4`)
+  and glibc's mmap threshold fixed at 64 KiB (`MALLOC_MMAP_THRESHOLD_=65536`): a push and a clone
+  make garbage at the rate they read (each chunk's hex text, twice its bytes), Node's default young
+  heap let V8's heap reach 190 MiB with 90 in use during workerd's push, and glibc's default
+  threshold rises with the largest block freed, after which freed buffers stay in its heap. In a
+  container without RivetKit workerd's push peaked at 335 to 341 MiB without the two and 184 to 196
+  with them (docs/perf.md); not yet measured on Rivet. `GROVE_NODE_DEFAULTS=1` leaves both out.
+- `startGrove` caps the cold-store data block cache of the engine it starts at 32 MiB
+  (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`, set in its process's environment before the
+  registry starts the engine, unless it is set already; RivetKit 3.1.1's default is 512 MiB), so
+  every grove server has it, `scripts/dev.sh`'s instances, those `bench.sh` starts and
+  `quickstart.sh`'s alike ("startGrove caps the engine it starts …", `start.test.ts`; "grove
+  started with no engine of its own has given the engine it starts a block cache of 32 MiB",
+  `workspace-engine.test.ts`). The engine inherits the process's environment, and that is the one way
+  in: RivetKit 3.1.1 hands the engine it spawns no environment of its own (its serve config,
+  `JsServeConfig`, names the binary, host and port, and `engine-process` starts it with the
+  process's environment), so the variable is set for the whole process; a self-hosted engine
+  (`SELFHOST=1`) is not changed by it. The block cache is shared by every database of the
   engine's process and keeps entries across an actor's sleep, so it fills with what was written and
   read: after three workerd-sized pushes, two default instances held 805–811 MiB of engine anonymous
   memory and one instance with the block cap alone held 192 MiB; its three push and three clone times
   showed no clearly resolved cost for that workload (docs/perf.md). The unflushed memtable budget
   remains at 1 GiB: one instance with it capped alone at 64 MiB showed no reduction in engine peak or
   retained anon for this workload, and SlateDB pauses writes while unflushed bytes exceed it. `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's default
-  (`bench-server.sh` passes it on to the server).
+  (`scripts/dev.sh` passes it on to the server, and `bench-server.sh` to `dev.sh` on the server).
 - `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across
   its JavaScript and native layers.
-- `server.ts` moves `Authorization` to `x-grove-authorization` (Rivet's gateway consumes
-  `Authorization` as its own token) and strips query parameters other than `service` so clients
-  cannot inject `rvt-*` parameters.
+- The front door (`front-door.ts`) asks the namespace actor once a request (`gitRoute`) for the
+  repository's id and for what the request's token may do, and sends the request to the repository
+  actor by its key (`rvt-method=get`, `rvt-key`), with that answer as `x-grove-access` (`read`,
+  `write`, or absent for none). `Authorization` is not sent on (Rivet's gateway consumes it as its
+  own token). The front door sends on only the headers it names and no query parameter but
+  `service`, so a client can neither claim an access nor inject `rvt-*` parameters ("a front door
+  takes a Basic password as the token, and sends no access of a client's own claiming …",
+  `front-door.test.ts`). A request is one call to the namespace and one to the repository, where
+  looking the actor's id up and checking the token from inside the actor made it four. The namespace
+  answers from one statement, the repository's row joined to the token's ("a git request's route
+  and its token's access are read in one statement", `artifacts.test.ts`). A failed lookup is
+  answered by its code alone, never its message: 404 for RivetKit's `actor.not_found`, an Artifacts
+  code's own status for a `user` error that carries one, 502 for anything else, so a host failure
+  whose message says "not found" is not blamed on the caller ("a front door answers a host error
+  whose message says not found with 502 …", `front-door.test.ts`).
+- **The front door keeps a connection to a namespace it has just asked, and still asks on every
+  request** (`kept-routes.ts`). A stateless action is an HTTP request the engine routes by the
+  actor's key each time; the same action over an open connection costs about half the time and
+  CPU (docs/perf.md). No answer is remembered: each request sends `gitRoute` again, over the
+  connection, so a token revoked between two requests is refused on the second ("every request
+  over a kept connection asks the namespace again …", `kept-routes.test.ts`). A request made while
+  the connection is being opened is a stateless action as before. An error the namespace itself
+  answers over the connection (RivetKit's `actor.not_found`, or one of the Artifacts codes the front
+  door gives a status of its own) is the request's error. Anything else falls through to the stateless action, which only
+  reads and so may be asked twice, and the connection is disposed: a rejection that is not the
+  namespace's answer (RivetKit rejects every waiting action on a connection-level error without
+  leaving `connected`, and a connection's action is not retried where a stateless one is, "a
+  rejection over a connection still open …"), no answer within 2 s (`LINK_ANSWER_MS`: the client
+  has no ping and no deadline of its own, so a socket that died silently would stall every request
+  of its namespace, "a connection that does not answer within the deadline …"), and a connection
+  RivetKit reports `disconnected` or `idle` ("a connection RivetKit reports lost …"). A connection
+  is opened only after a call to that namespace succeeded, so a disposed one is replaced by the
+  next request that is answered; at most 64 are kept (a namespace beyond them is asked
+  statelessly), and one unused for 10 s is closed: an open connection keeps its actor awake, and a
+  namespace nobody is asking must be able to sleep.
+- **The repository actor checks no git token itself.** It takes the `x-grove-access` header's word
+  ("a git request has the access its x-grove-access header names", `admission.test.ts`), as it takes
+  an action's (`commit`, `updateRefs`) and `/bundle`'s, which never carried a token. The front
+  door's `gitRoute` call is therefore the only check between a git client and a write: a request
+  that reaches the actor's gateway by any other way writes with a header it sets itself. The
+  gateway is Rivet's engine (`RIVET_ENDPOINT`, port 6420 in `scripts/selfhost.sh`), and it lets in
+  whoever holds the engine's token (`rvt-token`), which `start.ts` takes from the endpoint and, when
+  the endpoint names none, sets to `default`. So the engine's port must be reachable only by
+  grove's own processes, and a deployment that exposes it must set a token of its own: whoever can
+  reach it with the token can read and write every repository, as they could before through the
+  actors' actions.
+- The front door answers protocol 2's capability request (`GET info/refs?service=git-upload-pack`
+  with `Git-Protocol: version=2`) itself once the namespace has found the repository and given the
+  token read access: the answer is the same bytes for every repository (`uploadPackV2Advertisement`, which `gitHttp` answers with too),
+  so a fetch, a clone and an ls-remote each reach the repository actor once less. Any other
+  advertisement, and that one without read access (the actor's 401), goes to the actor.
 
 ## The paths
 
@@ -363,7 +760,7 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    commands whole is read where it lies and the pack after them handed on as a view of it; otherwise
    the commands are copied once, into room for the limit and one pkt-line. The body is not gathered:
    what is held of it at once is one piece the host handed over and the writer's blocks below. The
-   body counts against 64 MiB as it arrives (`PushBody`, `http-body.ts`), a gzipped body's own bytes
+   body counts against 64 MiB as it arrives (`PushBody`, grove-git's `http-body.ts`), a gzipped body's own bytes
    as well as what they inflate to; past it the push is refused as over the limit.
 2. `receive` (`receive.ts`) feeds the core's `pack::Stream` (`format/ingest.ts`, through the Rust
    addon) each piece as it comes, 1 MiB at most a call. The stream parses each entry's header,
@@ -375,7 +772,27 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    order. The bytes the stream took go into the pack as they are (`PackWriter`, `packs.ts`), 32 chunks
    a transaction under a `packs` row in quarantine, the row made with the first transaction; a read
    back is answered from the bytes not yet written or from the stored chunks. One `located` row an
-   object, 2,000 a transaction, as objects resolve. Nothing is deflated: step 0 put the deflating of
+   object, as objects resolve: the first 2,000 in a transaction (`LOCATED_INSERT_ROWS`) and, once the
+   pack's row is written, 10,000 a transaction (`LOCATED_TRANSACTION_ROWS`). The pack's end is one transaction: its last
+   chunks (32 at most), its length and its last index rows. A push under 8 MiB and 2,000 objects has
+   written nothing by then, and the bytes it holds are within what a push is admitted for
+   (`PUSH_HELD_BYTES`), so its pack's end, the row included, is the start of the transaction that
+   moves its refs (step 3): one transaction a small push, where the check reads the pack through the
+   rows that transaction wrote (on Rivet a transaction's commit cost 6 to 7 ms and a statement 0.2
+   to 0.9, docs/perf.md; "a push whose pack is under 8 MiB and 2,000 objects runs one transaction",
+   `batches.test.ts`). A statement of the pack's end that fails there refuses the push as a pack
+   that could not be stored does, and a later one fails the request, as the ref transaction's did;
+   either rolls the whole push back. A move the transaction refuses is neither: the transaction
+   commits with no ref moved and the pack dead, as the two did ("a small push whose ref move is
+   refused on a host with no push hook …", `batches.test.ts`), and "push stored" is logged once
+   it has committed. A host that set a hook to stop a push between its pack and its
+   refs (`Hooks`, which tests and `GROVE_TEST_HOOKS=1` set) gets the pack stored first, in a
+   transaction of its own ("a small push on a host that stops pushes between their pack and their
+   refs runs two transactions", `batches.test.ts`). A commit's, tree's or tag's bytes cross to
+   JavaScript, a batch's in one buffer, and are offered to the push's check 1 MiB at a time
+   (`Check::offer`, `checked.ts`, `OFFER_RUN_BYTES`), which checks each as git's fsck does and keeps what it names,
+   4 bytes a name, and not its bytes; the push keeps no body, and each offered body is charged to
+   the request's bytes as one answered is. A blob's bytes never cross. Nothing is deflated: step 0 put the deflating of
    resolved objects at 85% of reading workerd's pack (40.9 s against 6.1 s). The stream holds back
    the last 20 bytes it was fed until more come or the pack ends, so an entry that runs into the
    checksum is cut short at that entry and bytes between the last entry and the checksum are junk,
@@ -383,9 +800,14 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    limit, a malformed pack, a body cut off or stalled, a duplicate), deletes its pack; one that
    cannot (a crash) leaves it in quarantine, which gc deletes whole.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
-   (`format/checked.ts`) walks the push's own commits and trees in memory (up to
-   `PUSHED_BODY_BYTES` of them) and reads the rest back, on one graph that all the moves share, so
-   each object is walked once; the objects a landing move found whole leave quarantine and their
+   (`format/checked.ts`) walks from the ref's new commit over what the pack's objects were offered
+   as, asking the store only for what was not offered (a blob's type, an object stored before), on
+   one graph that all the moves share, so each object is walked once. An offered object no ref
+   reaches is never judged, as one never asked for was not. Offers that would take the check past
+   `CHECK_BYTES` are dropped with the graph they built and the check reads the push's commits and
+   trees back from the stored pack, as it did before offers (workerd's push: 506 statements and 7.9
+   s offered, 862 and 9.4 s read back, docs/perf.md). A commit made through the API keeps its few
+   new objects' bytes instead (`PushedObjects`) and hands each to the check once (`handOver`); the objects a landing move found whole leave quarantine and their
    pack goes live (invariant 1), or the pack is marked dead. The answer is Git's report-status. The
    host broadcasts what moved only after the commit or ref-update transaction is durable, so a
    listener never sees a change a rollback undid.
@@ -401,16 +823,33 @@ A push's lock share is held while its body arrives, so a slow pusher keeps gc wa
 tries again) for as long as the body's deadlines allow: 8 minutes in all and 30 s between reads,
 whether or not a budget admits the push.
 
-Pack storage errors other than limits can reveal SQL or host details. Grove logs the detail
-and tells the pusher that the pack could not be stored.
+A pack the input broke (an `InputError`, which is what an addon error blamed on the input
+becomes) is refused: grove logs the detail and tells the pusher that the pack could not be stored.
+One over a limit is refused with the limit's text. Any other error while the pack is stored (a
+storage error, an error the addon blames on the host, its panic, a broken invariant) is not the
+pusher's fault and can reveal SQL or host details, so the push throws it unchanged to the host's
+own error path and tells the pusher nothing (`receive.ts`, `test/stored.test.ts`).
 
 **Fetch** (`git clone`, `git fetch`)
 1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
-2. `fetch`: `repo.have` (`select.ts`, `commonCommits`) finds which haves a ref reaches.
+2. `fetch`: `repo.have` (`select.ts`, `commonCommits`) finds which haves a ref reaches. Its walk
+   from the refs (`format/reached.ts`) reads ahead of what the walk asks: one query of the parents
+   index names the nearest ancestors of the ids asked, 32 the first time and twice as many each
+   time after, up to 400 (`REACH_AHEAD_IDS`, `READ_BATCH_IDS`), and their bodies are read with the
+   ids asked and kept, within 1 MiB (`REACH_AHEAD_BYTES`), for the steps that ask them, so a have
+   16 commits below a branch costs 2 queries and not 17. A body read ahead is charged to `reach`
+   when it is read and not again when the walk asks for it, and is read only if what the step
+   asked still fits beside it, so `REACH_BYTES` bounds what a have list makes the store read,
+   asked or ahead, and a walk is refused at most 1 MiB of bodies sooner than it was; a query of
+   the parents index is charged to the request's bytes, 100 for each id it may name, and is not
+   made when they do not fit ("a have no ref reaches, on a reach budget of 4,000 bytes", "a look
+   ahead of 32 ids", `reached.test.ts`). After two queries in a row that name nothing new
+   (`REACH_AHEAD_TRIES`: a repository with no parents index, or tags, which have no row in it) the
+   walk reads a level a query, as before.
 3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`). Then, for a clone of a
    clean repository, send the stored copy (below). Otherwise walk: choose the objects
    (`format/selected.ts`: the commits the client lacks, walked down to where they meet its history, then
-   the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
+   the trees and blobs it lacks, below), add the tags if asked, plan which go as stored deltas, and stream
    each object's stored bytes (`format/pack-write.ts`): 65,536 planned objects at a time
    (`SEND_WINDOW_OBJECTS`), 400 a query to find where each is stored, the packed ones sorted into the
    order they are stored and the loose ones after, so the window reads its chunks in sequence rather
@@ -421,6 +860,10 @@ and tells the pusher that the pack could not be stored.
    chain is past 50), when it is resolved and deflated; a delta whose base comes later goes as a
    `REF_DELTA`, which git resolves wherever in the pack its base is. Loose objects go whole: one
    query brings the small ones' bytes, the larger are read 8 MiB a query.
+   A round queues each have once when it first marks it, and removes haves and duplicates
+   from the wants. When the wants run out, only pending haves need a commit-time cutoff.
+   At the handoff to planning, converting the flags into send positions consumes the flags
+   vector before the plan reserves its marks and bases (`out_of_memory.rs`).
    A selection sends more or fails, never less than the wants reach and the common commits do
    not: its walk of the wants stops only at a commit a common commit reaches, the commit-time
    cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
@@ -429,14 +872,38 @@ and tells the pusher that the pack could not be stored.
    (a commit at the border of what the client has, or a tree of the client's, that is missing or
    is not what its name says) makes it send more instead. A tag include-tag might add whose
    header does not parse is left out, and the fetch goes on.
+   With common commits, the trees to send are read beside the client's, a depth a query: a tree of
+   the client's (a tree of a commit at the border of what it has) is read only where the wants have
+   a tree it lacks under the same path, so a fetch reads the trees on the paths that changed and
+   not every tree of the commit the client has (`TreeMode::BesideTheClients`, `walk/select.rs`;
+   paths are told apart by 8 bytes of a SHA-1 of their names, and two paths that share one only
+   read a tree more). Everything a tree of the client's names is the client's, read or not, and
+   what was chosen before a tree read later showed the client has it is kept back. Which of the
+   client's trees are read can depend on the order a depth's trees are read in (a name already
+   chosen to send is not looked at again), so two orders can send different objects; each sends
+   everything the client lacks. This is the walk of git's own `pack-objects --sparse`, which
+   `git upload-pack` uses by default (`pack.useSparse`): what the client has only under a path
+   whose tree was not read is sent again, so a directory renamed and changed in one commit sends
+   its unchanged files, as git's does ("a commit that renames a directory and changes a file in
+   it", `git-http.test.ts`). That is more, never less: for each of the 74 selections of
+   `select-vectors.bin` real git packs the same objects with `--sparse`, but for four where grove
+   sends more, three of them exactly what it sent before this walk and the fourth more than git
+   before it too (`walk_select_git.rs`, which also holds each selection to what git says the wants
+   reach and what it calls the client's to what git says the haves reach). The 42 unchanged vectors pin the former TypeScript walk's order and plans.
+   For the other 32, the fixture records the objects git packs and the objects reachable from
+   the haves. The native test checks the fixture against git on every run. The same sets are
+   available to the 32-bit tests without spawning git. Only the tree phase owns decoded
+   names, and only the walk beside the client's trees keeps paths. Both release their
+   storage against the walk's budget before tag processing begins. A fetch with no common commit reads every tree of the wants, as before.
 
 **The clean clone.** `meta.clean` says that every object a ref reaches is stored once, loose or in a
 live pack, and nothing else is published: no object stored twice, nothing unreachable. A fetch takes the stored copy when it has no common commits, the client speaks
 `ofs-delta`, its wants include the object of every ref (as `git clone` asks; a fetch of some
 branches, or of `refs/heads/` and `refs/tags/` alone in a repository with other refs, walks), and,
 read in one transaction (`Db.storedCopy`), the repository is marked clean and has nothing in
-`quarantine`. That transaction also reads the live packs (their ids, sizes, index rows and the object
-count in each pack's own header) and the highest rowid of `objects`. The stream writes a header with
+`quarantine`. That transaction also reads the live packs (their ids, sizes and the object count in
+each pack's own header, and the index rows of a pack in `thinned` only: counting a pack's rows reads
+every page of its index, each a fetch on a fork or after a wake) and the highest rowid of `objects`. The stream writes a header with
 the sum, then each of those packs' entries: a pack whose rows are all still there as its chunks are
 (`PACK_HEADER_BYTES` to the trailer, 4 chunks a query, past the cache), a pack gc deleted entries from
 by its rows in order, each ofs distance rewritten to the bytes now between the entry and its base
@@ -466,7 +933,10 @@ When the mark changes, all in the transaction of the change, so a crash never le
 under a new header", one test for each event that forgets the mark ("the next clone walks, and after gc
 the stored copy is exactly what the refs reach", git's fsck and its count of objects the judge), "a
 pack gc deleted entries from is sent without them, each ofs distance across the gap and past a header it
-shortened rewritten", "a file-API commit and a push that land while a clean clone streams change
+shortened rewritten", "a clean clone counts the index rows of a pack gc deleted entries from and of no
+other pack", "a store written before gc marked the packs it deleted entries from counts the rows of every
+pack it holds", "a live pack whose index rows code that knows nothing of the mark deletes … is counted by
+its rows when cloned", "a file-API commit and a push that land while a clean clone streams change
 neither its count nor its bytes", "gc killed at each of its transactions … never leaves a stored copy
 that sends them", "a push stopped before its refs leaves the repository clean", and the fork's.
 
@@ -482,7 +952,7 @@ charges the whole compressed size before reading the rest.
    while Rivet answers "overloaded").
 3. The new repository's `seal` (`seal.ts`), holding its lock alone: record the highest pack id it
    holds (`forkedAt`, gc step 7); with `defaultBranchOnly`, drop the other refs and gc what only they
-   reached; then the settings. `seal` runs after `fork` rather
+   reached; then the settings, in the transaction that records `forkedAt` when no ref is dropped. `seal` runs after `fork` rather
    than inside `onFork` because `defaultBranchOnly` walks the graph and runs gc against the open
    repository.
 4. `finish` marks the row ready and issues a first token, re-checking that a fork's source is still
@@ -566,8 +1036,10 @@ transactions …" and "gc of a push that resent a large blob, killed at each of 
 (`batches.test.ts`). grove-rivet schedules a gc 10 minutes after a write or after a gc that left work, 1 s after a wake or a seal,
 scheduling any replacement alarm before cancelling the previous one so a scheduling failure never
 leaves the actor without an alarm (`upkeep.ts`). After a push, the repo actor reports `lastPushAt`
-to the namespace actor so `list` never wakes individual repos; if that notification fails, only
-`lastPushAt` remains stale.
+to the namespace actor so `list` never wakes individual repos; the push's answer does not wait for
+that report, which the actor stays awake for (`waitUntil`; "a Git push is answered before the
+namespace has recorded when it happened", `admission.test.ts`), so a `get` in the few milliseconds
+after a push can show the push before's; if that notification fails, only `lastPushAt` remains stale.
 
 **Delete**: the namespace turns the row into a tombstone (the name is free at once, its tokens gone),
 then the host destroys the actor; a crash between leaves the tombstone, which the host's recovery
@@ -594,31 +1066,55 @@ copies of its body, one from zlib and one in the record.
 the arguments (`logOpts`, `checkHash`, `fileArgs` in grove-artifacts `input.ts`), then `reads.ts`
 calls the store's `log`, `readCommit`, `readTree`, `readBlob` or `read` and turns the result into
 Cloudflare's shape. The store reads only what a ref has reached, so a refused push's objects and a
-fork's dropped branches stay hidden. In grove-rivet they are the repo actor's `artifacts*` actions;
-the actor is keyed by its incarnation, so a handle read before a delete never reaches a repo made
-later under the name. `info()` is the namespace's `info(name, id)`, a lookup of that incarnation.
+fork's dropped branches stay hidden. In grove-rivet they are the repo actor's `artifacts*` actions.
+The actor sends base64 strings for file and blob bytes. The CLI keeps its text and base64 output
+modes. The actor is keyed by its incarnation,
+so a handle read before a delete never reaches a repo made later under the name. `info()` is the
+namespace's `info(name, id)`, a lookup of that incarnation.
 
 The file API preserves untouched tree names as bytes, including names that are invalid UTF-8.
 It refuses lone UTF-16 surrogates in lookup keys because SQLite would replace them with U+FFFD
 and could match a different name. A diff charges every visit to a tree, even when it reuses
 cached entries. The same subtree can appear at many paths.
 
-A file API commit uses its author as committer too, so validation charges the supplied identity
-twice. To detect overlapping changes regardless of property order, validation sorts with path
+A file API change may set its file's mode: `100644`, `100755` or `120000`, a symbolic link whose
+content is its target; one without keeps an executable executable and writes anything else as
+`100644`, so writing text over a link makes a file. The check every ref move runs (invariant 1)
+judges a link as it judges one pushed: one named as git takes `.gitmodules` is refused as git fsck
+--strict refuses it, and one named as `.gitattributes` too, where git only notes it (Known limits).
+
+A file API commit's committer is its author unless the caller names one, and validation charges
+both identities, the author's twice when it is both. Its time is the call's, in UTC, unless the caller
+sets one: seconds from 0 to 2^53 − 1 (git fsck refuses a negative date) and an offset in whole minutes
+of at most 99:59 either way, the most four digits of hours and minutes hold (fsck refuses a zone of
+other than four). A name or an email with `<`, `>`, a newline or NUL is refused, as fsck refuses the
+ident it would make; one time serves author and committer, so the same input makes the same commit id
+in any repository with the same tip. To detect overlapping changes regardless of property order, validation sorts with path
 separators treated as NUL. The bytes for `-` and `.` otherwise sort before `/` and can separate
 parents from their children. JavaScript enumerates integer-like keys first. A write below a deletion would make the result
 depend on the order of the changes.
 
 ## After a crash
 
+Two tests in `workspace-engine.test.ts` kill the grove process with `SIGKILL` just after SQLite
+writes a ref, before the enclosing transaction commits. One interrupts a new branch's first
+commit. The other interrupts a rewind between saving the old tip and moving the branch.
+On restart with the same storage, only the original branch exists and its file reads as before.
+
+Another test kills grove during a real Git push after SQLite writes the second batch of chunks
+but before it commits that batch. On wake, the first `needsGc` check sees one quarantined pack
+with 32 chunks (8 MiB). No refs or objects are visible. The scheduled collection removes the
+pack and its chunks, the next check reports no work, and Git can push the same tip again.
+
 | Stopped during | Left behind | What happens next |
 |---|---|---|
-| a push's chunks or index rows, as its body arrives | a pack in quarantine, some of its chunks and rows; no ref moved | nothing reads it; `needsGc` on start; gc 1 s after the wake deletes it whole. git's retry pushes again |
+| a push's chunks or index rows, as its body arrives | a pack in quarantine, some of its chunks and rows, or nothing where the pack's end was its first transaction; no ref moved | nothing reads it; `needsGc` on start; gc 1 s after the wake deletes it whole. git's retry pushes again |
 | a push that fails without a crash (a limit, a bad pack, a body cut off or stalled) | nothing: the push deletes its pack before it answers | git's retry pushes again |
 | a push's ref transaction | nothing of it (all or nothing) | the pack waits in quarantine, as above |
+| a small push's one transaction (pack under 8 MiB and 2,000 objects) | nothing of the push: no pack, chunk, index row or ref | nothing to clean up. git's retry pushes again |
 | a file-API commit, `updateRefs` | an interrupted transaction rolls back. A file commit refused by the push check can leave objects in quarantine | the commit action schedules gc even when it throws. After a crash, `needsGc` brings collection forward on wake |
 | a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
-| a gc step | some entries stored whole as loose objects (their index rows maybe still there: the loose row is read first), some dead back in quarantine, some deleted, a pack's index rows gone and its chunks not, a repack's new pack in quarantine (its sources still live) or the packs it copied dead (the new one live); the mark; no `clean` mark, so clones walk | the next gc marks again from what is stored, deletes the quarantine and dead packs whole, and finishes |
+| a gc step | some entries stored whole as loose objects (their index rows maybe still there: the loose row is read first), some dead back in quarantine, some deleted, a pack being deleted in quarantine with some of its index rows and chunks, a repack's new pack in quarantine (its sources still live) or the packs it copied dead (the new one live); the mark; no `clean` mark, so clones walk | the next gc marks again from what is stored, deletes the quarantine and dead packs whole, and finishes |
 | a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
 | a make (create, fork, clone) whose runner died | a row whose lease lapses within 60 s, maybe a half-filled repository | grove-rivet: the namespace's next wake makes it a tombstone at once (its runners died with it) and destroys it. OpenOrange: the first binding call after the lease lapsed makes it a tombstone (`doomed`), and the recovery beside that call destroys it. On either host a request for the name after the lease lapsed does the same, and starts over on a new id |
 | a delete, or the destroy of a failed make | a tombstone | the host's next recovery destroys it: grove-rivet's on the namespace's next wake, OpenOrange's beside its next binding call |
@@ -651,10 +1147,11 @@ to them, higher or lower: `GROVE_TEST_MAX_PUSH_BYTES`, `GROVE_TEST_MAX_OBJECTS` 
 it). A blank one counts as unset. Its log then has a line naming each one set with its value, and a
 value that is not a positive whole number in decimal digits stops the start. Nothing gates them to a
 test: a server started with them applies them. A repository the size of cloudflare/workerd needs all
-three ([docs/benchmarks.md](benchmarks.md)); with them a push reserves 320,261,248 bytes of the
-admission budget instead of 293,061,248, an unbundle 588,696,704 instead of 360,170,112.
+three ([docs/benchmarks.md](benchmarks.md)); with them a push reserves 253,152,384 bytes of the
+admission budget instead of 225,952,384, an unbundle 521,587,840 instead of 293,061,248.
 
-The store defines its limits in `packages/store/src/limits.ts`. Each request's meter applies
+The store defines its limits in `packages/store/src/limits.ts`, and grove-git the pkt-line, side-band and
+status-line sizes of its smart HTTP in `packages/git/src/limits.ts`. Each request's meter applies
 the following work allowances.
 
 | | push | fetch | host call |
@@ -678,15 +1175,17 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Objects a push's stream works on at once beside its cache (`PUSH_OBJECTS_IN_FLIGHT`) | 3 of the per-file limit: a delta's instructions, the base it is applied to and its result |
 | Stored pack chunk (`CHUNK_BYTES`) | 256 KiB (Storage, above) |
 | Chunks and resolved objects a repository keeps in memory (`CHUNK_CACHE_BYTES`, `OBJECT_CACHE_BYTES`) | 8 MiB each; an object over 256 KiB is not kept (`CACHED_OBJECT_BYTES`) |
+| Runs of chunks a repository's fetches have streamed, kept in memory (`STREAM_CACHE_BYTES`) | 16 MiB: sixteen runs of four chunks, so clones started together share each read and a clone of up to 16 MiB of stored packs that follows another reads none; each chunk SQLite returns crosses as hex text, twice its bytes, to be decoded and collected |
 | Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
 | A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges the push's meter nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB: it reserves each query's text from the 2 MiB set aside for it. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
-| Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (the commits and trees of a push of the expressjs/express repository are 9 MiB; past it the check reads them back from the stored pack: at 16 MiB workerd's check took 2.75 s on this Mac against 2.2 s at 64, docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
+| Bodies offered to a push's check in one call (`OFFER_RUN_BYTES`) | 1 MiB, or one larger body alone: the bodies are copied into a buffer of this size as the stream hands them on, about 150 calls for workerd's 150 MiB of trees |
 | File API whole-object read (`READ_BYTES`) | 64 MiB, twice the largest file a commit writes (`MAX_FILE_BYTES`, 32 MiB, below the host's `maxFileBytes` if that is larger: a commit refuses a larger file, since it could not be read back), so that the trees on its path and its commit fit beside it while they come to under 32 MiB together |
 | Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation; the rest are ignored, which costs only a larger pack) |
 | Annotated tag chain depth (`MAX_TAG_CHAIN_DEPTH`) | 100 |
-| Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files) |
+| Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files), checked on a name's length and then its UTF-8 length before any of it is converted, and for a branch on its short name and again with `refs/heads/` before it ("refuse a name over 4,096 bytes", `branches.test.ts`) |
 | Fetch reach walk state (`WALK_BYTES`) | 64 MiB |
+| Commits and tags a fetch's reach walk reads ahead (`REACH_AHEAD_IDS`, `REACH_AHEAD_BYTES`) | 32 ids the first time, doubling to 400 a query; 1 MiB of bodies kept at once (git's first round of haves is 16 commits, and a commit is a few hundred bytes) |
 | Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
 | Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |
 | Index rows of a delta chain a query (`CHAIN_ROWS_PER_ENTRY`) | 16 an entry asked for, each charged 256 bytes (`CHAIN_ROW_BYTES`) before it is kept |
@@ -723,9 +1222,10 @@ ref as a file; a tree entry's name of at most 4,096 (`max_tree_entry_len`); a `.
 line under 2,048 bytes and a file of at most 100 MiB (`ATTR_MAX_LINE_LENGTH`,
 `ATTR_MAX_FILE_SIZE`); a delta of at least 4 bytes (`DELTA_SIZE_MIN`); a sent delta chain of at
 most 50 (`pack.depth`); and a tag chain of 100. A pack entry's header may take 9 bytes, the most
-git's object reader (`unpack_object_header_buffer`) reads back, though `index-pack` takes more;
-an ofs-delta's distance 8, which already reach past 2^49; a delta's size 10, so that its two
-sizes fit the 20 bytes `get_size_from_delta` reads.
+git's object reader (`unpack_object_header_buffer`) reads back. For headers padded to 10 or 12
+bytes, Git 2.53.0 builds the index but `cat-file` fails. Git 2.56.1 refuses them in `index-pack`
+(`pack_read.rs`). An ofs-delta's distance may take 8 bytes, which already reach past 2^49.
+A delta's size may take 10 bytes so that its two sizes fit the 20 bytes `get_size_from_delta` reads.
 
 What a pusher names cannot choose the core's cost: maps keyed by an id are `BTreeMap`s or the
 walks' `IdMap`, never a `HashMap`, so lookups stay logarithmic whatever the ids. A walk's records
@@ -772,12 +1272,12 @@ identical execution order). Constructing a `Repository` with an `Admission` requ
 reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: a push reserves
-`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES`,
-what it holds at once (Limits, above): about 279 MiB under Cloudflare's limits, against 469 MiB when
+`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + STEP_BYTES + CHECK_BYTES + RUN_BYTES`,
+what it holds at once (Limits, above): about 215 MiB under Cloudflare's limits, against 469 MiB when
 a push held its body whole, and none of it the body (the stream's index uses about 6.5 MiB at 50,000
 objects). `unbundle`, which still gathers its body whole before it reads the bundle's head, reserves
 a push's share and the body once up to 64 MiB, twice past it, because such a body is gathered in
-parts and then joined (about 343 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+parts and then joined (about 279 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -836,15 +1336,24 @@ tip's meter `P`:
   read whole up to a commit of exactly 1 MiB, a delta tip up to a message of 524,052 bytes, its base
   and itself both charged).
 - `written = E + max(6 × min(T, maxFileBytes), 2 × 8 MiB + c(o))`. The trees on its paths are read
-  one at a time on the meter `T`, each charged its stored size from its lookup before its body is
-  read, into the edit's state; then it writes, holding a batch under 8 MiB and the copy SQLite binds
+  a level at a time on the meter `T`: one lookup for every tree at that depth on any of its paths
+  (a directory an earlier change deletes or writes a file over is not read for the changes after it,
+  which find it gone or a file, as they would applied one by one: `test/writes.test.ts`, a file
+  written over a directory of 42,000 entries before a deletion below it lands within a 100 MiB
+  budget), their stored sizes reserved together before any
+  body is read, and each directory charged to the edit before its tree is read into the edit's state
+  (`test/writes.test.ts`: three files two directories deep take one statement for the root and one a level); then it writes, holding a batch under 8 MiB and the copy SQLite binds
   of it, and the one blob or commit being compressed, `c(o) = o + 2 × deflateBound(o)` (its bytes,
   zlib's pieces and their join; trees are compressed within `E`, and the room writing needs is
   checked before a row is written). The quarantine statement's JSON of at most 200 ids is a few KiB.
 - `checked = E + 6 × max(8 MiB, o, min(E / 4, the largest file a commit writes))`. The ref move's
-  check walks within `E`, and reads the commit's new objects in runs of at most 8 MiB (`RUN_BYTES`, or
-  one larger object: a special file up to `o`, or a tree, which encodes to at most a quarter of what
-  its entries were charged and to no more than a commit writes).
+  check walks within `E`, and reads in runs of at most 8 MiB (`RUN_BYTES`, or one larger object: a
+  special file up to `o`, or a tree, which encodes to at most a quarter of what its entries were
+  charged and to no more than a commit writes). The commit keeps what it wrote for the check (each
+  tree's encoding, its commit, and 136 bytes an id) only if, once writing's room is checked, the edit
+  has room for all of it besides; it charges that to the edit, so the edit's state and what it keeps
+  fit `E` together while it writes, and the walk then gets `E` less what is kept. With no such room it
+  keeps nothing, and the check reads the new objects back as it did before.
 
 Tier one is the small one: `E = min(64 MiB, 2 × (n + 8 MiB))` (8 MiB, `EXISTING_TREE_BYTES`, for
 the entries of the trees on its paths that are already stored, and twice the whole because each
@@ -939,12 +1448,20 @@ direct `Repository` read/lookup calls (`refs`, `resolve`, `peel`, `peelMany`, `h
 `READ_BYTES` = 64 MiB or up to 3× that in UTF-8 bytes for `log`, `diff`, `list`, `stat`,
 `filePaths`, `hasFirstParent`), direct `Repository.receive` calls outside `gitHttp`, and memory
 held outside the store: Rivet's layer (SQLite page caches at 4 MiB per awake actor, ~150 MiB of
-native memory per recently-pushed actor until it sleeps, outgoing response stream buffers, and
-decoded 32 MiB RPC messages), a repository's chunks and resolved objects (`PackCache`, 16 MiB an awake
-repository), the separate Rivet engine process, Node/V8 baseline memory, and
+native memory per recently-pushed actor until it sleeps, a push transaction's changed pages, which
+RivetKit's VFS holds until the transaction commits (about 40 MiB for 10,000 index rows, counting
+only `located`'s index, above), outgoing response stream buffers, and decoded 32 MiB RPC messages), a repository's chunks, resolved objects and streamed runs (`PackCache`: 8 + 8 + 16 =
+32 MiB at most an awake repository, where the streamed runs were 4 and the sum 20, held until the
+actor sleeps and filled only by reads of stored packs: the 16 MiB by fetches streaming them, "a
+repository keeps no more than 16 MiB of the runs its fetches streamed", `test/packed-reads.test.ts`.
+It is not charged to `Admission`, which reserves what a request needs while it runs and has no
+count of awake repositories: grove bounds the cache of each, and Rivet's sleep, not grove, the
+number awake. 100 awake repositories whose packs were cloned hold 3.2 GiB of it where they held
+2.0, so the 5 GiB the default budget leaves on an 8 GB server is filled by 160 of them where it
+took 256), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below 888 MiB so one clone fits in the gate and leaves a fetch share free,
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 824 MiB (the larger of what the repo actor's limits and the app actor's need) so one clone fits in the gate and leaves a fetch share free,
 or values whose byte count overflows safe integers).
 
 ## Known limits
@@ -961,7 +1478,8 @@ or values whose byte count overflows safe integers).
   after the wake) is checked only down to the first object still out of quarantine, so some objects
   below can stay in quarantine: whole and fetchable, but unreadable by id until that gc.
 - **Repositories made before the parents index and its migrate fill** (they have no quarantine
-  trigger to mark them) walk their history a level a query on a clone, as before the index.
+  trigger to mark them) walk their history a level a query on a clone, as before the index, and a
+  `log` there reads one commit a statement once a page shows a commit with no index row.
 - **A rare 502 on the first request to a just-created repository.** Seen once, on the first push to a
   repository made 119 ms earlier, in one of 7,200 git operations of a benchmark's sessions part; not
   reproduced in 16 further runs of that part (8 on the branch, 8 on main, 57,600 operations each), so
@@ -971,8 +1489,35 @@ or values whose byte count overflows safe integers).
 - **Memory.** An awake repository holds RivetKit's SQLite page cache (`dev.sh` sets 1,024 pages)
   and some 150 MiB more of RivetKit's native memory after a push, given back when it sleeps
   (docs/perf.md, "Where the memory is");
-  RivetKit's response stream holds what the client hasn't read yet, so a 100 MiB pack to a fast client
-  grew grove's process by 73 to 109 MiB.
+  RivetKit 3.1.1's response pump keeps every chunk it has read reachable until the response ends
+  ([rivet-notes](rivet-notes.md#a-streamed-response-keeps-every-chunk-until-it-ends)), which held a
+  clone's whole pack in grove's process: 317 to 338 MiB of ArrayBuffers for four clones of an 80 MiB
+  pack at once. So the actor hands the pump each response's chunks in one buffer that it writes again
+  for each (`packages/rivet/src/pumped.ts`). That is safe only because of how RivetKit 3.1.1 sends a
+  response. `onRequest` always gets a native body stream (`call_request` sets it,
+  `rivetkit-napi/src/http.rs:191` in Rivet v3.1.1's source), so `convertNativeHttpResponse` pumps the
+  body and never takes its fallback, `response.arrayBuffer()` (`src/registry/native-http.ts:216`),
+  which would read the whole body through the one buffer and corrupt any body of more than one chunk.
+  The pump (`native.ts:5281` to `native-http.ts:117-182`) awaits `writeResponseChunk`, a `write` of
+  the native `HttpResponseBodyStream` per 64 KiB (`native-http.ts:102-115`), before it reads again;
+  that native `write` copies the bytes (`data.to_vec()`, `rivetkit-napi/src/http.rs:77-90`) before
+  its promise resolves. (`napi-runtime.ts:208`'s `Buffer.from` is the copy of `registry.listen()`'s
+  path, not this one.) And the body is read only when the pump asks (`highWaterMark` 0), so no chunk
+  is written over before it was copied. A RivetKit that kept a view
+  of a chunk past its `write` would corrupt responses; a clone through a real engine of a pack three
+  times the buffer, judged by git, fails then, as does one whose client reads slowly enough that the
+  pump waits on each `write` ("clones through RivetKit of a pack three times the pump's buffer, one
+  read slowly so that the pump waits on its writes, are, by git's reading, the repository pushed",
+  `packages/rivet/test/pumped-clone.test.ts`). A client that leaves while the pump waits on the
+  store cancels the store's read with it ("cancelling a response while its read waits on the body it
+  reads cancels that body …", `packages/rivet/test/pumped.test.ts`).
+  The buffer grows to the longest chunk so far, at least doubling, and is at most 2 MiB
+  (`PUMPED_BUFFER_BYTES`; a longer chunk goes in pieces), so the buffers a response leaves the pump
+  holding total under 4 MiB, which the fetch's reservation does not count ("a body of 100 MiB in
+  framed runs is handed over in two buffers, of 8 bytes and of one framed run",
+  `packages/rivet/test/pumped.test.ts`). Backpressure reaches the read from SQLite: with four clients
+  stopped, the four fetches stood 25 MiB ahead of what the front door had written and read no further
+  (docs/perf.md).
 - **An early refusal can race the upload.** When a gzip body expands past the limit, grove stops
   inflating. With a body deadline it discards the remaining compressed bytes within the wire cap
   and the deadline. A disconnect or timeout ends the drain and preserves the refusal. Without a
@@ -1019,7 +1564,8 @@ or values whose byte count overflows safe integers).
 (`@rivet-dev/dynamic-apps-core` 0.3.2): its `publishRelease`, `loadActiveRelease` and
 `watchActiveRelease` are Dynamic Apps' three hooks, and it adds history, rollback, what changed
 and remix. It uses only the store's direct calls (`commit`, `read`, `log`, `resolve`,
-`updateRefs`, `diff`), and two walks a host runs where the repository is, so that each is one call
+`updateRefs`, `diff`), imported from the store's root entry alone (lint refuses any `grove-store/`
+subpath in its source), and two walks a host runs where the repository is, so that each is one call
 (on Rivet, an app actor action): whether a commit is on a branch (`inHistory`, at most 10,000
 commits back from the tip, `HISTORY_DEPTH`) and a commit's files (`files`). On Rivet each app is
 one `app` actor keyed by its id (grove-rivet `app.ts`), with no git HTTP and nothing of
@@ -1051,7 +1597,7 @@ An app is one repository with three branches:
    publish told a source opens the app without creating it: for an app that doesn't exist, it is
    not found and nothing is made.
 4. If the newest release has the same buildId and hash, it is this one (a retry). Otherwise commit
-   the artifact and `release.json` on `releases`, without `expect`, so two publishes both append.
+   the artifact and `release.json` on `releases`, expecting `"any"` tip, so two publishes both append.
 5. Move `active` from what step 2 read, compare-and-set. The actor broadcasts the move.
 
 A crash between 4 and 5 leaves the release in history and not active ("After a crash"); its retry

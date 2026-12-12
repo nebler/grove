@@ -4,14 +4,10 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
+import { Repository } from "grove-store";
+import { Git, Meter, memorySql, stored } from "grove-store/testing";
+import { DELIM, FLUSH, pkt, tooLargePush } from "grove-store/transport";
 import { type Access, type GitHttpResult, byteView, gitHttp, uploadPack } from "../src/git-http.js";
-import { Meter } from "../src/meter.js";
-import { tooLargePush } from "../src/receive.js";
-import { Repository } from "../src/repository.js";
-import { Git } from "./oracle.js";
-import { stored } from "./repos.js";
-import { memorySql } from "./sqlite.js";
 
 const TOKENS = new Map<string, Access>([["w", { read: true, write: true }], ["r", { read: true, write: false }]]);
 
@@ -367,4 +363,44 @@ describe("gitHttp, with git as the client", () => {
       await repo.seal({ readOnly: false, defaultBranchOnly: false });
     }
   });
+});
+
+it("a commit that renames a directory and changes a file in it: git fetches it, the clone passes fsck, and the pack holds the objects git's own sparse pack holds, the unchanged file among them", async () => {
+  const repo = new Repository(memorySql());
+  const server = createServer((req, res) => void requestOf(req, "http://localhost").then((r) => gitHttp(repo, r, { read: true, write: true })).then((result) => answer(res, result)));
+  const [work, clone] = [new Git(), new Git()];
+
+  await repo.init({ defaultBranch: "main" });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+
+  // SAFETY: a TCP server's address is an AddressInfo once it listens.
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/ns/repo.git`;
+
+  try {
+    work.write("before/same.txt", "same\n");
+    work.write("before/changed.txt", "old\n");
+    work.commit("a directory");
+    await work.runAsync("push", "-q", url, "main");
+    await clone.runAsync("fetch", "-q", url, "main:refs/remotes/origin/main");
+    work.run("mv", "before", "after");
+    work.write("after/changed.txt", "new\n");
+    work.commit("renamed and changed");
+    await work.runAsync("push", "-q", url, "main");
+    await clone.runAsync("fetch", "-q", url, "main:refs/remotes/origin/main");
+    clone.run("fsck", "--full", "--strict");
+
+    const [tip, had] = [work.run("rev-parse", "main"), work.run("rev-parse", "main~1")];
+    const gitsPack = work.bytes(Buffer.from(`${tip}\n^${had}\n`), "pack-objects", "--revs", "--sparse", "--stdout", "-q");
+    const sent = await repo.send([tip], await repo.have([had]), { ofs: true, thin: true });
+
+    await sent.chunks.return(undefined);
+    assert.deepEqual(
+      { tip: clone.run("rev-parse", "origin/main"), files: clone.run("ls-tree", "-r", "--name-only", "origin/main").split("\n"), sent: sent.objects, git: gitsPack.readUInt32BE(8) },
+      { tip, files: ["after/changed.txt", "after/same.txt"], sent: 5, git: 5 },
+    );
+  } finally {
+    work.remove();
+    clone.remove();
+    await new Promise((r) => server.close(r));
+  }
 });

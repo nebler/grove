@@ -1,11 +1,8 @@
-import { NEGOTIATION_BYTES, RUN_BYTES } from "../src/limits.js";
+import { RUN_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { gzipSync } from "node:zlib";
 import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/objects.js";
-import { gitHttp } from "../src/git-http.js";
-import { Repository } from "../src/repository.js";
 import { unreachable } from "../src/select.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
@@ -13,10 +10,6 @@ import { dbOf, fetchInto, meterOf, newRepo, push, stored } from "./repos.js";
 import { counted, gated, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
-
-interface StreamInit extends RequestInit {
-  duplex: "half";
-}
 
 async function commitOf(sql: Sql, tree: string): Promise<string> {
   const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
@@ -60,10 +53,10 @@ describe("what a request reads", () => {
   it("a want or have is looked for in at most REACH_BYTES of commits below the refs, not the whole history", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    let tip = (await repo.commit({ changes: { a: "0" }, message: "0" })).commit;
+    let tip = (await repo.commit({ expect: "any", changes: { a: "0" }, message: "0" })).commit;
     const first = tip;
 
-    for (let i = 1; i < 200; i++) tip = (await repo.commit({ changes: { a: String(i) }, message: String(i) })).commit;
+    for (let i = 1; i < 200; i++) tip = (await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) })).commit;
 
     const needed = (await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type = 'commit' AND oid <> ?", first))[0]?.n ?? 0;
 
@@ -83,8 +76,8 @@ describe("what a request reads", () => {
 
     await repo.updateRefs([{ name: "refs/heads/dag", expect: null, to: dag }]);
 
-    const { commit } = await repo.commit({ branch: "dag", changes: { "note.txt": "x" }, message: "beside it" });
-    const plain = (await repo.commit({ branch: "plain", changes: { f: "x" }, message: "plain" })).commit;
+    const { commit } = await repo.commit({ expect: "any", branch: "dag", changes: { "note.txt": "x" }, message: "beside it" });
+    const plain = (await repo.commit({ expect: "any", branch: "plain", changes: { f: "x" }, message: "plain" })).commit;
 
     assert.deepEqual(await repo.diff(dag, commit), [{ path: "note.txt", status: "added" }]);
     await assert.rejects(repo.diff(plain, commit), /over 262144 pkt-lines, refs, tree entries or commits/);
@@ -92,63 +85,18 @@ describe("what a request reads", () => {
 
   it("a fetch's negotiation looks at its first 256 distinct haves: a real commit after them is ignored", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
     const others = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(40, "0"));
 
     assert.deepEqual(await repo.have([...others, ...others, commit]), []);
     assert.deepEqual(await repo.have([...others.slice(1), commit]), [commit]);
   });
 
-  it("a body is read only with the access it needs, and then at most to its limit, again after gunzip", async () => {
-    const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 1 << 20, maxRefBytes: 4 << 10 } });
-
-    await repo.init({ defaultBranch: "main" });
-
-    const endless = (path: string) => {
-      const read = { bytes: 0 };
-
-      const body = new ReadableStream<Uint8Array>({
-        pull(ctl) {
-          read.bytes += 64 << 10;
-
-          ctl.enqueue(new Uint8Array(64 << 10).fill(0x30));
-
-          if (read.bytes >= 64 << 20) ctl.close();
-        },
-      }, { highWaterMark: 0 });
-
-      const init: StreamInit = { method: "POST", body, duplex: "half" };
-
-      return { read, request: new Request(`http://x/r.git/${path}`, init) };
-    };
-
-    const answer = async (path: string, access: { read: boolean; write: boolean }) => {
-      const { read, request } = endless(path);
-      const { response } = await gitHttp(repo, request, access);
-
-      return { status: response.status, read: read.bytes };
-    };
-
-    assert.deepEqual(await answer("git-receive-pack", { read: false, write: false }), { status: 401, read: 0 });
-    assert.deepEqual(await answer("git-receive-pack", { read: true, write: false }), { status: 403, read: 0 });
-
-    const push = await answer("git-receive-pack", { read: true, write: true });
-
-    assert.ok(push.status === 200 && push.read <= (2 << 20) + (128 << 10), `a push read ${push.read} bytes, answered ${push.status}`);
-
-    const fetch = await answer("git-upload-pack", { read: true, write: false });
-
-    assert.ok(fetch.status === 413 && fetch.read <= NEGOTIATION_BYTES + (128 << 10), `a fetch read ${fetch.read} bytes`);
-
-    const zipped = new Request("http://x/r.git/git-upload-pack", { method: "POST", body: gzipSync(Buffer.alloc(64 << 20)), headers: { "content-encoding": "gzip" } });
-
-    assert.equal((await gitHttp(repo, zipped, { read: true, write: false })).response.status, 413, "64 MiB from 64 KiB of gzip");
-  });
   it("a fetch's walk for a want no ref reaches holds no transaction: a commit lands while the walk is held", async () => {
     const g = gated(memorySql(), (q) => q.includes("type IN ('commit', 'tag')"));
     const repo = await newRepo(g.sql);
 
-    for (let i = 0; i < 3; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 3; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const gone = (await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" })).commit;
 
@@ -158,7 +106,7 @@ describe("what a request reads", () => {
 
     await g.reached;
 
-    await repo.commit({ changes: { b: "while the fetch walks" }, message: "w" });
+    await repo.commit({ expect: "any", changes: { b: "while the fetch walks" }, message: "w" });
     g.release();
     await assert.rejects(fetching, /not our ref/);
   });
@@ -168,7 +116,7 @@ describe("what a request reads", () => {
     const sql = spied(memorySql(), (q) => void (walked += /FROM refs|type IN \('commit'/.test(q) ? 1 : 0));
     const repo = await newRepo(sql);
 
-    await repo.commit({ changes: { a: "a" }, message: "a" });
+    await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
     walked = 0;
     await assert.rejects(repo.send(["0123".repeat(10)], [], { ofs: true, thin: false }), /not our ref/);
     assert.equal(walked, 0);
@@ -190,7 +138,7 @@ describe("what a request reads", () => {
       await push(git, repo, ["main", "old"]);
 
       const tip = git.run("rev-parse", "main");
-      const { commit } = await repo.commit({ changes: { g: "new" }, message: "new" });
+      const { commit } = await repo.commit({ expect: "any", changes: { g: "new" }, message: "new" });
 
       read = 0;
 

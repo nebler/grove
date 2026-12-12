@@ -376,6 +376,26 @@ fuzz_target!(|data: &[u8]| {
     let plain_kept = kept.clone();
     let mut check = Check::new(Limits { max_bytes });
     let mut handed = BTreeSet::new();
+
+    if head & 8 != 0 {
+        for (&id, o) in &objects {
+            let read = match (o.at, o.kind) {
+                (At::Pushed, ObjectType::Commit) => Read::Commit,
+                (At::Pushed, ObjectType::Tree) => Read::Tree,
+                (At::Pushed, ObjectType::Tag) => Read::Tag,
+                (At::Pushed, ObjectType::Blob) | (At::Quarantined | At::Out, _) => continue,
+            };
+
+            if let Err(e) = check.offer(id, read, &o.body) {
+                assert_eq!(e, WalkError::TooLarge { max: max_bytes }, "{e}");
+                assert!(check.bytes() <= max_bytes);
+                assert_eq!(check.offer(id, read, &o.body), Err(WalkError::Broken));
+                return;
+            }
+
+            handed.insert(id);
+        }
+    }
     let mut memo = BTreeMap::new();
     let mut out: BTreeSet<ObjectId> = objects
         .iter()

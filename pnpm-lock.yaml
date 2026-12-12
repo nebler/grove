@@ -14,6 +14,9 @@ importers:
       '@types/node':
         specifier: 22.20.5
         version: 22.20.5
+      grove-store:
+        specifier: workspace:*
+        version: link:packages/store
       oxlint:
         specifier: 1.94.0
         version: 1.94.0
@@ -43,6 +46,15 @@ importers:
 
   packages/artifacts:
     devDependencies:
+      grove-git:
+        specifier: workspace:*
+        version: link:../git
+      grove-store:
+        specifier: workspace:*
+        version: link:../store
+
+  packages/git:
+    devDependencies:
       grove-store:
         specifier: workspace:*
         version: link:../store
@@ -58,6 +70,9 @@ importers:
       grove-artifacts:
         specifier: workspace:*
         version: link:../artifacts
+      grove-git:
+        specifier: workspace:*
+        version: link:../git
       grove-releases:
         specifier: workspace:*
         version: link:../releases

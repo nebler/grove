@@ -12,6 +12,8 @@ scripts/build-addon.sh
 cd packages/rivet && npx tsx src/server.ts            # git on http://localhost:8787/<namespace>/<repo>.git
 ```
 
+The workspace demo uses `startWorkspaces(endpoint, port, host)` from `grove-rivet/start`. It registers only the workspace actor and opens its read-only git route. Use `createClient<WorkspaceRegistry>(grove.engine)` with its result. Both startup functions return the same `Grove` handle.
+
 `src/server.ts` runs `startGrove(endpoint, port, host)` from `grove-rivet/start`. It starts grove's registry on the engine `endpoint` names (with none, outside production, on the local engine RivetKit spawns), waits until the registry has registered, listens for git on `host:port`, and gives the registry, its client and the git front door that one engine; if the registry does not become ready or the port is taken, it shuts down what it started and rejects, and `close()` frees the port and shuts the registry down, stopping a local engine. RivetKit also acts on its own in three ways `startGrove` cannot prevent: when its serve fails (an engine that answers `/health` but refuses the node pool, say) it calls `process.exit(1)`, sometimes before `startGrove` settles; on SIGINT and SIGTERM it drains and ends the process; and after its registry shuts down, the process can stay alive, for seconds or until killed ([notes](rivet-notes.md#a-failed-serve-ends-the-process)).
 
 `GROVE_REQUEST_MEMORY_MIB` sets the process-wide request admission budget (`packages/store/src/admission.ts`, `packages/rivet/src/admission.ts`); it defaults to `3072` (3 GiB) on an 8 GB host.
@@ -27,11 +29,21 @@ npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list
 npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's reads, in its shapes
 ```
 
+## Browser demo
+
+The [fork replay](https://nebler.github.io/grove/) is a static copy of one run of the
+[workspace demo](../demo/workspace/README.md). Open `demo/replay/index.html` locally.
+To check a download, clone its bundle into an empty directory, run `git fsck --full --strict`
+there and compare `git log --oneline` with the three fork commits and the shared tip in the replay.
+
+GitHub Pages serves the root of `gh-pages`. To publish a reviewed revision from the repository root,
+use `git subtree push --prefix=demo/replay origin gh-pages`. Only the replay directory goes on that branch.
+
 ## The Rust format layer in the store
 
 grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack ingestion, and graph walks live in the Rust crate `crates/format` (the core), called through its Node addon `crates/format-napi`.
 
-`packages/store/src/format/addon.ts` is the only module in `packages/store/src` that imports `grove-format-napi`. If the addon is missing or cannot load, starting fails at once with one line naming `scripts/build-addon.sh`.
+`packages/store/src/format/addon.ts` is the only module in `packages/store/src` that imports `grove-format-napi`, and `grove-git` (`packages/git`) does not import it: its smart HTTP reaches the request parsers and writers of `format/requests.ts` through the store's `grove-store/transport` entry. If the addon is missing or cannot load, starting fails at once with one line naming `scripts/build-addon.sh`.
 
 | What | Module | Addon entry |
 | --- | --- | --- |
@@ -80,23 +92,45 @@ Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust neve
   - `PlanWalk` has no constructor and is returned only by `SelectWalk.plan(thin)` because napi-rs 2 unwraps class arguments without verifying their runtime class.
   - `crates/format-napi/index.js` guards every byte-taking export with `types.isSharedArrayBuffer` (rejecting shared buffers with `napi.shared_buffer`) and `TypedArray.prototype.keys` (bound directly as an intrinsic so the bounds check runs none of the caller's code) on `Uint8Array` views (rejecting views left out of bounds by a buffer resize, which Node 26 reports to N-API with the same offset and length as an empty view so their bytes would otherwise be read as empty).
   - `catching_panics` wraps `build_js_error` in a second `catch_unwind` and falls back to `Status::PendingException`: in a debug build, if a hostile `Object.prototype.code` setter throws while constructing the panic error, napi-rs's `debug_assert!` on `napi_create_error` panics; returning `PendingException` lets V8 preserve the setter's exception without asking napi-rs's generated glue to build another error (which would panic again outside any catch). If such a setter throws during argument conversion before `catching_panics` runs, napi-rs's debug assertion aborts a debug build (release returns `PendingException`).
-  - Every `Vec<u8>` allocated by the addon and moved to JavaScript via `into_js_uint8_array` is reserved with `try_reserve_exact` (or replaced with `Vec::new()` when cleared) so its capacity equals its length and V8's external-memory accounting leaves no spare bytes unaccounted.
-  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): each transferred non-empty `Vec<u8>` allocates a 16-byte napi box; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
+  - Every `Vec<u8>` the addon hands to JavaScript via `into_js_uint8_array` is copied into an `ArrayBuffer` V8 allocates, and freed as the call returns: V8 frees such a buffer when it collects it, where a vector moved across as an external buffer waited for a finalizer Node runs from the event loop and cost about five small allocations beside its bytes (docs/perf.md, 2026-12-08). A `PackStream` batch's commit, tree and tag bytes are copied into one such buffer, and each object's `data` is a view of it.
+  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): a `Vec<u8>` handed over allocates nothing in Rust; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
 
 ### Addon handles
 
 Each retained handle (`PackStream`, `ReachWalk`, `CheckWalk`, `SelectWalk`, `PlanWalk`) is in one of three states: open, poisoned, or closed (`close()` frees it immediately; a later call throws `napi.closed`, except `PackStream.charged()`). Methods hold a `RefCell` borrow for their full duration so re-entrant calls (e.g. from a getter or setter) throw `napi.busy` without changing state. A panic inside a core call poisons the handle, and so does a step's output that the core has already given up and that could not be handed to JavaScript, so subsequent calls throw `napi.poisoned` (closing a poisoned handle still succeeds). If a selection or plan cannot pack the batch after the core advances, the addon reports the allocation failure and poisons the handle. A failure to copy a batch that the addon still holds leaves the handle open.
 
-Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed IDs to look up (`answer()`), `"wait"` (until outstanding IDs are answered), or `"done"` (`reached()`/`mark()`); `CheckWalk` takes `root()` and steps through packed IDs, `"wait"`, `"special"` (`specials()`, then `kept()` or `judge()` for each special file), and `"settled"` (`refusal()`, `checked()`, `parentCount()`, `parents()`, `reached()`); `SelectWalk` returns a lookup name (`"look"`, `"expand"`, `"commits"`, `"trees"`, `"tags"` with `ids()`, or `"tagRefs"` with `page()`), `"wait"`, or `"done"` (transferring ownership to `plan(thin)`); `PlanWalk` returns `"bases"` (`ids()` + `answer()`), `"wait"`, `"send"` (`entries()`), or `"done"`. Calling result queries out of order throws `walk.unsettled` (`CheckWalk`) or `walk.unfinished` (`ReachWalk`/`SelectWalk`), and driving any walk after a fatal walk error throws `walk.broken`. A step's batch (`ids()`, `entries()`) lasts until the next step: read without an argument it is copied and can be read again; read with `true` it is handed over without a copy and the handle keeps none.
+Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed IDs to look up (`answer()`), `"wait"` (until outstanding IDs are answered), or `"done"` (`reached()`/`mark()`); `CheckWalk` takes `root()` and steps through packed IDs, `"wait"`, `"special"` (`specials()`, then `kept()` or `judge()` for each special file), and `"settled"` (`refusal()`, `checked()`, `parentCount()`, `parents()`, `reached()`); `SelectWalk` returns a lookup name (`"look"`, `"expand"`, `"commits"`, `"trees"`, `"tags"` with `ids()`, or `"tagRefs"` with `page()`), `"wait"`, or `"done"` (transferring ownership to `plan(thin)`); `PlanWalk` returns `"bases"` (`ids()` + `answer()`), `"wait"`, `"send"` (`entries()`), or `"done"`. Calling result queries out of order throws `walk.unsettled` (`CheckWalk`) or `walk.unfinished` (`ReachWalk`/`SelectWalk`), and driving any walk after a fatal walk error throws `walk.broken`. A step's batch (`ids()`, `entries()`) lasts until the next step: read without an argument it is copied and can be read again; read with `true` the handle gives up its vector, saving one Rust copy. Both forms copy the bytes into JavaScript memory.
 
 ## Checks
+
+On pull requests and pushes to `main`, [Node CI](../.github/workflows/node.yml) uses Node 22 on
+Ubuntu 24.04. It installs from the frozen lockfile, checks the separate Dynamic Apps demo against
+its npm lockfile and the local package entries, builds both addons, runs `pnpm check` and runs
+the workspace demo tests against a local engine. A separate job requires the original RivetKit
+adapter to fail the retention test with all 100 source buffers reachable. It then runs the full
+adapter suite on a temporary copy with the proposed patch.
+
+Node CI builds Git 2.53.0 for the [request comparison](../packages/git/test/request-differences.test.ts).
+When a push names one destination twice, grove and Git 2.53 refuse every command in the batch.
+Git 2.50.1 accepted the first creation. The comparison allows that older answer only for the
+specific repeated command in the shallow-push sample on older versions of Git. A separate
+test requires grove to leave all the branches untouched whichever Git runs the suite.
+
+For changes to the crates, workspace manifests, Rust toolchain, Cargo configuration or the
+[Rust workflow](../.github/workflows/rust.yml), CI also checks formatting and both Clippy builds,
+runs the native tests, builds every format test for 32 bits and runs the Git-independent subset
+under Wasmtime. Pull requests also run all six fuzz targets for 30 seconds each. Both workflows
+can run manually, including the fuzz job in the Rust workflow.
+
+- **`pnpm verify:workspace`** runs four tests from [workspace-engine.test.ts](../packages/rivet/test/workspace-engine.test.ts) with a temporary local engine. The rewind test checks both branches before and after a rejected move. The fork test edits the same file independently on each side. The restart test checks branches, bytes and tokens on disk after the process exits. The clone test compares both histories to commits made by git and runs `git fsck --full --strict` on both clones. Warnings about a stale tip, a taken branch or a duplicate actor key come from deliberate conflict cases.
 
 - **`pnpm check`:** strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests. Requires the addon (`scripts/build-addon.sh`).
   - `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions.
   - Real git is the oracle for hostile objects, names and trees. The `git` on the path must be recent: the suite passes with git 2.47.3 (Debian trixie) and 2.50.1 (macOS), and fails with 2.39 (Debian bookworm), whose fsck lacks rules the checks follow and which cannot keep refs in a table.
+  - Two real-engine tests send `SIGKILL` inside a commit and a rewind, then reopen the same storage and check the branches and file contents. A third interrupts a streamed push, checks the quarantined chunks before and after scheduled gc, and retries with Git. Run all three with `pnpm exec tsx --test --test-name-pattern=SIGKILL packages/rivet/test/workspace-engine.test.ts`.
   - The unit tests include the addon interface suite (`test/bindings`) and `crates/format-napi/test`. The allocation count test (`crates/format-napi/test/allocations.test.ts`) skips until `scripts/build-addon.sh --counting` has built its addon.
   - `pnpm --filter grove-format-napi test` runs `test/bindings` and `crates/format-napi/test` alone.
-- **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests.
+- **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests. The 74 cases in `select-vectors.bin` have two kinds of expectations. A byte of 0 after the input identifies the 42 unchanged TypeScript recordings with exact order, plan, counts and lookups. A 1 identifies 32 cases with two sorted sets of ids from git, the pack from `git pack-objects --revs --sparse` (with `--include-tag` when requested) and `git rev-list --objects` of the haves. `walk_select_git.rs` checks both sets against git on every native run. `select_vectors.rs` checks the selection and planned ids against the pack plus three explicit ids from the old recordings that grove also sends in seeded 34 and 49.
   - `crates/format-alloc-tests` refuses allocations on request, through the one `unsafe` in grove's Rust, its `GlobalAlloc`. It is sound because every allocation it makes is the system allocator's, with the layout it was asked for, or none (a null pointer, which `alloc` may return to say it failed), and every deallocation goes back to the system allocator with the layout it was made with; the default `realloc` and `alloc_zeroed` call `alloc`, so they are refused alike. Its counts add with `wrapping_add`: an allocator must not panic, and a count that wrapped would fail its test, not the process.
 - **32 bits and the lints:**
   - `cargo fmt --check` checks formatting across all crates.
@@ -110,7 +144,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
   - `reach` drives `walk::Reach` with chosen answers or drives gc over a synthetic store, checking verdicts against a reference traversal.
   - `select` drives `walk::Select` and `walk::Plan` over synthetic stores against a reference traversal, or with chosen answers and pages to check error handling and invariants.
 - **`cargo deny check advisories`:** checks the crates in `Cargo.lock` against the RustSec advisory database (`deny.toml`). Run it when the lock file changes and before a release.
-- **`scripts/e2e.sh`:** real git and curl against a running instance, including a push stopped at a hook and a server killed during it. The recorded result is [e2e-result.txt](../e2e-result.txt).
+- **`scripts/e2e.sh`:** real git and curl against a running instance, including a push stopped at a hook and a server killed during it. The [archived run](../e2e-result.txt) covers `a9f8032` on Linux arm64 on 2026-11-18. Rerun the script to check another revision.
 - **On a server, with Podman:** set `GROVE_HOST` for SSH and run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh` (which builds the release addon in a Rust container before starting grove). Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server (`BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once).
 - **`scripts/perf.sh`:** compares an isolated instance with plain git. See [the method and rerun instructions](perf.md). Its `profile` mode stops `perf record` with an interrupt, which perf re-raises as it exits: exit 130 is a recording that finished (perf 6.1, measured), and any other failure is a failed step though the data file has bytes in it.
 - **`scripts/bench.sh`:** runs perf.sh, `scripts/sessions.sh` and the workerd-sized run against a quickstart or dev.sh grove, with one summary. See [the benchmarks](benchmarks.md).
@@ -122,8 +156,8 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 - git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading packs;
 - the checks `git fsck --strict` makes of objects and special files;
 - the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
-- the walk that finds what the refs reach (`walk::Reach`, `Scope::History`), driven by `format/reached.ts`;
-- gc's verdict on each stored object once the walk over everything is done (`walk::Reach`, `Scope::Everything`, and `Reach::mark`), driven by `format/marked.ts`;
+- the walk that finds what the refs reach (`walk::Reach`, made by `Reach::history`), driven by `format/reached.ts`;
+- gc's verdict on each stored object once the walk over everything is done (`walk::Reach`, made by `Reach::everything`, and `Reach::mark`), driven by `format/marked.ts`;
 - the check a push makes before a ref moves (`walk::Check`), driven by `format/checked.ts`;
 - which objects a fetch sends (`walk::Select`) and the plan of its pack (`walk::Plan`), driven by `format/selected.ts`.
 
@@ -147,7 +181,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 
 | Core (`Limits`) | Store |
 | --- | --- |
-| `max_pack_bytes` | `2^53 - 1` (`NO_LIMIT_BYTES`): `receive.ts` counts a push's pack against `Limits.maxPushBytes` as it arrives, and `git-http.ts` the whole body |
+| `max_pack_bytes` | `2^53 - 1` (the addon's `MAX_SIZE`): `receive.ts` counts a push's pack against `Limits.maxPushBytes` as it arrives, and grove-git's `git-http.ts` the whole body |
 | `max_object_bytes` | `PackLimits.maxObjectBytes` (`Limits.maxFileBytes`), clamped to `2^53 - 1` |
 | `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`), clamped to `2^32 - 1` |
 | `max_total_bytes` | what the request's meter (`meter.ts`) has left of `bytes`, clamped to `2^53 - 1` |
@@ -181,14 +215,14 @@ Every core error carries `blame` (`CodedError`):
 
 1. No walk and no ref read for no targets.
 2. Pages of refs (2,000 a query), until the walk reports every target reached.
-3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
+3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags` together with the nearest ancestors the parents index names (`nearestAncestors`, 32 doubling to 400 ids, their bodies kept within 1 MiB for the steps that ask them), those asked charged to `reach` in order up to the first that does not fit and those read ahead charged as they are read, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
 4. Bounded by `WALK_BYTES` (64 MiB: 2.51M ids in a line, 1.27M with 8 parents each, 1.02M refs). Past it, `walk.too_large` refuses the fetch as a `LimitError`.
 
 ### A fetch's selection and plan (`format/selected.ts`)
 
 `selected` drives `SelectWalk` and `PlanWalk` (`walk.plan(thin)` takes the finished selection):
 
-1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
+1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees` (with common commits, the client's trees and the trees to send of one depth in one step), `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
 2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack. The pack writer keeps offsets only for entries flagged as bases and only when the client accepts offset deltas.
 3. `send` wraps the stream in `closeOnStreamEnd` (`stream.ts`) so the plan is closed on completion, error, early return, or idle abort.
 4. Bounded by `SELECT_BYTES` (256 MiB). Corrupt or inconsistent stored data refuses the fetch (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`, `walk.absent`, `walk.file_and_tree`, `walk.partial`).
@@ -241,7 +275,7 @@ Build the release addon first (`scripts/build-addon.sh --release`). Historical T
 
 - `pnpm --filter grove-format-napi bench`: hashing 100,000 × 1 KiB and 1,000 × 1 MiB blobs through the addon.
 - `pnpm --filter grove-format-napi bench:ingest [repository...]`: reading a repository's whole history as one pack, as git pushes it, through `PackStream` 64 KiB at a time, under base budgets from 8 MiB to none: time, longest call, entries read back and the cache's peak, and the longest event-loop block.
-- `pnpm --filter grove-store bench:push <repository> [--past-the-meter]`: a push of a repository's history as git sends it, 64 KiB at a time through `gitHttp` (or `receive` with a meter of 8 GiB) into a `node:sqlite` file: time, the log's lines, the peak of heap, external and array buffers, and the entries read back while storing.
+- `pnpm --filter grove-git bench:push <repository> [--past-the-meter]`: a push of a repository's history as git sends it, 64 KiB at a time through `gitHttp` (or `receive` with a meter of 8 GiB) into a `node:sqlite` file: time, the log's lines, the peak of heap, external and array buffers, and the entries read back while storing.
 - `pnpm --filter grove-store bench:repack pushes|workspace|amends|branches|large <count>`: what gc's repack does to a `node:sqlite` file after that many small pushes, file-API commits, cycles of five commits pushed and the last amended and force-pushed, pushes of a branch beside main that is then deleted, or one pack of that many MiB live and one more dead: the pages in use, the packs and the bytes dead in them, a clean clone's and a cold file read's time and statements, and each gc's.
 - `pnpm --filter grove-format-napi bench:requests`: v2 fetch with 256 haves, ls-refs with 30,000 prefixes over 30,000 refs, and 100 MiB of side-band packets.
 - `pnpm --filter grove-format-napi memory:hostile`: peak resident memory of a fresh process sent `scripts/e2e.sh`'s hostile requests.

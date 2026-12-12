@@ -111,12 +111,12 @@
   <div class="grid">
     <section>
       <h2>Branches of the session</h2>
-      <p class="note" style="margin:0 0 6px">Continue from an older commit first saves the newer line as a branch, so it stays in the repository and in every clone.</p>
+      <p class="note" style="margin:0 0 6px">Continue from an older commit first saves the newer line as a branch, so it stays in the workspace and in every clone.</p>
       <table id="branches"></table>
     </section>
     <section>
-      <h2>Every repository in this session</h2>
-      <p class="note" style="margin:0 0 6px">Each is its own actor; forks not kept are still there, with their history. The session itself lives in the demo server's memory: a restart starts a new one, and these repositories stay in the engine, their clone URLs still working.</p>
+      <h2>Every workspace in this session</h2>
+      <p class="note" style="margin:0 0 6px">Each is its own actor; forks not kept are still there, with their history. The session itself lives in the demo server's memory: a restart starts a new one, and these workspaces stay in the engine, their clone URLs still working.</p>
       <table id="repos"></table>
     </section>
   </div>
@@ -214,7 +214,7 @@ function render() {
     setHtml($("forkNote"), `Forked <span class="mono">${esc(f0.from)}</span> at <span class="mono">${short(f0.at)}</span> into three actors. Each agent goes on from the same commit with its own plan; the dimmer commits below the dashed line are the history they share, with the same ids.`);
     setHtml($("forkCols"), state.forks.map((f) => `<section>
       <h2 class="mono" style="text-transform:none">${esc(f.name)}</h2>
-      <div class="meta">${f.fork.mode === "fork" ? "copy-on-write actor fork" : "full copy (past the fork depth limit)"} in ${f.fork.forkMs} ms (${f.fork.callMs} ms for the whole call)</div>
+      <div class="meta">copy-on-write actor fork in ${f.fork.ms} ms</div>
       ${copyable(`url-${f.name}`, f.cloneUrl, f.error)}
       <div class="status${f.working ? " working" : ""}${f.error ? " error" : ""}">${status(f)}</div>
       <button data-key="keep-${esc(f.name)}" data-keep="${esc(f.name)}"${busy ? " disabled" : ""}>Keep this one</button>
@@ -223,7 +223,7 @@ function render() {
   }
 
   setHtml($("branches"), state.branches.map((b) => `<tr><td class="nowrap mono">${esc(b.name)}</td><td class="mono muted">${short(b.oid)}</td></tr>`).join(""));
-  setHtml($("repos"), state.repositories.map((r) => `<tr><td class="nowrap mono">${esc(r.name)}</td><td class="nowrap muted">${r.role}</td><td class="fill">${copyable(`repo-${r.name}`, r.cloneUrl, r.error)}</td></tr>`).join(""));
+  setHtml($("repos"), state.workspaces.map((r) => `<tr><td class="nowrap mono">${esc(r.name)}</td><td class="nowrap muted">${r.role}</td><td class="fill">${copyable(`repo-${r.name}`, r.cloneUrl, r.error)}</td></tr>`).join(""));
   renderViewer();
 }
 
@@ -237,7 +237,7 @@ function renderViewer() {
 
   const inSession = selected.repo === state.session.name && state.forks.length === 0;
   const newest = state.session.commits[0]?.oid === c.oid;
-  const where = inSession ? (newest ? " · the session's newest commit" : "") : " · not the session's repository: view only";
+  const where = inSession ? (newest ? " · the session's newest commit" : "") : " · not the session's workspace: view only";
 
   $("vMeta").innerHTML = `<span class="mono">${short(c.oid)}</span> in <span class="mono">${esc(selected.repo)}</span> · ${c.files.length} files · ${c.parent ? `changes from <span class="mono">${short(c.parent)}</span>` : "the first commit"}${esc(where)}`;
   $("continueBtn").hidden = !inSession || newest;
@@ -304,7 +304,7 @@ async function act(path, session) {
   render();
 
   try {
-    const sent = `version=${state.version}&namespace=${encodeURIComponent(state.namespace)}&session=${encodeURIComponent(session)}`;
+    const sent = `version=${state.version}&run=${encodeURIComponent(state.run)}&session=${encodeURIComponent(session)}`;
 
     notice((await api("POST", `${path}&${sent}`)).message, true);
   } catch (e) {

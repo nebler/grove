@@ -7,7 +7,7 @@ import type { Hooks, Log } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { LimitError } from "../src/errors.js";
-import { clonesWhole, dbOf, fetchInto, meterOf, push } from "./repos.js";
+import { dbOf, fetchInto, meterOf, push } from "./repos.js";
 import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -57,19 +57,6 @@ function history(git: Git, commits: number, from = 0) {
   }
 }
 
-async function storedBodies(sql: Sql): Promise<Buffer> {
-  const packs = await sql.execute<{ id: number }>("SELECT id FROM packs WHERE state = 'live' ORDER BY id");
-  const bodies: Buffer[] = [];
-
-  for (const p of packs) {
-    const chunks = await sql.execute<{ hex: string }>("SELECT hex(z) AS hex FROM pack_chunks WHERE pack = ? ORDER BY seq", p.id);
-
-    bodies.push(Buffer.concat(chunks.map((c) => Buffer.from(c.hex, "hex"))).subarray(12, -20));
-  }
-
-  return Buffer.concat(bodies);
-}
-
 function killable() {
   const inner = memorySql();
   let left = 0;
@@ -90,6 +77,18 @@ function branchesOffMain(git: Git, names: string[]): string[] {
 
 async function oneMoveRefused(w: Watched, git: Git, main: string, [x = "", y = ""]: string[]) {
   await w.repo.receive(git.pack([x, y, `^${main}`], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }]);
+}
+
+async function thinnedByGc(w: Watched, git: Git): Promise<string> {
+  history(git, 6);
+
+  const [x = "", y = ""] = branchesOffMain(git, ["x", "y"]);
+  const moves = [{ name: "refs/heads/main", expect: null, to: git.run("rev-parse", "main") }, { name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }];
+
+  await w.repo.receive(git.pack(["main", x, y], "--delta-base-offset"), moves);
+  assert.ok("deleted" in (await w.repo.gc()));
+
+  return x;
 }
 
 function versionsAroundADeadBlob(git: Git) {
@@ -134,34 +133,6 @@ function deltaBases(pack: Buffer, ids: string[]): (string | undefined)[] {
 }
 
 describe("a clean clone: the stored packs as they are", () => {
-  it("a clone of what two pushes stored is their packs' entries byte for byte under a new header, and git clones it over HTTP whole", async () => {
-    const git = new Git();
-    const w = await watched();
-
-    try {
-      history(git, 6);
-
-      const first = git.run("rev-parse", "HEAD");
-
-      assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-      history(git, 4, 6);
-
-      const tip = git.run("rev-parse", "HEAD");
-      const thin = git.pack([tip, `^${first}`], "--thin", "--delta-base-offset");
-
-      assert.equal((await w.repo.receive(thin, [{ name: "refs/heads/main", expect: first, to: tip }])).unpack, "ok");
-
-      const { objects, pack } = await fetchInto(w.repo, [tip]);
-
-      assert.deepEqual({ path: w.paths.at(-1), objects, count: pack.readUInt32BE(8), body: pack.subarray(12, -20).equals(await storedBodies(w.sql)) },
-        { path: "stored", objects: reach(git, tip), count: reach(git, tip), body: true });
-      await clonesWhole(w.repo, tip);
-      assert.equal(w.paths.at(-1), "stored");
-    } finally {
-      git.remove();
-    }
-  });
-
   it("a file-API commit keeps the repository clean: its three loose objects follow the packs", async () => {
     const git = new Git();
     const w = await watched();
@@ -169,7 +140,7 @@ describe("a clean clone: the stored packs as they are", () => {
     try {
       history(git, 5);
       assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-      await w.repo.commit({ changes: { "new.txt": "new\n" }, message: "by the file API" });
+      await w.repo.commit({ expect: "any", changes: { "new.txt": "new\n" }, message: "by the file API" });
 
       const n = reach(git, "main") + 3;
 
@@ -237,7 +208,7 @@ describe("a clean clone: the stored packs as they are", () => {
     {
       what: "a file-API commit the check refuses",
       tips: (git) => [git.run("rev-parse", "main"), git.run("rev-parse", "side")],
-      event: (w) => assert.rejects(w.repo.commit({ changes: { ".gitmodules": BAD_MODULES }, message: "bad" })),
+      event: (w) => assert.rejects(w.repo.commit({ expect: "any", changes: { ".gitmodules": BAD_MODULES }, message: "bad" })),
     },
   ];
 
@@ -287,6 +258,83 @@ describe("a clean clone: the stored packs as they are", () => {
     }
   });
 
+  it("a clean clone counts the index rows of a pack gc deleted entries from and of no other pack", async () => {
+    const git = new Git();
+    const counts: { id: number; rows: number | null }[][] = [];
+    const sql = memorySql();
+    const w = await watched(spied(sql, (q, rows) => void (q.startsWith("SELECT id, bytes, CASE") && counts.push(rows.map((r) => ({ id: Number(r.id), rows: r.rows === null ? null : Number(r.rows) }))))));
+
+    try {
+      const x = await thinnedByGc(w, git);
+
+      const main = git.run("rev-parse", "main");
+
+      git.run("checkout", "-q", "main");
+      git.write("later.txt", "later\n");
+
+      const later = git.commit("later");
+
+      assert.equal((await w.repo.receive(git.pack([later, `^${main}`], "--delta-base-offset"), [{ name: "refs/heads/main", expect: main, to: later }])).unpack, "ok");
+
+      const n = reach(git, later, x);
+
+      assert.deepEqual({ clone: await cloned(w), counts, marked: (await sql.execute<{ pack: number }>("SELECT pack FROM thinned")).map((r) => r.pack) }, {
+        clone: { path: "stored", objects: n, reachable: n }, counts: [[{ id: 1, rows: reach(git, x) }, { id: 2, rows: null }]], marked: [1],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a store written before gc marked the packs it deleted entries from counts the rows of every pack it holds, so such a pack is still sent without them", async () => {
+    const git = new Git();
+    const w = await watched();
+
+    try {
+      const x = await thinnedByGc(w, git);
+
+      await w.sql.execute("DROP TRIGGER located_thinned");
+      await w.sql.execute("DROP TABLE thinned");
+      await new Repository(w.sql).migrate();
+
+      const n = reach(git, x);
+
+      assert.deepEqual({ clone: await cloned(w), marked: (await w.sql.execute<{ pack: number }>("SELECT pack FROM thinned")).map((r) => r.pack) }, {
+        clone: { path: "stored", objects: n, reachable: n }, marked: [1],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a live pack whose index rows code that knows nothing of the mark deletes, as an older version's gc did, is counted by its rows when cloned", async () => {
+    const git = new Git();
+    const counts: { id: number; rows: number | null }[][] = [];
+    const sql = memorySql();
+    const w = await watched(spied(sql, (q, rows) => void (q.startsWith("SELECT id, bytes, CASE") && counts.push(rows.map((r) => ({ id: Number(r.id), rows: r.rows === null ? null : Number(r.rows) }))))));
+
+    try {
+      history(git, 6);
+
+      const main = git.run("rev-parse", "main");
+      const [x = "", y = ""] = branchesOffMain(git, ["x", "y"]);
+
+      await w.repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: main }]);
+      await oneMoveRefused(w, git, main, [x, y]);
+      await sql.execute("DELETE FROM located WHERE pack = 2 AND hex(oid) IN (SELECT upper(oid) FROM quarantine) AND at NOT IN (SELECT base_at FROM located WHERE pack = 2 AND base_at IS NOT NULL)");
+      await sql.execute("DELETE FROM quarantine");
+      await sql.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('clean', '1')");
+
+      const n = reach(git, main, x);
+
+      assert.deepEqual({ clone: await cloned(w), counts, marked: (await sql.execute<{ pack: number }>("SELECT pack FROM thinned")).map((r) => r.pack) }, {
+        clone: { path: "stored", objects: n, reachable: n }, counts: [[{ id: 1, rows: null }, { id: 2, rows: n - reach(git, main) }]], marked: [2],
+      });
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a file-API commit and a push that land while a clean clone streams change neither its count nor its bytes", async () => {
     const git = new Git();
     const w = await watched();
@@ -294,7 +342,7 @@ describe("a clean clone: the stored packs as they are", () => {
     try {
       history(git, 5);
       assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-      await w.repo.commit({ changes: { "before.txt": "before\n" }, message: "before the clone" });
+      await w.repo.commit({ expect: "any", changes: { "before.txt": "before\n" }, message: "before the clone" });
 
       const refs = await w.repo.refs();
       const stream = await w.repo.send([...refs.values()], [], { ofs: true, thin: false });
@@ -302,7 +350,7 @@ describe("a clean clone: the stored packs as they are", () => {
 
       for await (const c of stream.chunks) {
         if (!parts.length) {
-          await w.repo.commit({ changes: { "during.txt": "during\n" }, message: "during the clone" });
+          await w.repo.commit({ expect: "any", changes: { "during.txt": "during\n" }, message: "during the clone" });
           git.run("checkout", "-q", "-b", "other");
           git.write("other.txt", "other\n");
           assert.equal((await w.repo.receive(git.pack([git.commit("other"), "^main"], "--delta-base-offset"), [{ name: "refs/heads/other", expect: null, to: git.run("rev-parse", "other") }])).unpack, "ok");

@@ -1,0 +1,758 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Grove · Pick a fork</title>
+  <meta
+    name="description"
+    content="Compare three Git workspaces forked from one Rivet actor. Pick one and clone its full history."
+  />
+  <meta property="og:image" content="https://nebler.github.io/grove/grove-header.png" />
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      color: var(--foreground);
+      font: 15px/1.45 var(--font-sans);
+    }
+    main {
+      max-width: 980px;
+      margin: auto;
+    }
+    header img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: var(--radius);
+    }
+    footer {
+      text-align: center;
+      margin-top: 24px;
+      color: var(--muted-foreground);
+      font-size: 13px;
+    }
+    footer a {
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    h1 {
+      font:
+        500 clamp(26px, 4.2vw, 42px) / 1.18 Georgia,
+        serif;
+      margin: 23px 0 6px;
+      letter-spacing: -0.035em;
+      text-wrap: balance;
+    }
+    p {
+      margin: 0;
+      color: var(--muted-foreground);
+      text-wrap: pretty;
+      font-size: 14px;
+    }
+    button,
+    a {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      background: none;
+      border: 0;
+      padding: 0;
+      text-decoration: none;
+    }
+    button:focus-visible,
+    a:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 3px;
+    }
+    svg {
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+      vertical-align: middle;
+    }
+    .choices {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin: 18px 0 13px;
+    }
+    .choices button {
+      position: relative;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      text-align: left;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 14px;
+      transition:
+        background 0.16s,
+        transform 0.16s;
+    }
+    .choices button:hover,
+    .tab:hover,
+    .plain:hover {
+      background: var(--secondary);
+    }
+    .choices button:active {
+      transform: translateY(2px);
+    }
+    .choices button[aria-pressed="true"],
+    .primary {
+      color: var(--pick);
+      background: var(--selected);
+      border-color: var(--selected);
+    }
+    .choices button > svg {
+      width: 23px;
+      height: 23px;
+    }
+    .choices strong {
+      font-size: 15px;
+      display: block;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+    .choices small {
+      display: block;
+      font: 12px/1.5 var(--font-mono);
+      opacity: 0.8;
+      margin-top: 3px;
+    }
+    .section {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .tabs,
+    .file,
+    .controls,
+    .primary,
+    .plain,
+    .group,
+    .mini {
+      display: flex;
+      align-items: center;
+    }
+    .tabs {
+      gap: 16px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab {
+      padding: 12px 0 10px;
+      border-bottom: 2px solid transparent;
+      color: var(--muted-foreground);
+      font-size: 13px;
+      font-weight: 550;
+      white-space: nowrap;
+    }
+    .tab[aria-pressed="true"] {
+      color: var(--foreground);
+      border-color: var(--foreground);
+    }
+    .mini {
+      gap: 7px;
+      font: 12px var(--font-mono);
+      color: var(--muted-foreground);
+      margin-left: auto;
+    }
+    .mini svg {
+      width: 16px;
+    }
+    #panel {
+      height: 251px;
+      overflow: auto;
+      scrollbar-width: thin;
+    }
+    .file {
+      gap: 9px;
+      font: 12px var(--font-mono);
+      width: 100%;
+      padding: 11px 15px;
+      border-bottom: 1px solid var(--border);
+      background: var(--secondary);
+      text-align: left;
+    }
+    .file svg {
+      width: 14px;
+      height: 14px;
+      transition: transform 0.15s;
+    }
+    .file[aria-expanded="true"] svg {
+      transform: rotate(90deg);
+    }
+    .file b {
+      margin-left: auto;
+      color: var(--plus);
+    }
+    .file .del {
+      color: var(--minus);
+      font-weight: bold;
+    }
+    pre,
+    code {
+      font: 12px/1.65 var(--font-mono);
+    }
+    pre {
+      margin: 0;
+    }
+    .source {
+      font: 12px/1.65 var(--font-mono);
+      overflow: auto;
+      padding: 6px 0;
+    }
+    .lines {
+      min-width: max-content;
+    }
+    .row {
+      padding: 0 15px 0 0;
+      white-space: pre;
+    }
+    .row span {
+      user-select: none;
+      display: inline-block;
+      text-align: right;
+      width: 36px;
+      margin-right: 13px;
+      opacity: 0.63;
+      font-size: 11px;
+    }
+    .row i {
+      font-style: normal;
+      display: inline-block;
+      width: 19px;
+    }
+    .add {
+      color: var(--plus);
+      background: var(--green);
+    }
+    .sub {
+      color: var(--minus);
+      background: var(--red);
+    }
+    .chunk {
+      color: var(--muted-foreground);
+      padding: 2px 12px;
+    }
+    .controls {
+      margin-top: 14px;
+      gap: 14px;
+      justify-content: space-between;
+    }
+    .primary,
+    .plain {
+      padding: 11px 15px;
+      gap: 10px;
+      border-radius: var(--radius);
+      font-weight: 600;
+      font-size: 14px;
+      justify-content: center;
+    }
+    .primary:hover {
+      filter: brightness(1.09);
+    }
+    .plain {
+      border: 1px solid var(--border);
+    }
+    .controls p {
+      font-size: 13px;
+    }
+    .hist {
+      padding: 15px 17px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      width: 100%;
+      align-items: center;
+      gap: 14px;
+      text-align: left;
+      font-size: 14px;
+    }
+    .hist:hover {
+      background: var(--secondary);
+    }
+    .hist code {
+      margin-left: auto;
+    }
+    .hist svg,
+    .hash {
+      color: var(--muted-foreground);
+    }
+    .output {
+      padding: 18px;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .output b {
+      color: var(--plus);
+      font-weight: 500;
+    }
+    .fade {
+      animation: appear 0.24s ease-out;
+    }
+    @keyframes appear {
+      from {
+        opacity: 0.42;
+        transform: translateY(3px);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .fade {
+        animation: none;
+      }
+    }
+    #picked h1:focus {
+      outline: none;
+    }
+    #picked p {
+      margin: 7px 0 16px;
+    }
+    #picked pre {
+      background: var(--secondary);
+      overflow: auto;
+      border-radius: var(--radius);
+      padding: 16px;
+      margin: 15px 0;
+    }
+    #picked pre code {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: 13px;
+      line-height: 1.9;
+    }
+    #picked .group {
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    #picked .hash {
+      margin-top: 22px;
+      display: block;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 600px) {
+      .choices {
+        gap: 6px;
+        margin: 14px 0 10px;
+      }
+      .choices button {
+        padding: 10px 6px;
+        flex-direction: column;
+        gap: 5px;
+        align-items: center;
+        text-align: center;
+      }
+      .choices button > svg {
+        height: 20px;
+      }
+      .choices strong {
+        font-size: 13px;
+      }
+      .choices small {
+        font-size: 11px;
+      }
+      .mini {
+        display: none;
+      }
+      .tabs {
+        gap: 17px;
+        padding: 0 12px;
+      }
+      .tab {
+        font-size: 12px;
+      }
+      .controls {
+        align-items: stretch;
+        flex-direction: column-reverse;
+        gap: 9px;
+      }
+      .controls p {
+        text-align: center;
+      }
+      .lines {
+        min-width: 0;
+      }
+      .row {
+        display: flex;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        padding-right: 6px;
+        line-height: 1.55;
+      }
+      .row span {
+        flex: none;
+        width: 22px;
+        margin-right: 8px;
+      }
+      .row i {
+        flex: none;
+        width: 14px;
+      }
+      .hist {
+        padding: 12px 10px;
+        gap: 7px;
+        font-size: 13px;
+      }
+      .hist svg {
+        display: none;
+      }
+      #picked .group > * {
+        width: 100%;
+      }
+      #panel {
+        height: 244px;
+      }
+    }
+    :root {
+      --plus: #246038;
+      --minus: #9a301f;
+      --green: #eff6ea;
+      --red: #f9eee8;
+      --selected: #1c4334;
+      --pick: #fff9ed;
+    }
+    :root {
+      --foreground: #192f26;
+      --muted-foreground: #62695f;
+      --secondary: #f3f1e8;
+      --border: #dadbd0;
+      --font-sans: "Avenir Next", "Segoe UI", sans-serif;
+      --font-mono: "SFMono-Regular", Menlo, Consolas, monospace;
+      --radius: 9px;
+    }
+    body {
+      background: #fcfbf6;
+      padding: clamp(14px, 3vw, 40px);
+    }
+    .section {
+      background: #fffefa;
+    }
+    #panel {
+      height: 276px;
+    }
+  </style>
+  <main>
+    <header><img src="grove-header.png" alt="Grove — Git workspaces on Rivet" width="2200" height="532" /></header>
+    <section id="compare">
+      <h1>Which fork would you keep?</h1>
+      <p>Three scripted agents built on the same word counter. Pick a fork to clone with Git.</p>
+      <div class="choices" id="choices"></div>
+      <div class="section">
+        <div id="tabs" class="tabs"></div>
+        <div id="panel" tabindex="0" aria-label="Fork details"></div>
+      </div>
+      <div class="controls">
+        <p id="stat" aria-live="polite"></p>
+        <button class="primary" id="keep"></button>
+      </div>
+    </section>
+    <section id="picked" hidden aria-live="polite"></section>
+    <footer>
+      Recorded on a local Rivet engine.
+      <a href="https://github.com/nebler/grove/tree/main/demo/workspace">Run the live demo locally</a> ·
+      <a href="https://github.com/nebler/grove">Grove on GitHub</a>
+    </footer>
+  </main>
+  <script>
+    const data = {
+      tests: {
+        base: "b40b18936b60c9f3ddc9e745ef61ad28a8939b5e",
+        ms: 457,
+        result:
+          "TAP version 13\n# Subtest: the most frequent word comes first\nok 1 - the most frequent word comes first\n  ---\n  duration_ms: 1.379583\n  type: 'test'\n  ...\n# Subtest: words are lower case and drop punctuation\nok 2 - words are lower case and drop punctuation\n  ---\n  duration_ms: 1.251\n  type: 'test'\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 69.063458\n",
+        all: 'diff --git a/package.json b/package.json\nindex 7b363b2..80f3c7f 100644\n--- a/package.json\n+++ b/package.json\n@@ -3,4 +3,5 @@\n   "version": "0.1.0",\n   "type": "module",\n-  "main": "src/index.js"\n+  "main": "src/index.js",\n+  "scripts": { "test": "node --test" }\n }\ndiff --git a/test/count.test.js b/test/count.test.js\nnew file mode 100644\nindex 0000000..07ed171\n--- /dev/null\n+++ b/test/count.test.js\n@@ -0,0 +1,7 @@\n+import assert from "node:assert/strict";\n+import { test } from "node:test";\n+import { count, top } from "../src/index.js";\n+\n+test("the most frequent word comes first", () => {\n+  assert.deepEqual(top(count("the cat and the hat"), 1), [["the", 2]]);\n+});\ndiff --git a/test/words.test.js b/test/words.test.js\nnew file mode 100644\nindex 0000000..d6598a9\n--- /dev/null\n+++ b/test/words.test.js\n@@ -0,0 +1,7 @@\n+import assert from "node:assert/strict";\n+import { test } from "node:test";\n+import { words } from "../src/words.js";\n+\n+test("words are lower case and drop punctuation", () => {\n+  assert.deepEqual(words("The cat, the HAT."), ["the", "cat", "the", "hat"]);\n+});\n',
+        commits: [
+          {
+            id: "b617c2a1a1ca92c6c2279339e91857b97ab10a36",
+            title: "Add a test script to package.json",
+            patch:
+              'diff --git a/package.json b/package.json\nindex 7b363b2..80f3c7f 100644\n--- a/package.json\n+++ b/package.json\n@@ -3,4 +3,5 @@\n   "version": "0.1.0",\n   "type": "module",\n-  "main": "src/index.js"\n+  "main": "src/index.js",\n+  "scripts": { "test": "node --test" }\n }\n',
+          },
+          {
+            id: "8d25bf32c5004cdec7f5b8c8e631ec494c9c12b9",
+            title: "Test counting and ranking",
+            patch:
+              'diff --git a/test/count.test.js b/test/count.test.js\nnew file mode 100644\nindex 0000000..07ed171\n--- /dev/null\n+++ b/test/count.test.js\n@@ -0,0 +1,7 @@\n+import assert from "node:assert/strict";\n+import { test } from "node:test";\n+import { count, top } from "../src/index.js";\n+\n+test("the most frequent word comes first", () => {\n+  assert.deepEqual(top(count("the cat and the hat"), 1), [["the", 2]]);\n+});\n',
+          },
+          {
+            id: "c066ddef6b1a66b542256157669a04a9569b44d7",
+            title: "Test splitting words",
+            patch:
+              'diff --git a/test/words.test.js b/test/words.test.js\nnew file mode 100644\nindex 0000000..d6598a9\n--- /dev/null\n+++ b/test/words.test.js\n@@ -0,0 +1,7 @@\n+import assert from "node:assert/strict";\n+import { test } from "node:test";\n+import { words } from "../src/words.js";\n+\n+test("words are lower case and drop punctuation", () => {\n+  assert.deepEqual(words("The cat, the HAT."), ["the", "cat", "the", "hat"]);\n+});\n',
+          },
+        ],
+      },
+      cli: {
+        base: "b40b18936b60c9f3ddc9e745ef61ad28a8939b5e",
+        ms: 469,
+        result: "2\tone\n1\tfork\n1\ttwo\n1\tforks\n1\ttree\n",
+        all: 'diff --git a/README.md b/README.md\nindex 0d2caf3..86bab87 100644\n--- a/README.md\n+++ b/README.md\n@@ -8,2 +8,8 @@ import { count, top } from "wordfreq";\n top(count("the cat and the hat"), 1); // [["the", 2]]\n ```\n+\n+From a shell, the ten most frequent words of a file, or of standard input:\n+\n+```sh\n+node bin/wordfreq.js book.txt\n+```\ndiff --git a/bin/wordfreq.js b/bin/wordfreq.js\nnew file mode 100644\nindex 0000000..2b223f2\n--- /dev/null\n+++ b/bin/wordfreq.js\n@@ -0,0 +1,7 @@\n+#!/usr/bin/env node\n+import { readFileSync } from "node:fs";\n+import { count, top } from "../src/index.js";\n+\n+const text = readFileSync(process.argv[2] ?? 0, "utf8");\n+\n+for (const [word, n] of top(count(text), 10)) console.log(`${n}\\t${word}`);\n',
+        commits: [
+          {
+            id: "d6e0e9e15f3d3e4dee143b35be5440ec146a36ff",
+            title: "Document the command",
+            patch:
+              'diff --git a/README.md b/README.md\nindex 0d2caf3..86bab87 100644\n--- a/README.md\n+++ b/README.md\n@@ -8,2 +8,8 @@ import { count, top } from "wordfreq";\n top(count("the cat and the hat"), 1); // [["the", 2]]\n ```\n+\n+From a shell, the ten most frequent words of a file, or of standard input:\n+\n+```sh\n+node bin/wordfreq.js book.txt\n+```\n',
+          },
+          {
+            id: "7b9fb6b1e234aa5fb2018ede473393e5c84413bb",
+            title: "Read standard input when no file is given",
+            patch:
+              'diff --git a/bin/wordfreq.js b/bin/wordfreq.js\nindex 05f3414..2b223f2 100644\n--- a/bin/wordfreq.js\n+++ b/bin/wordfreq.js\n@@ -3,5 +3,5 @@ import { readFileSync } from "node:fs";\n import { count, top } from "../src/index.js";\n \n-const text = readFileSync(process.argv[2], "utf8");\n+const text = readFileSync(process.argv[2] ?? 0, "utf8");\n \n for (const [word, n] of top(count(text), 10)) console.log(`${n}\\t${word}`);\n',
+          },
+          {
+            id: "cdb731220489871d5b6b296490137549f16f632d",
+            title: "Add a wordfreq command",
+            patch:
+              'diff --git a/bin/wordfreq.js b/bin/wordfreq.js\nnew file mode 100644\nindex 0000000..05f3414\n--- /dev/null\n+++ b/bin/wordfreq.js\n@@ -0,0 +1,7 @@\n+#!/usr/bin/env node\n+import { readFileSync } from "node:fs";\n+import { count, top } from "../src/index.js";\n+\n+const text = readFileSync(process.argv[2], "utf8");\n+\n+for (const [word, n] of top(count(text), 10)) console.log(`${n}\\t${word}`);\n',
+          },
+        ],
+      },
+      speed: {
+        base: "b40b18936b60c9f3ddc9e745ef61ad28a8939b5e",
+        ms: 461,
+        result: "138 ms for a million words\n",
+        all: 'diff --git a/bench/count.js b/bench/count.js\nnew file mode 100644\nindex 0000000..0615da9\n--- /dev/null\n+++ b/bench/count.js\n@@ -0,0 +1,7 @@\n+import { count } from "../src/index.js";\n+\n+const text = "the cat and the hat ".repeat(200_000);\n+const start = performance.now();\n+\n+count(text);\n+console.log(`${Math.round(performance.now() - start)} ms for a million words`);\ndiff --git a/src/count.js b/src/count.js\nindex 87e2eb6..29107e3 100644\n--- a/src/count.js\n+++ b/src/count.js\n@@ -2,8 +2,8 @@ import { words } from "./words.js";\n \n export function count(text) {\n-  const counts = {};\n+  const counts = new Map();\n \n-  for (const w of words(text)) counts[w] = (counts[w] ?? 0) + 1;\n+  for (const w of words(text)) counts.set(w, (counts.get(w) ?? 0) + 1);\n \n-  return counts;\n+  return Object.fromEntries(counts);\n }\ndiff --git a/src/top.js b/src/top.js\nindex f71119a..7dec773 100644\n--- a/src/top.js\n+++ b/src/top.js\n@@ -1,3 +1,14 @@\n export function top(counts, n) {\n-  return Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, n);\n+  const best = [];\n+\n+  for (const entry of Object.entries(counts)) {\n+    if (best.length \u003c n || entry[1] > best[best.length - 1][1]) {\n+      best.push(entry);\n+      best.sort((a, b) => b[1] - a[1]);\n+\n+      if (best.length > n) best.pop();\n+    }\n+  }\n+\n+  return best;\n }\n',
+        commits: [
+          {
+            id: "804a124f00021756d1493db97ce3423b6d471d66",
+            title: "Add a benchmark",
+            patch:
+              'diff --git a/bench/count.js b/bench/count.js\nnew file mode 100644\nindex 0000000..0615da9\n--- /dev/null\n+++ b/bench/count.js\n@@ -0,0 +1,7 @@\n+import { count } from "../src/index.js";\n+\n+const text = "the cat and the hat ".repeat(200_000);\n+const start = performance.now();\n+\n+count(text);\n+console.log(`${Math.round(performance.now() - start)} ms for a million words`);\n',
+          },
+          {
+            id: "a6141e189a10bf4d2e063598d067fb087f3c6a56",
+            title: "Keep only the n largest while ranking",
+            patch:
+              "diff --git a/src/top.js b/src/top.js\nindex f71119a..7dec773 100644\n--- a/src/top.js\n+++ b/src/top.js\n@@ -1,3 +1,14 @@\n export function top(counts, n) {\n-  return Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, n);\n+  const best = [];\n+\n+  for (const entry of Object.entries(counts)) {\n+    if (best.length \u003c n || entry[1] > best[best.length - 1][1]) {\n+      best.push(entry);\n+      best.sort((a, b) => b[1] - a[1]);\n+\n+      if (best.length > n) best.pop();\n+    }\n+  }\n+\n+  return best;\n }\n",
+          },
+          {
+            id: "53bf953d22d660293a628970e47d618cc86e209b",
+            title: "Count with a Map",
+            patch:
+              'diff --git a/src/count.js b/src/count.js\nindex 87e2eb6..29107e3 100644\n--- a/src/count.js\n+++ b/src/count.js\n@@ -2,8 +2,8 @@ import { words } from "./words.js";\n \n export function count(text) {\n-  const counts = {};\n+  const counts = new Map();\n \n-  for (const w of words(text)) counts[w] = (counts[w] ?? 0) + 1;\n+  for (const w of words(text)) counts.set(w, (counts.get(w) ?? 0) + 1);\n \n-  return counts;\n+  return Object.fromEntries(counts);\n }\n',
+          },
+        ],
+      },
+    };
+    const paths = {
+      cli: '<path d="m4 5 7 7-7 7M13 19h8"/>',
+      tests: '<path d="M8 3h8m-6 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8"/>',
+      speed: '<path d="M3 18a10 10 0 1 1 18 0M12 14l5-6"/><circle cx="12" cy="14" r="1.5"/>',
+      next: '<path d="M4 12h16m-6-6 6 6-6 6"/>',
+      down: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
+      back: '<path d="M20 12H4m6-6-6 6 6 6"/>',
+      arrow: '<path d="m9 6 6 6-6 6"/>',
+      commit: '<circle cx="12" cy="12" r="5"/><path d="M2 12h5m10 0h5"/>',
+    };
+    const icon = (k) => '<svg aria-hidden="true" viewBox="0 0 24 24">' + paths[k] + "</svg>";
+    const $ = (id) => document.getElementById(id);
+    const labels = { cli: "Add a CLI", tests: "Write tests", speed: "Optimize" };
+    const run = {
+      cli: 'echo "one fork, two forks, one tree" | node bin/wordfreq.js',
+      speed: "node bench/count.js",
+      tests: "node --test",
+    };
+    let shown = false;
+    let key = "cli",
+      tab = 0,
+      one = -1;
+    const esc = (s) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const hash = (c) => c.id.slice(0, 7);
+    function diff(patch) {
+      const pieces = patch
+        .split(/^diff --git /m)
+        .filter(Boolean)
+        .map((part) => {
+          const name = part.split(" b/")[1].split("\n")[0];
+          let after = 0,
+            before = 0,
+            adds = 0,
+            dels = 0;
+          const rows = part
+            .trimEnd()
+            .split("\n")
+            .slice(1)
+            .map((l) => {
+              if (l.startsWith("@@")) {
+                const m = l.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
+                before = +m[1];
+                after = +m[2];
+                return "";
+              }
+              if (!after && !before) return "";
+              const ch = l[0],
+                cls = ch === "+" ? "add" : ch === "-" ? "sub" : "";
+              if (cls === "add") adds++;
+              if (cls === "sub") dels++;
+              const line = ch === "-" ? before : after;
+              if (ch !== "+") before++;
+              if (ch !== "-") after++;
+              return (
+                '<div class="row ' + cls + '"><span>' + line + "</span><i>" + ch + "</i>" + esc(l.slice(1)) + "</div>"
+              );
+            })
+            .join("");
+          return { name, adds, dels, rows };
+        });
+      pieces.sort((a, b) => Number(/^(?:bin|src|test)\//.test(b.name)) - Number(/^(?:bin|src|test)\//.test(a.name)));
+      return pieces
+        .map(
+          (v, j) =>
+            '<button class="file" aria-expanded="' +
+            !j +
+            '">' +
+            icon("arrow") +
+            esc(v.name) +
+            "<b>+" +
+            v.adds +
+            "</b>" +
+            (v.dels ? '<span class="del">−' + v.dels + "</span>" : "") +
+            '</button><div class="source" ' +
+            (j ? "hidden" : "") +
+            '><div class="lines">' +
+            v.rows +
+            "</div></div>",
+        )
+        .join("");
+    }
+    function show() {
+      const d = data[key];
+      $("choices").innerHTML = Object.keys(labels)
+        .map(
+          (k) =>
+            '<button aria-pressed="' +
+            (k === key) +
+            '" data-k="' +
+            k +
+            '">' +
+            icon(k) +
+            "<span><strong>" +
+            labels[k] +
+            "</strong><small>" +
+            data[k].ms +
+            " ms fork</small></span></button>",
+        )
+        .join("");
+      $("tabs").innerHTML =
+        ["Changes", "Commits", "Run output"]
+          .map((l, i) => '<button class="tab" data-t="' + i + '" aria-pressed="' + (tab === i) + '">' + l + "</button>")
+          .join("") +
+        '<span class="mini">' +
+        icon("commit") +
+        hash(d.commits[0]) +
+        "</span>";
+      const panel = $("panel");
+      let html = "";
+      if (tab === 0) html = diff(d.all);
+      if (tab === 1)
+        html =
+          one === -1
+            ? d.commits
+                .map(
+                  (v, i) =>
+                    '<button class="hist" data-i="' +
+                    i +
+                    '">' +
+                    icon("commit") +
+                    esc(v.title) +
+                    "<code>" +
+                    hash(v) +
+                    "</code>" +
+                    icon("arrow") +
+                    "</button>",
+                )
+                .join("") +
+              '<p class="output">Forked from <code>' +
+              d.base.slice(0, 7) +
+              "</code> after six shared commits.</p>"
+            : '<button class="hist" data-i="-1">' +
+              icon("back") +
+              esc(d.commits[one].title) +
+              "</button>" +
+              diff(d.commits[one].patch);
+      if (tab === 2)
+        html =
+          '<pre class="output"><b>$ ' + esc(run[key]) + "</b>\n" + esc(d.result.replaceAll("\t", "   ")) + "</pre>";
+      panel.innerHTML = '<div class="' + (shown ? "fade" : "") + '">' + html + "</div>";
+      shown = true;
+      panel.scrollTop = 0;
+      $("stat").textContent = "wordfreq  /  6 shared commits  +  3 new";
+      $("keep").innerHTML =
+        "Keep " + { cli: "the CLI", tests: "the tests", speed: "the optimization" }[key] + " " + icon("next");
+    }
+    function pick() {
+      const d = data[key],
+        bundle = "wordfreq-" + key + ".bundle";
+      $("compare").hidden = true;
+      const el = $("picked");
+      el.hidden = false;
+      el.innerHTML =
+        '<h1 tabindex="-1">' +
+        { cli: "The CLI is yours.", tests: "The tests are yours.", speed: "You chose the optimization." }[key] +
+        '</h1><p>This Git bundle contains all nine commits. Download it, then run these commands from the download folder.</p><div class="group"><a class="primary" download="' +
+        bundle +
+        '" href="' +
+        bundle +
+        '">' +
+        icon("down") +
+        " Download " +
+        bundle +
+        '</a><button class="plain" id="again">' +
+        icon("back") +
+        " Compare forks</button></div><pre><code>git clone " +
+        bundle +
+        " wordfreq-" +
+        key +
+        "\ncd wordfreq-" +
+        key +
+        "\ngit fsck --full --strict\n" +
+        esc(run[key]) +
+        "</code></pre><p>Verified with Git at <code>" +
+        hash(d.commits[0]) +
+        "</code>. Your choice only changes this replay.</p>";
+      el.querySelector("h1").focus({ preventScroll: true });
+    }
+    document.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      if (b.id === "keep") return pick();
+      if (b.id === "again") {
+        $("compare").hidden = false;
+        $("picked").hidden = true;
+        $("keep").focus({ preventScroll: true });
+        return;
+      }
+      if (b.classList.contains("file")) {
+        let p = b.nextElementSibling;
+        p.hidden = !p.hidden;
+        b.setAttribute("aria-expanded", !p.hidden);
+        return;
+      }
+      if (b.dataset.k) {
+        key = b.dataset.k;
+        one = -1;
+      }
+      if (b.dataset.t) {
+        tab = +b.dataset.t;
+        one = -1;
+      }
+      if (b.dataset.i) one = +b.dataset.i;
+      const ref = b.dataset.k ? '[data-k="' + key + '"]' : b.dataset.t ? '[data-t="' + tab + '"]' : "#panel";
+      show();
+      document.querySelector(ref).focus({ preventScroll: true });
+    });
+    show();
+  </script>
+</html>

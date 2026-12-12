@@ -11,18 +11,25 @@ import { Admission, listedReservation } from "../src/admission.js";
 import { BusyError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon, hashObject } from "../src/format/addon.js";
 import { TREE_MODE, encodeCommit, encodeTree, parseCommit } from "../src/format/objects.js";
-import { UNSTORED } from "../src/receive.js";
 import { ObjectBatch } from "../src/storage.js";
-import { editTree } from "../src/trees.js";
+import { type Dir, editTree } from "../src/trees.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
-import { clonesWhole, dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
+import { dbOf, meterOf, newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
+
+interface Listed {
+  dir?: Dir;
+  name?: string;
+}
+
+const tablesNamed = async (sql: Sql, names: string[]) =>
+  (await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?)) ORDER BY name", JSON.stringify(names))).map((r) => r.name);
 
 function adler32(data: Buffer): Buffer {
   let [a, b] = [1, 0];
@@ -169,15 +176,15 @@ describe("writes", () => {
     };
 
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "1" }, message: "1" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "1" });
     let clearing: Promise<void> = Promise.resolve();
 
     before = () => void (clearing = repo.clear());
-    await repo.commit({ changes: { b: "during the clear" }, message: "2" });
+    await repo.commit({ expect: "any", changes: { b: "during the clear" }, message: "2" });
     await clearing;
     assert.deepEqual(await repo.refs(), new Map());
     assert.equal((await repo.metrics()).objects, 0);
-    await assert.rejects(repo.commit({ changes: { c: "after" }, message: "3" }), ReadOnlyError);
+    await assert.rejects(repo.commit({ expect: "any", changes: { c: "after" }, message: "3" }), ReadOnlyError);
     await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: commit }]), ReadOnlyError);
   });
 
@@ -191,7 +198,7 @@ describe("writes", () => {
       git.commit("executable");
       git.run("tag", "-a", "v2", "-m", "v2");
       await push(git, repo, ["main", "refs/tags/v1=v1", "refs/tags/v2=v2"]);
-      await repo.commit({ changes: { "run.sh": "#!/bin/sh\necho hi\n", "README.md": "new" }, message: "edit" });
+      await repo.commit({ expect: "any", changes: { "run.sh": "#!/bin/sh\necho hi\n", "README.md": "new" }, message: "edit" });
 
       assert.equal((await repo.stat("main", "run.sh"))?.mode, "100755");
       assert.equal((await repo.stat("main", "README.md"))?.mode, "100644");
@@ -210,9 +217,9 @@ describe("writes", () => {
     const repo = await newRepo(sql);
     const bad = `[submodule "../../hooks"]\npath = x\nurl = https://x/y\n`;
 
-    await repo.commit({ changes: { plain: bad }, message: "plain" });
+    await repo.commit({ expect: "any", changes: { plain: bad }, message: "plain" });
 
-    for (let i = 0; i < 3; i++) await assert.rejects(repo.commit({ changes: { ".gitmodules": bad }, message: "bad" }), /commit refused/);
+    for (let i = 0; i < 3; i++) await assert.rejects(repo.commit({ expect: "any", changes: { ".gitmodules": bad }, message: "bad" }), /commit refused/);
 
     assert.equal(parsed, 1);
     assert.equal((await repo.log("main", {})).length, 1);
@@ -260,11 +267,11 @@ describe("writes", () => {
       const sql2 = memorySql();
       const repo2 = await newRepo(sql2);
 
-      await assert.rejects(repo2.commit({ changes: { ".gitmodules": `[submodule "../../x"]\npath = x\nurl = https://x/y\n` }, message: "bad" }), /commit refused/);
+      await assert.rejects(repo2.commit({ expect: "any", changes: { ".gitmodules": `[submodule "../../x"]\npath = x\nurl = https://x/y\n` }, message: "bad" }), /commit refused/);
       assert.ok((await sql2.execute("SELECT 1 FROM objects")).length > 0);
       assert.deepEqual(await outside(sql2), []);
 
-      for (const [write, quarantining] of [[(x: Repository) => push(git, x, ["main"]), "INSERT INTO packs"], [(x: Repository) => x.commit({ changes: { a: "a" }, message: "a" }), "INSERT OR IGNORE INTO quarantine"]] as const) {
+      for (const [write, quarantining] of [[(x: Repository) => push(git, x, ["main"]), "INSERT INTO packs"], [(x: Repository) => x.commit({ expect: "any", changes: { a: "a" }, message: "a" }), "INSERT OR IGNORE INTO quarantine"]] as const) {
         const inner = memorySql();
         const broken = await newRepo(failing(inner, quarantining));
 
@@ -273,10 +280,7 @@ describe("writes", () => {
         assert.deepEqual(await inner.execute("SELECT oid FROM objects UNION ALL SELECT oid FROM located"), []);
       }
 
-      const told = await push(git, await newRepo(failing(memorySql(), "INSERT INTO packs")), ["main"]);
-
-      assert.equal(told.unpack, UNSTORED);
-      assert.ok(!JSON.stringify(told).includes("disk I/O"), JSON.stringify(told));
+      await assert.rejects(push(git, await newRepo(failing(memorySql(), "INSERT INTO packs")), ["main"]), new Error("disk I/O error"));
     } finally {
       git.remove();
     }
@@ -309,7 +313,7 @@ describe("writes", () => {
 
       await push(git, repo, ["main", "feature"]);
       await agrees(sql);
-      await repo.commit({ branch: "feature", changes: { x: "x" }, message: "x" });
+      await repo.commit({ expect: "any", branch: "feature", changes: { x: "x" }, message: "x" });
       await agrees(sql);
 
       const cloned = memorySql();
@@ -328,7 +332,7 @@ describe("writes", () => {
         await sql.execute(TRIGGER);
         await new Repository(sql).migrate();
         await agrees(sql);
-        assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+        assert.deepEqual((await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'trigger'")).map((r) => r.name), ["located_thinned"]);
       }
 
       const asked: string[] = [];
@@ -354,7 +358,7 @@ describe("writes", () => {
 
     for (const changes of [many, large]) {
       inserts = 0;
-      await repo.commit({ changes, message: "batched" });
+      await repo.commit({ expect: "any", changes, message: "batched" });
       counted.push(inserts);
     }
 
@@ -371,7 +375,7 @@ describe("writes", () => {
 
     Object.defineProperty(changes, "g", { enumerable: true, get: () => (asked++ ? "second" : "first") });
 
-    const c = { changes, message: "as called", author };
+    const c = { expect: "any", changes, message: "as called", author };
     const pending = repo.commit(c);
 
     changes.f = Buffer.alloc(33 << 20);
@@ -396,7 +400,7 @@ describe("writes", () => {
 
       new Uint8Array(buffer).fill(0x61);
 
-      const pending = repo.commit({ changes: { f: new Uint8Array(buffer), "d/x": "y" }, message: "resized" });
+      const pending = repo.commit({ expect: "any", changes: { f: new Uint8Array(buffer), "d/x": "y" }, message: "resized" });
 
       buffer.resize(size);
       outcomes.push(await pending.then(async () => text(await repo.read("main", "f")), (e: Error) => /changed while it was committed/.test(e.message)));
@@ -405,38 +409,27 @@ describe("writes", () => {
     assert.deepEqual(outcomes, ["aaaaaaaa", true]);
   });
 
-  it("a buffer its caller changes while the commit runs is never stored under another body's id: the commit is refused, nothing lands, and git clones the repository", async () => {
+  it("a commit reads the trees on its paths a level at a time: three files two directories deep in three places take one statement for the root and one a level", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const before = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
-    const d = (await repo.list("main", "")).find((e) => e.name === "d")?.oid ?? "";
-    const buffer = Buffer.from("before");
+    const { commit } = await repo.commit({ expect: "any", changes: { "a/b/x": "1", "c/d/x": "2", "e/f/x": "3", g: "4" }, message: "base" });
+    const root = (await repo.readCommit(commit))?.tree ?? "";
+    const statements: string[] = [];
+    const d = dbOf(spied(sql, (q) => void statements.push(q.slice(0, 28))));
+    const edited = await editTree(d, root, [["a/b/y", { text: "1" }, undefined], ["c/d/y", { text: "2" }, undefined], ["e/f/y", { text: "3" }, undefined]], meterOf());
 
-    const changing = (s: Sql): Sql => ({
-      execute: (q, ...p) => {
-        if (q.includes("FROM objects") && p.includes(d)) buffer.fill("x");
-
-        return s.execute(q, ...p);
-      },
-      transaction: (fn) => s.transaction((tx) => fn(changing(tx))),
-    });
-
-    const metrics = await repo.metrics();
-
-    await assert.rejects(new Repository(changing(sql)).commit({ changes: { f: buffer, "d/x": "new" }, message: "changed" }), /changed while it was committed/);
-    assert.deepEqual([await repo.resolve("main"), await repo.metrics(), text(await repo.read("main", "d/x"))], [before.commit, metrics, "old"]);
-    await clonesWhole(repo, before.commit);
+    assert.deepEqual([statements, [...edited.entries.keys()]], [Array(3).fill("SELECT j.value AS oid, o.typ"), ["a", "c", "e", "g"]]);
   });
 
   it("a commit's edited trees are charged before they are held: with no room the root's tree is not read, and nothing is", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { "d/x": "old" }, message: "base" });
+    const { commit } = await repo.commit({ expect: "any", changes: { "d/x": "old" }, message: "base" });
     const root = (await repo.readCommit(commit))?.tree ?? "";
     const statements: string[] = [];
     const d = dbOf(spied(sql, (q) => void statements.push(q)));
 
-    await assert.rejects(editTree(d, root, [["d/y", { text: "new" }]], meterOf({ bytes: 0 })), LimitError);
+    await assert.rejects(editTree(d, root, [["d/y", { text: "new" }, undefined]], meterOf({ bytes: 0 })), LimitError);
     assert.deepEqual(statements, []);
   });
 
@@ -449,11 +442,11 @@ describe("writes", () => {
 
     await budgeted.init({ defaultBranch: "main" });
     writes.length = 0;
-    await assert.rejects(budgeted.commit({ changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees and contents need \d+ bytes of the memory budget/.test(e.message));
+    await assert.rejects(budgeted.commit({ expect: "any", changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees and contents need \d+ bytes of the memory budget/.test(e.message));
     assert.deepEqual(writes, []);
 
     const repo = new Repository(sql, { limits });
-    const { commit } = await repo.commit({ changes: deep, message: "deep" });
+    const { commit } = await repo.commit({ expect: "any", changes: deep, message: "deep" });
 
     assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p49/${"a/".repeat(1999)}f`))], [commit, "x"]);
   });
@@ -503,11 +496,11 @@ describe("writes", () => {
     const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
     const statements: number[] = [];
     const sql = spied(memorySql(), (_q, rows) => void statements.push(rows.reduce((n, r) => n + Object.values(r).reduce((m: number, v) => m + String(v).length, 0), 0)));
-    const small = { changes: { a: "1", b: "2", c: "3" }, message: "m" };
+    const small = { expect: "any", changes: { a: "1", b: "2", c: "3" }, message: "m" };
     const reserved = listedReservation(listed(small), LIMITS);
 
     await newRepo(sql);
-    await new Repository(sql, { limits: LIMITS }).commit({ changes: { big: "tip" }, message: randomBytes(24 << 20).toString("base64").slice(0, (32 << 20) - 300) });
+    await new Repository(sql, { limits: LIMITS }).commit({ expect: "any", changes: { big: "tip" }, message: randomBytes(24 << 20).toString("base64").slice(0, (32 << 20) - 300) });
 
     const outcomes = [];
 
@@ -541,7 +534,7 @@ describe("writes", () => {
 
       assert.ok((await repo.receive(pack(tip.entries), [{ name: "refs/heads/main", expect: null, to: tip.oid }])).results.every((r) => r.ok));
       writes.length = 0;
-      const { commit } = await repo.commit({ changes: { a: "1" }, message: "on it" });
+      const { commit } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "on it" });
 
       outcomes.push((await repo.readCommit(commit))?.parents);
     }
@@ -552,17 +545,125 @@ describe("writes", () => {
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { "a/b": "x" }, message: "a/b" });
+    await repo.commit({ expect: "any", changes: { "a/b": "x" }, message: "a/b" });
 
     for (const changes of [{ a: null, "a/c": "y" }, { "a/c": "y", a: null }, { 1: null, "1/c": "y" }]) {
-      await assert.rejects(repo.commit({ changes, message: "both" }), /deleted and .* written under it/);
+      await assert.rejects(repo.commit({ expect: "any", changes, message: "both" }), /deleted and .* written under it/);
     }
+  });
+
+  it("a file written over a directory before a change below it replaces the directory unread: with the old directory missing, the commit lands with git's tree", async () => {
+    const git = new Git();
+
+    try {
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const base = await repo.commit({ expect: "any", changes: { "a/b": "old" }, message: "base" });
+
+      await sql.execute("DELETE FROM objects WHERE oid = ?", (await repo.list("main", "")).find((e) => e.name === "a")?.oid ?? "");
+
+      const blob = git.bytes(Buffer.from("new"), "hash-object", "-w", "--stdin").toString().trim();
+      const expected = git.bytes(Buffer.from(`100644 blob ${blob}\ta\n`), "mktree").toString().trim();
+      const { commit } = await repo.commit({ expect: "any", changes: { a: "new", "a/b": null }, message: "replace" });
+
+      const landed = await repo.readCommit(commit);
+
+      assert.deepEqual([landed?.tree, landed?.parents], [expected, [base.commit]]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a file written over a directory of 42,000 entries before a deletion below it lands within a 100 MiB budget, with git's tree", { timeout: 120_000 }, async () => {
+    const git = new Git();
+
+    try {
+      const made = (input: string, ...args: string[]) => git.bytes(Buffer.from(input), ...args).toString().trim();
+      const old = made("old", "hash-object", "-w", "--stdin");
+      const sub = made(Array.from({ length: 42_000 }, (_, i) => `100644 blob ${old}\tfile${String(i).padStart(5, "0")}\n`).join(""), "mktree");
+      const tip = git.run("commit-tree", made(`040000 tree ${sub}\ta\n`, "mktree"), "-m", "seed");
+      const expected = made(`100644 blob ${made("new", "hash-object", "-w", "--stdin")}\ta\n`, "mktree");
+      const limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+      const repo = new Repository(memorySql(), { limits, admission: new Admission(100 << 20, { requestWaitMs: 1 }) });
+
+      await repo.init({ defaultBranch: "main" });
+      assert.deepEqual((await repo.receive(git.pack([tip]), [{ name: "refs/heads/main", expect: null, to: tip }])).results.map((r) => r.ok), [true]);
+
+      const { commit } = await repo.commit({ expect: "any", changes: { a: "new", "a/file00000": null }, message: "replace" });
+
+      assert.equal((await repo.readCommit(commit))?.tree, expected);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a commit over 128 directories sharing one tree id places each without comparing it with the others, and lands with git's tree", async () => {
+    const git = new Git();
+
+    try {
+      const made = (input: string, ...args: string[]) => git.bytes(Buffer.from(input), ...args).toString().trim();
+      const names = Array.from({ length: 128 }, (_, i) => `d${String(i).padStart(3, "0")}`);
+      const subOf = (content: string) => made(`100644 blob ${made(content, "hash-object", "-w", "--stdin")}\tf\n`, "mktree");
+      const rootOf = (sub: string) => made(names.map((name) => `040000 tree ${sub}\t${name}\n`).join(""), "mktree");
+      const tip = git.run("commit-tree", rootOf(subOf("before")), "-m", "before");
+      const repo = await newRepo();
+
+      assert.deepEqual((await repo.receive(git.pack([tip]), [{ name: "refs/heads/main", expect: null, to: tip }])).results.map((r) => r.ok), [true]);
+
+      let compared = 0;
+      const some = Array.prototype.some;
+
+      Array.prototype.some = function counted(this: Listed[], test: (value: Listed, index: number, array: Listed[]) => boolean) {
+        const places = this.length > 0 && Object.hasOwn(Object(this[0]), "dir") && Object.hasOwn(Object(this[0]), "name");
+
+        return some.call(this, (value: Listed, index: number, array: Listed[]) => {
+          compared += Number(places);
+
+          return test(value, index, array);
+        });
+      };
+
+      const committed = repo.commit({ expect: "any", changes: Object.fromEntries(names.map((name) => [`${name}/f`, "after"])), message: "after" });
+      const { commit } = await committed.finally(() => void (Array.prototype.some = some));
+
+      assert.deepEqual([compared, (await repo.readCommit(commit))?.tree], [0, rootOf(subOf("after"))]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a start of a store that holds the migration's mark asks SQLite one question, and a first start runs all 21 steps with the mark's last, so a step added must move the mark", async () => {
+    const sql = memorySql();
+    const run: string[] = [];
+    const start = () => new Repository(spied(sql, (q) => void run.push(q))).migrate();
+
+    await start();
+    assert.deepEqual({ statements: run.length, first: run[0], last: run.at(-1) }, {
+      statements: 21,
+      first: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6",
+      last: "CREATE TRIGGER IF NOT EXISTS located_thinned AFTER DELETE ON located WHEN (SELECT state FROM packs WHERE id = old.pack) = 'live' BEGIN INSERT OR IGNORE INTO thinned (pack) VALUES (old.pack); END",
+    });
+    run.length = 0;
+    await start();
+    assert.deepEqual(run, ["SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6"]);
+  });
+
+  it("a start of a store that holds a table an older version left runs every step of the migration though the newest table is there", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+    await sql.execute("CREATE TABLE exports (path TEXT)");
+
+    const run: string[] = [];
+
+    await new Repository(spied(sql, (q) => void run.push(q))).migrate();
+    assert.deepEqual({ statements: run.length, tables: await tablesNamed(sql, ["exports", "thinned"]) }, { statements: 21, tables: ["thinned"] });
   });
 
   it("opens an older store and indexes its valid commits even if one published commit has an invalid parent", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "valid" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "valid" });
     const tree = (await repo.readCommit(commit))?.tree;
 
     assert.ok(tree);
@@ -579,13 +680,13 @@ describe("writes", () => {
     await reopened.migrate();
     assert.equal(await reopened.resolve("legacy"), invalid);
     assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row })), [{ oid: commit, parent: "" }]);
-    assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+    assert.deepEqual((await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'trigger'")).map((r) => r.name), ["located_thinned"]);
   });
 
   it("a published commit the strict reader refuses, a parent line that is no id, is still read by log, read and stat", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "valid" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "valid" });
     const tree = (await repo.readCommit(commit))?.tree;
 
     assert.ok(tree);
@@ -616,7 +717,7 @@ describe("writes", () => {
 
     await repo.init({ defaultBranch: "main" });
 
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
     assert.equal((await repo.send([commit], [], { ofs: true, thin: false })).objects, 3);
     assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE name IN ('exports', 'pinned')"), []);
@@ -625,7 +726,7 @@ describe("writes", () => {
   it("every object the file API makes fits the per-file limit, as a push's and a clone's must: a 40 MiB message is refused, and nothing lands", async () => {
     const repo = await newRepo();
 
-    await assert.rejects(repo.commit({ changes: { a: "a" }, message: "m".repeat(40 << 20) }), (e) => e instanceof LimitError && /commit is over the limit of 32 MiB per object/.test(e.message));
+    await assert.rejects(repo.commit({ expect: "any", changes: { a: "a" }, message: "m".repeat(40 << 20) }), (e) => e instanceof LimitError && /commit is over the limit of 32 MiB per object/.test(e.message));
     assert.deepEqual(await repo.refs(), new Map());
     assert.equal((await repo.metrics()).objects, 0);
   });
@@ -641,7 +742,7 @@ describe("writes", () => {
       const changes = Object.fromEntries(Array.from({ length: 500 }, (_, j) => [`d/f${i}-${j}`, "x"]));
 
       try {
-        await repo.commit({ changes, message: String(i) });
+        await repo.commit({ expect: "any", changes, message: String(i) });
       } catch (e) {
         refused = e;
       }

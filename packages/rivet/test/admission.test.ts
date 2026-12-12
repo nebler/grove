@@ -6,9 +6,10 @@ import { fileURLToPath } from "node:url";
 import { LIMITS, toArtifactsError } from "grove-artifacts";
 import { Admission, BusyError, Repository, type Row, type Sql, type SqlValue, minBudget, worstCase } from "grove-store";
 import { RivetError } from "rivetkit";
-import { ConfigError, DEFAULT_REQUEST_MEMORY_MIB, createAdmission, requestMemoryBytes } from "../src/admission.js";
+import { DEFAULT_REQUEST_MEMORY_MIB, createAdmission, requestMemoryBytes } from "../src/admission.js";
 import { rivetHost, sealRepo } from "../src/namespace.js";
-import { createRegistry, limitsFrom, testLimitsLine } from "../src/registry.js";
+import { ConfigError, limitsFrom, testLimitsLine } from "../src/limits.js";
+import { createRegistry } from "../src/registry.js";
 import { type RepoCtx, type RepoRequestClient, repoRequestHandler } from "../src/repo.js";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -67,6 +68,7 @@ function makeRepoCtx(id: string, sql: Sql): RepoCtx {
       list: () => Promise.resolve([]),
     },
     broadcast: () => {},
+    waitUntil: () => {},
   };
 }
 
@@ -79,7 +81,6 @@ function makeClient(fetchRepo: (key: string[], path: string, init?: RequestInit)
     },
     namespace: {
       get: () => ({
-        checkToken: () => Promise.resolve(null),
         pushed: () => Promise.resolve(),
       }),
     },
@@ -90,7 +91,7 @@ async function seedRepo(sql: Sql, content: string): Promise<string> {
   const repo = new Repository(sql, { limits: LIMITS });
 
   await repo.init({ defaultBranch: "main" });
-  const { commit } = await repo.commit({ changes: { "file.txt": content }, message: "seed" });
+  const { commit } = await repo.commit({ expect: "any", changes: { "file.txt": content }, message: "seed" });
 
   return commit;
 }
@@ -107,12 +108,11 @@ it("a Git push keeps its error when scheduling collection also fails", async (t)
   const failure = new Error("could not read repository settings");
 
   const request = new Request("http://localhost/git-receive-pack", {
-    method: "POST", headers: { "x-grove-authorization": "Bearer token" },
+    method: "POST", headers: { "x-grove-access": "write" },
   });
 
   const client = makeClient(() => Promise.reject(new Error("unexpected clone")));
 
-  client.namespace.get = () => ({ checkToken: async () => ({ read: true, write: true }), pushed: async () => {} });
   ctx.vars.repo = repo;
   ctx.schedule.after = async () => { throw new Error("scheduler unavailable"); };
 
@@ -122,12 +122,58 @@ it("a Git push keeps its error when scheduling collection also fails", async (t)
   await assert.rejects(handle(ctx, request, client), failure);
 });
 
+it("a Git push is answered before the namespace has recorded when it happened, and the actor is kept awake until it has", async () => {
+  const sql = memorySql();
+  const ctx = makeRepoCtx("repo", sql);
+  const tip = await seedRepo(sql, "seed");
+  const recorded = Promise.withResolvers<void>();
+  const kept: Promise<unknown>[] = [];
+  const client = makeClient(() => Promise.reject(new Error("unexpected clone")));
+  const command = `${"0".repeat(40)} ${tip} refs/heads/other\0report-status\n`;
+
+  client.namespace.get = () => ({ pushed: () => recorded.promise });
+  ctx.waitUntil = (promise) => void kept.push(promise);
+
+  const response = await repoRequestHandler(new Admission(2 ** 30))(ctx, new Request("http://localhost/git-receive-pack", {
+    method: "POST", headers: { "x-grove-access": "write" }, body: `${(command.length + 4).toString(16).padStart(4, "0")}${command}0000`,
+  }), client);
+
+  const pending = await Promise.race([...kept.map((k) => k.then(() => "recorded")), Promise.resolve("not yet recorded")]);
+
+  recorded.resolve();
+
+  assert.deepEqual(
+    [await response.text(), kept.length, pending, await kept[0]?.then(() => "recorded")],
+    ["000eunpack ok\n0018ok refs/heads/other\n0000", 1, "not yet recorded", "recorded"],
+  );
+});
+
+it("a git request has the access its x-grove-access header names: none without one or with an unknown one, no push with read", async () => {
+  const sql = memorySql();
+  const handle = repoRequestHandler(new Admission(2 ** 30));
+  const client = makeClient(() => Promise.reject(new Error("unexpected clone")));
+
+  await seedRepo(sql, "seed");
+
+  const statusOf = async (service: string, headers: Record<string, string>) =>
+    (await handle(makeRepoCtx("repo", sql), new Request(`http://localhost/info/refs?service=${service}`, { headers }), client)).status;
+
+  assert.deepEqual([
+    await statusOf("git-upload-pack", {}),
+    await statusOf("git-upload-pack", { "x-grove-authorization": "Bearer token" }),
+    await statusOf("git-upload-pack", { "x-grove-access": "all" }),
+    await statusOf("git-upload-pack", { "x-grove-access": "read" }),
+    await statusOf("git-receive-pack", { "x-grove-access": "read" }),
+    await statusOf("git-receive-pack", { "x-grove-access": "write" }),
+  ], [401, 401, 401, 200, 403, 200]);
+});
+
 describe("rivet process admission", () => {
   it("parses GROVE_REQUEST_MEMORY_MIB with a default for an 8 GB host and refuses values below the largest request", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);
 
     assert.equal(DEFAULT_REQUEST_MEMORY_MIB, 3072);
-    assert.equal(minMiB, 888);
+    assert.equal(minMiB, 824);
     assert.equal(requestMemoryBytes(undefined), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes("   "), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes(String(minMiB)), minMiB * 2 ** 20);
@@ -139,6 +185,14 @@ describe("rivet process admission", () => {
 
     assert.equal(createAdmission("2048").budget, 2048 * 2 ** 20);
     assert.ok(createRegistry("2048"));
+  });
+
+  it("holds the app actor's limits too: with the repo actor's limits lowered until its minimum is 754 MiB, a budget under the app actor's 758 MiB is refused", () => {
+    const lowered = limitsFrom({ GROVE_TEST_MAX_PUSH_BYTES: "1", GROVE_TEST_MAX_OBJECTS: "1" });
+
+    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 754);
+    assert.throws(() => requestMemoryBytes("757", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 758 MiB (clone plus incoming bundle), got "757"'));
+    assert.equal(requestMemoryBytes("758", lowered), 758 * 2 ** 20);
   });
 
   it("does not fail on import with a bad setting, and fails server start with one clear line", () => {
@@ -443,11 +497,11 @@ describe("test-only limits read at start", () => {
     }
   });
 
-  it("reserve what Cloudflare's limits reserve unless set, and more for workerd's: a push 293,061,248 bytes or 320,261,248", () => {
+  it("reserve what Cloudflare's limits reserve unless set, and more for workerd's: a push 225,952,384 bytes or 253,152,384", () => {
     const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
 
-    assert.deepEqual(reserved({}), [293_061_248, 360_170_112, 645_382_784]);
-    assert.deepEqual(reserved(RAISED), [320_261_248, 588_696_704, 873_909_376]);
+    assert.deepEqual(reserved({}), [225_952_384, 293_061_248, 578_273_920]);
+    assert.deepEqual(reserved(RAISED), [253_152_384, 521_587_840, 806_800_512]);
   });
 
   it("reach the repository a request opens", async () => {
@@ -457,10 +511,9 @@ describe("test-only limits read at start", () => {
     const limits = limitsFrom(RAISED);
 
     await seedRepo(sql, "seed");
-    client.namespace.get = () => ({ checkToken: async () => ({ read: true, write: false }), pushed: async () => {} });
 
     const response = await repoRequestHandler(new Admission(2 ** 32), limits)(ctx, new Request("http://localhost/info/refs?service=git-upload-pack", {
-      headers: { "x-grove-authorization": "Bearer token" },
+      headers: { "x-grove-access": "read" },
     }), client);
 
     assert.equal(response.status, 200);

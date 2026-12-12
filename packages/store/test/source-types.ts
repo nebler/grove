@@ -20,7 +20,7 @@ export function optionsOf(text: string): ts.CompilerOptions {
 
 const OPTIONS = optionsOf(ts.sys.readFile(join(ROOT, "tsconfig.json")) ?? "");
 
-let baseline: Compiled | undefined;
+const baselines = new Map<string, Compiled>();
 
 export interface Planted {
   path: string;
@@ -31,6 +31,8 @@ export interface Compiled {
   checker: ts.TypeChecker;
   growing: ts.Type;
   files: { path: string; file: ts.SourceFile }[];
+  src: string;
+  gate: ts.SourceFile | undefined;
 }
 
 const GUARDS = {
@@ -49,13 +51,15 @@ function growingOf(program: ts.Program): ts.Type {
   return checker.getDeclaredTypeOfSymbol(growing);
 }
 
-const sources = () => readdirSync(SRC, { withFileTypes: true, recursive: true }).flatMap((e) => (e.isFile() && e.name.endsWith(".ts") ? [join(e.parentPath, e.name)] : []));
+const sources = (src: string) => readdirSync(src, { withFileTypes: true, recursive: true }).flatMap((e) => (e.isFile() && e.name.endsWith(".ts") ? [join(e.parentPath, e.name)] : []));
 
-export function compiled(planted: Planted[] = []): Compiled {
+export function compiled(planted: Planted[] = [], src = SRC): Compiled {
+  const baseline = baselines.get(src);
+
   if (!planted.length && baseline) return baseline;
 
   const host = ts.createCompilerHost(OPTIONS);
-  const extra = new Map([...planted.map((p): [string, string] => [join(SRC, p.path), p.text]), [GUARDS.path, GUARDS.text]]);
+  const extra = new Map([...planted.map((p): [string, string] => [join(src, p.path), p.text]), [GUARDS.path, GUARDS.text]]);
   const [getSourceFile, fileExists, readFile] = [host.getSourceFile.bind(host), host.fileExists.bind(host), host.readFile.bind(host)];
 
   host.getSourceFile = (name, language, ...rest) => {
@@ -67,16 +71,16 @@ export function compiled(planted: Planted[] = []): Compiled {
   host.fileExists = (name) => extra.has(name) || fileExists(name);
   host.readFile = (name) => extra.get(name) ?? readFile(name);
 
-  const program = ts.createProgram([...sources(), ...extra.keys()], OPTIONS, host);
+  const program = ts.createProgram([...sources(src), ...extra.keys()], OPTIONS, host);
   const diagnostics = ts.getPreEmitDiagnostics(program);
 
   if (diagnostics.length) throw new Error(`the store's source does not compile, so no guard can read its types:\n${ts.formatDiagnostics(diagnostics, FORMAT)}`);
 
-  const files = program.getSourceFiles().flatMap((file) => (file.fileName.startsWith(SRC) ? [{ path: relative(SRC, file.fileName), file }] : []));
+  const files = program.getSourceFiles().flatMap((file) => (file.fileName.startsWith(src) ? [{ path: relative(src, file.fileName), file }] : []));
 
-  const out = { checker: program.getTypeChecker(), growing: growingOf(program), files };
+  const out = { checker: program.getTypeChecker(), growing: growingOf(program), files, src, gate: program.getSourceFile(join(SRC, "sql.ts")) };
 
-  if (!planted.length) baseline = out;
+  if (!planted.length) baselines.set(src, out);
 
   return out;
 }

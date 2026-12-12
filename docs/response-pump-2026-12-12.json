@@ -1,0 +1,48 @@
+{
+  "grove": "a83f33d30db9f63e910f37f44d23b4a2c9cc9dd1",
+  "workerd": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+  "startedUtc": "2026-12-11T23:01:31Z",
+  "host": {
+    "os": "Linux 7.0.0-43-generic aarch64",
+    "cpu": "Neoverse-N1",
+    "vcpus": 4,
+    "memoryBytes": 8095600640
+  },
+  "node": "v24.22.0",
+  "git": "2.53.0",
+  "pnpm": "10.33.0",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "rivetkit": "3.1.1",
+  "profile": "release",
+  "sha256": {
+    "repros/11-native-http-clones.mjs": "5678b3b033e5463c5581f6f22d02f9af095b36a664e7a618bc2a9d58ecd5c55b",
+    "repros/11-native-http-clones.sh": "806558e0c16f135c0d0c8b52c25e4261fa5bf5eed8ac57eb7663c6a53fa83a35",
+    "crates/format-napi/grove-format.node": "229883cf202f7d4ede42f6550b37ac9293490b12352c1a2d51690d3f19bea646"
+  },
+  "rounds": 5,
+  "clonesPerRun": 4,
+  "sampleIntervalMs": 25,
+  "memoryUnit": "bytes",
+  "runs": [
+    {"mode": "stock-raw", "ms": 16889, "base": {"rss": 191746048, "arrayBuffers": 1331864, "heapUsed": 41410312}, "peak": {"rss": 606830592, "arrayBuffers": 327072267, "heapUsed": 52919360}, "calls": 12},
+    {"mode": "patch-raw", "ms": 16215, "base": {"rss": 195424256, "arrayBuffers": 1331864, "heapUsed": 41403208}, "peak": {"rss": 346386432, "arrayBuffers": 77358098, "heapUsed": 64974880}, "calls": 12},
+    {"mode": "stock-reuse", "ms": 16004, "base": {"rss": 197857280, "arrayBuffers": 1331864, "heapUsed": 41450360}, "peak": {"rss": 350539776, "arrayBuffers": 83651867, "heapUsed": 59778032}, "calls": 12},
+    {"mode": "patch-reuse", "ms": 15845, "base": {"rss": 197468160, "arrayBuffers": 1333184, "heapUsed": 41420160}, "peak": {"rss": 348053504, "arrayBuffers": 83257536, "heapUsed": 59875064}, "calls": 12},
+    {"mode": "patch-reuse", "ms": 16095, "base": {"rss": 197132288, "arrayBuffers": 1333184, "heapUsed": 41438048}, "peak": {"rss": 348729344, "arrayBuffers": 70018964, "heapUsed": 60219480}, "calls": 12},
+    {"mode": "stock-reuse", "ms": 16059, "base": {"rss": 194121728, "arrayBuffers": 1331864, "heapUsed": 41428792}, "peak": {"rss": 349392896, "arrayBuffers": 82341233, "heapUsed": 61948176}, "calls": 12},
+    {"mode": "patch-raw", "ms": 15702, "base": {"rss": 195256320, "arrayBuffers": 1331864, "heapUsed": 41384704}, "peak": {"rss": 339398656, "arrayBuffers": 77622609, "heapUsed": 63215144}, "calls": 12},
+    {"mode": "stock-raw", "ms": 16344, "base": {"rss": 194711552, "arrayBuffers": 1331864, "heapUsed": 41410376}, "peak": {"rss": 612839424, "arrayBuffers": 328252399, "heapUsed": 51675136}, "calls": 12},
+    {"mode": "stock-raw", "ms": 16395, "base": {"rss": 194793472, "arrayBuffers": 1331864, "heapUsed": 41412512}, "peak": {"rss": 598740992, "arrayBuffers": 324695806, "heapUsed": 51872216}, "calls": 12},
+    {"mode": "patch-raw", "ms": 15789, "base": {"rss": 197926912, "arrayBuffers": 1333040, "heapUsed": 41426760}, "peak": {"rss": 348012544, "arrayBuffers": 82668662, "heapUsed": 63561864}, "calls": 12},
+    {"mode": "stock-reuse", "ms": 15875, "base": {"rss": 196771840, "arrayBuffers": 1331864, "heapUsed": 41431736}, "peak": {"rss": 345423872, "arrayBuffers": 77949654, "heapUsed": 59974344}, "calls": 12},
+    {"mode": "patch-reuse", "ms": 15686, "base": {"rss": 196366336, "arrayBuffers": 1333185, "heapUsed": 41421304}, "peak": {"rss": 346345472, "arrayBuffers": 81813565, "heapUsed": 62372552}, "calls": 12},
+    {"mode": "patch-reuse", "ms": 16126, "base": {"rss": 195641344, "arrayBuffers": 1331864, "heapUsed": 41424232}, "peak": {"rss": 344694784, "arrayBuffers": 76442076, "heapUsed": 60031640}, "calls": 12},
+    {"mode": "stock-reuse", "ms": 15911, "base": {"rss": 196943872, "arrayBuffers": 1331864, "heapUsed": 41409216}, "peak": {"rss": 368349184, "arrayBuffers": 89026358, "heapUsed": 62122936}, "calls": 12},
+    {"mode": "patch-raw", "ms": 16042, "base": {"rss": 194056192, "arrayBuffers": 1331864, "heapUsed": 41385768}, "peak": {"rss": 351698944, "arrayBuffers": 74998829, "heapUsed": 63434768}, "calls": 12},
+    {"mode": "stock-raw", "ms": 16340, "base": {"rss": 194813952, "arrayBuffers": 1331864, "heapUsed": 41407064}, "peak": {"rss": 600059904, "arrayBuffers": 324975270, "heapUsed": 51880728}, "calls": 12},
+    {"mode": "stock-raw", "ms": 16222, "base": {"rss": 195461120, "arrayBuffers": 1331864, "heapUsed": 41408376}, "peak": {"rss": 609644544, "arrayBuffers": 320911055, "heapUsed": 54186312}, "calls": 12},
+    {"mode": "patch-raw", "ms": 15838, "base": {"rss": 195739648, "arrayBuffers": 1331864, "heapUsed": 41399344}, "peak": {"rss": 348315648, "arrayBuffers": 68184634, "heapUsed": 63618328}, "calls": 12},
+    {"mode": "stock-reuse", "ms": 16182, "base": {"rss": 197607424, "arrayBuffers": 1331864, "heapUsed": 41427592}, "peak": {"rss": 345698304, "arrayBuffers": 87977070, "heapUsed": 61939248}, "calls": 12},
+    {"mode": "patch-reuse", "ms": 15992, "base": {"rss": 196173824, "arrayBuffers": 1331864, "heapUsed": 41418792}, "peak": {"rss": 359874560, "arrayBuffers": 77619969, "heapUsed": 63289328}, "calls": 12}
+  ]
+}

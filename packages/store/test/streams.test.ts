@@ -16,7 +16,7 @@ async function filled(sql: Sql, streamIdleMs: number, log: Log = silent, path: P
 
   await repo.init({ defaultBranch: "main" });
 
-  for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
+  for (let i = 0; i < 5; i++) await repo.commit({ expect: "any", changes: { [`f${i}`]: String(i) }, message: String(i) });
 
   if (path === "walk") await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 

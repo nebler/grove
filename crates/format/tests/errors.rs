@@ -419,6 +419,7 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             kind: ObjectType::Tree,
         },
         WalkError::RootOpen,
+        WalkError::LateOffer,
         WalkError::NoRoot,
         WalkError::Unsettled,
         WalkError::Unchecked {
@@ -447,6 +448,7 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             WalkError::NotEverything => "walk.not_everything",
             WalkError::Unfollowed { .. } => "walk.unfollowed",
             WalkError::RootOpen => "walk.root_open",
+            WalkError::LateOffer => "walk.late_offer",
             WalkError::NoRoot => "walk.no_root",
             WalkError::Unsettled => "walk.unsettled",
             WalkError::Unchecked { .. } => "walk.unchecked",
@@ -813,6 +815,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "walk.unfinished",
         "walk.not_everything",
         "walk.root_open",
+        "walk.late_offer",
         "walk.no_root",
         "walk.unsettled",
         "walk.unchecked",

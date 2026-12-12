@@ -1,25 +1,67 @@
-import { ConflictError, ReadOnlyError } from "grove-store";
-import { toArtifactsError } from "grove-artifacts";
-import { UserError } from "rivetkit";
+import { BusyError, ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError } from "grove-store";
+import { RivetError, UserError } from "rivetkit";
 
-function userError(e: Error): UserError {
-  if (e instanceof UserError) return e;
+const STORE_ERRORS = { busy: BusyError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
 
-  if (e instanceof ConflictError) return new UserError(e.message, { code: "conflict", metadata: { current: e.current } });
+type StoreCode = keyof typeof STORE_ERRORS;
 
-  if (e instanceof ReadOnlyError) return new UserError(e.message, { code: "read_only" });
+const isStoreCode = (code: string): code is StoreCode => Object.hasOwn(STORE_ERRORS, code);
 
-  const a = toArtifactsError(e);
+const storeCodeOf = (e: Error): StoreCode | null => Object.keys(STORE_ERRORS).filter(isStoreCode).find((code) => e instanceof STORE_ERRORS[code]) ?? null;
 
-  if (a.code === "INTERNAL_ERROR") console.error("action failed", e);
-
-  return new UserError(a.message, { code: a.code, metadata: { code: a.numericCode } });
+interface ConflictMetadata {
+  ref: string;
+  expected: string | null;
+  current: string | null;
 }
 
-export async function action<T>(fn: () => Promise<T>): Promise<T> {
+export function userErrorOf(e: Error): Error {
+  if (e instanceof UserError) return e;
+
+  if (e instanceof ConflictError) {
+    const metadata: ConflictMetadata = { ref: e.ref, expected: e.expected, current: e.current };
+
+    return new UserError(e.message, { code: "conflict", metadata });
+  }
+
+  const code = storeCodeOf(e);
+
+  return code === null ? e : new UserError(e.message, { code });
+}
+
+export async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
-    throw userError(e instanceof Error ? e : new Error(String(e)));
+    throw userErrorOf(e instanceof Error ? e : new Error(String(e)));
   }
 }
+
+export interface StoreErrorFields {
+  code: string;
+  message: string;
+  metadata?: unknown;
+}
+
+export function storeErrorOf({ code, message, metadata }: StoreErrorFields): Error | null {
+  if (code === "conflict") {
+    // SAFETY: userErrorOf, which every actor sends a conflict through, gives its metadata this shape.
+    const meta = metadata as ConflictMetadata;
+
+    return new ConflictError(meta.ref, meta.expected, meta.current);
+  }
+
+  return isStoreCode(code) ? new STORE_ERRORS[code](message) : null;
+}
+
+export async function unwrapStoreError<T>(pendingAction: Promise<T>): Promise<T> {
+  try {
+    return await pendingAction;
+  } catch (e) {
+    if (!RivetError.isRivetError(e) || e.group !== "user") throw e;
+
+    throw storeErrorOf(e) ?? e;
+  }
+}
+
+export const isActorNotFound = (e: Error) => RivetError.isRivetError(e) && e.group === "actor" && e.code === "not_found";

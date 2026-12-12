@@ -66,6 +66,7 @@ pub enum WalkError {
     NotEverything,
     Unfollowed { id: ObjectId, kind: ObjectType },
     RootOpen,
+    LateOffer,
     NoRoot,
     Unsettled,
     Unchecked { id: ObjectId, error: FsckError },
@@ -92,6 +93,7 @@ impl WalkError {
             Self::NotEverything => "walk.not_everything",
             Self::Unfollowed { .. } => "walk.unfollowed",
             Self::RootOpen => "walk.root_open",
+            Self::LateOffer => "walk.late_offer",
             Self::NoRoot => "walk.no_root",
             Self::Unsettled => "walk.unsettled",
             Self::Unchecked { .. } => "walk.unchecked",
@@ -126,6 +128,7 @@ impl fmt::Display for WalkError {
                 kind.name()
             ),
             Self::RootOpen => write!(f, "a root handed in before the last was settled"),
+            Self::LateOffer => write!(f, "an object offered after the check was given a root"),
             Self::NoRoot => write!(f, "the check was stepped with no root to walk"),
             Self::Unsettled => write!(
                 f,
@@ -157,6 +160,7 @@ impl std::error::Error for WalkError {
             | Self::NotEverything
             | Self::Unfollowed { .. }
             | Self::RootOpen
+            | Self::LateOffer
             | Self::NoRoot
             | Self::Unsettled
             | Self::Cycle { .. }
@@ -188,6 +192,7 @@ impl crate::CodedError for WalkError {
             | Self::NotEverything
             | Self::Unfollowed { .. }
             | Self::RootOpen
+            | Self::LateOffer
             | Self::NoRoot
             | Self::Unsettled
             | Self::Cycle { .. }
@@ -218,6 +223,7 @@ impl crate::CodedError for WalkError {
             | Self::Unfinished
             | Self::NotEverything
             | Self::RootOpen
+            | Self::LateOffer
             | Self::NoRoot
             | Self::Unsettled
             | Self::UnaskedPage

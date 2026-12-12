@@ -5,7 +5,7 @@ use super::errors::{
 use super::finish::Finish;
 use super::head::{self, Form, LONGEST};
 use super::inflate::{Inflating, Sink, Taken};
-use super::rebuild::Rebuild;
+use super::rebuild::{Needs, Rebuild};
 use super::{HEADER, TRAILER};
 use crate::delta;
 use crate::object::{ObjectId, ObjectType, hash, object_digest};
@@ -13,8 +13,6 @@ use crate::zlib::ZlibError;
 use flate2::{Crc, Decompress};
 use sha1::{Digest, Sha1};
 use std::ops::Range;
-
-pub const BASE_BYTES: usize = 16 << 20;
 
 pub(super) const READ_BYTES: usize = 256 << 10;
 
@@ -126,9 +124,17 @@ enum State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Base {
-    Whole,
     Entry(u32),
     Id(ObjectId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stored {
+    Whole(ObjectType),
+    Delta {
+        base: Base,
+        resolved: Option<ObjectType>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,8 +144,27 @@ pub(super) struct Entry {
     pub(super) end: usize,
     pub(super) size: usize,
     pub(super) crc: u32,
-    pub(super) base: Base,
-    pub(super) kind: Option<ObjectType>,
+    pub(super) stored: Stored,
+}
+
+impl Entry {
+    pub(super) fn kind(&self) -> Option<ObjectType> {
+        match self.stored {
+            Stored::Whole(kind) => Some(kind),
+            Stored::Delta { resolved, .. } => resolved,
+        }
+    }
+
+    pub(super) fn rebase(&mut self, on: u32) -> Result<(), ReadError> {
+        match &mut self.stored {
+            Stored::Delta { base, .. } => {
+                *base = Base::Entry(on);
+
+                Ok(())
+            }
+            Stored::Whole(_) => Err(ReadError::Invariant("a whole entry given a base")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,10 +173,10 @@ pub(super) struct Named {
     pub(super) entry: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Asked {
-    Read { at: usize, len: usize },
-    Base(ObjectId),
+    ReadBack { work: Rebuild, len: usize },
+    RebuildBase { work: Rebuild, id: ObjectId },
+    FinishBase(ObjectId),
 }
 
 enum Part {
@@ -347,6 +372,12 @@ impl Open {
             .checked_add(self.cache.bytes())?
             .checked_add(part)?
             .checked_add(self.work.as_ref().map_or(Some(0), Rebuild::bytes)?)?
+            .checked_add(match &self.asked {
+                Some(Asked::ReadBack { work, .. } | Asked::RebuildBase { work, .. }) => {
+                    work.bytes()?
+                }
+                Some(Asked::FinishBase(_)) | None => 0,
+            })?
             .checked_add(self.finish.as_ref().map_or(Some(0), Finish::bytes)?)?
             .checked_add(self.held.as_ref().map_or(Some(0), Ingested::bytes)?)
     }
@@ -642,16 +673,22 @@ impl Open {
 
         self.charge(size, At::Entry(at))?;
 
-        let (base, kind) = match head.form {
-            Form::Whole(kind) => (Base::Whole, Some(kind)),
-            Form::Ofs(offset) => (Base::Entry(self.entry_at(offset, at)?), None),
-            Form::Ref(id) => (Base::Id(id), None),
+        let stored = match head.form {
+            Form::Whole(kind) => Stored::Whole(kind),
+            Form::Ofs(offset) => Stored::Delta {
+                base: Base::Entry(self.entry_at(offset, at)?),
+                resolved: None,
+            },
+            Form::Ref(id) => Stored::Delta {
+                base: Base::Id(id),
+                resolved: None,
+            },
         };
-        let sink = match kind {
-            Some(ObjectType::Blob) if !self.cache.keeps(size) => {
+        let sink = match stored {
+            Stored::Whole(ObjectType::Blob) if !self.cache.keeps(size) => {
                 Sink::Hash(object_digest(ObjectType::Blob, size))
             }
-            Some(_) | None => Sink::Keep(Vec::new()),
+            Stored::Whole(_) | Stored::Delta { .. } => Sink::Keep(Vec::new()),
         };
         let index = u32::try_from(self.entries.len())
             .map_err(|_| ReadError::Invariant("more entries than the count"))?;
@@ -668,8 +705,7 @@ impl Open {
             end: self.fed,
             size,
             crc: 0,
-            base,
-            kind,
+            stored,
         });
         self.part = Part::Payload {
             entry: index,
@@ -753,11 +789,8 @@ impl Open {
     ) -> Result<Option<Next>, IngestError> {
         let e = self.entry(index)?;
 
-        match (e.base, sink) {
-            (Base::Whole, sink) => {
-                let kind = e
-                    .kind
-                    .ok_or(ReadError::Invariant("a whole entry of no type"))?;
+        match (e.stored, sink) {
+            (Stored::Whole(kind), sink) => {
                 let (id, data) = match sink {
                     Sink::Keep(data) => (hash(kind, &data), Some(data)),
                     Sink::Hash(sha) => (ObjectId(sha.finalize().into()), None),
@@ -767,7 +800,13 @@ impl Open {
 
                 Ok(None)
             }
-            (Base::Entry(base), Sink::Keep(delta)) if self.entry(base)?.kind.is_some() => {
+            (
+                Stored::Delta {
+                    base: Base::Entry(base),
+                    ..
+                },
+                Sink::Keep(delta),
+            ) if self.entry(base)?.kind().is_some() => {
                 let result = self.within_result_limit(e.at, &delta)?;
 
                 match self.cache.get(Key::Entry(base))? {
@@ -787,13 +826,13 @@ impl Open {
                     }
                 }
             }
-            (Base::Entry(_) | Base::Id(_), Sink::Keep(delta)) => {
+            (Stored::Delta { .. }, Sink::Keep(delta)) => {
                 self.result_size(e.at, &delta)?;
                 self.defer(index)?;
 
                 Ok(None)
             }
-            (Base::Entry(_) | Base::Id(_), Sink::Hash(_)) => {
+            (Stored::Delta { .. }, Sink::Hash(_)) => {
                 Err(ReadError::Invariant("a delta hashed as it inflated").into())
             }
         }
@@ -841,14 +880,27 @@ impl Open {
     ) -> Result<(), IngestError> {
         let e = self.entry(index)?;
         let size = data.as_ref().map_or(e.size, Vec::len);
-        let base = match e.base {
-            Base::Whole => None,
-            Base::Entry(base) => Some(DeltaBase::At(self.entry(base)?.at)),
-            Base::Id(base) if base == id => return Err(IngestError::Duplicate(id)),
-            Base::Id(base) => Some(DeltaBase::Id(base)),
+        let base = match e.stored {
+            Stored::Whole(_) => None,
+            Stored::Delta {
+                base: Base::Entry(base),
+                ..
+            } => Some(DeltaBase::At(self.entry(base)?.at)),
+            Stored::Delta {
+                base: Base::Id(base),
+                ..
+            } if base == id => return Err(IngestError::Duplicate(id)),
+            Stored::Delta {
+                base: Base::Id(base),
+                ..
+            } => Some(DeltaBase::Id(base)),
         };
 
-        self.entry_mut(index)?.kind = Some(kind);
+        match &mut self.entry_mut(index)?.stored {
+            Stored::Whole(_) => {}
+            Stored::Delta { resolved, .. } => *resolved = Some(kind),
+        }
+
         self.ids
             .try_reserve(1)
             .map_err(|_| IngestError::OutOfMemory {
@@ -984,14 +1036,15 @@ impl Open {
         };
 
         match work.step(self)? {
-            Some(asked) => {
-                self.asked = Some(asked);
-                self.work = Some(work);
+            Some(Needs::Read { at, len }) => {
+                self.asked = Some(Asked::ReadBack { work, len });
 
-                Ok(Some(match asked {
-                    Asked::Read { at, len } => Next::Read { at, len },
-                    Asked::Base(id) => Next::NeedBase(id),
-                }))
+                Ok(Some(Next::Read { at, len }))
+            }
+            Some(Needs::Base(id)) => {
+                self.asked = Some(Asked::RebuildBase { work, id });
+
+                Ok(Some(Next::NeedBase(id)))
             }
             None => {
                 let (target, held) = work.built()?;
@@ -1006,7 +1059,7 @@ impl Open {
     }
 
     fn read(&mut self, bytes: &[u8]) -> Result<(), IngestError> {
-        let Some(Asked::Read { len, .. }) = self.asked else {
+        let Some(Asked::ReadBack { mut work, len }) = self.asked.take() else {
             return Err(ReadError::UnaskedRead.into());
         };
 
@@ -1014,12 +1067,6 @@ impl Open {
             return Err(ReadError::UnaskedRead.into());
         }
 
-        self.asked = None;
-
-        let mut work = self
-            .work
-            .take()
-            .ok_or(ReadError::Invariant("a read with no work under way"))?;
         let result = work.read(self, bytes);
 
         self.work = Some(work);
@@ -1027,11 +1074,28 @@ impl Open {
     }
 
     fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), IngestError> {
-        let Some(Asked::Base(id)) = self.asked else {
-            return Err(ReadError::UnaskedBase.into());
-        };
+        match self.asked.take() {
+            Some(Asked::RebuildBase { mut work, id }) => {
+                work.given(self.held_base(id, kind, data)?)?;
+                self.work = Some(work);
 
-        self.asked = None;
+                Ok(())
+            }
+            Some(Asked::FinishBase(id)) => {
+                let held = self.held_base(id, kind, data)?;
+
+                self.given_to_finish(id, held)
+            }
+            Some(Asked::ReadBack { .. }) | None => Err(ReadError::UnaskedBase.into()),
+        }
+    }
+
+    fn held_base(
+        &mut self,
+        id: ObjectId,
+        kind: ObjectType,
+        data: &[u8],
+    ) -> Result<Held, IngestError> {
         self.charge(data.len(), At::Base(id))?;
 
         let given = hash(kind, data);
@@ -1040,27 +1104,17 @@ impl Open {
             return Err(ReadError::WrongBase { asked: id, given }.into());
         }
 
-        let held = Held {
+        Ok(Held {
             kind,
             data: copy(data, id)?,
-        };
-
-        match self.work.as_mut() {
-            Some(work) => work.given(held),
-            None => self.given_to_finish(id, held),
-        }
+        })
     }
 
     fn no_base(&mut self) -> Result<(), IngestError> {
-        let Some(Asked::Base(id)) = self.asked else {
-            return Err(ReadError::UnaskedBase.into());
-        };
-
-        self.asked = None;
-
-        match self.work {
-            Some(_) => Err(ReadError::MissingBase(id).into()),
-            None => self.lacked_by_finish(id).map_err(Into::into),
+        match self.asked.take() {
+            Some(Asked::RebuildBase { id, .. }) => Err(ReadError::MissingBase(id).into()),
+            Some(Asked::FinishBase(id)) => self.lacked_by_finish(id).map_err(Into::into),
+            Some(Asked::ReadBack { .. }) | None => Err(ReadError::UnaskedBase.into()),
         }
     }
 }

@@ -4,13 +4,10 @@ use super::handle::{
     ByteCountOverflow, CallError, HandleCell, ManagedHandle, Refusal, run_or_poison, run_refusable,
 };
 use super::values::{js_number, key, kind_of, size, special_of};
-use super::walk::{
-    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, read_answers,
-    read_body_answer, read_object_type, valid_hex,
-};
+use super::walk::{AnswerTag, ID_HEX_LEN, WalkLimits, hex_of, read_answers, valid_hex};
 use grove_format::fsck::{Special, SpecialFile};
-use grove_format::object::{ObjectId, ObjectType};
-use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, WalkError};
+use grove_format::object::ObjectId;
+use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, JsNumber, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
@@ -103,6 +100,18 @@ impl CheckWalk {
             let mut state = self.handle.borrow_mut_or_busy(env)?;
             let outcome = with_borrowed_bytes(answers, |answers| {
                 run_refusable(&mut state, |check| answer_all(check, answers))
+            })?;
+
+            self.handle.finish_call(env, &mut state, outcome)
+        })
+    }
+
+    #[napi]
+    pub fn offer(&self, env: Env, bodies: JsTypedArray) -> Result<()> {
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(bodies, |bodies| {
+                run_refusable(&mut state, |check| offer_all(check, bodies))
             })?;
 
             self.handle.finish_call(env, &mut state, outcome)
@@ -383,7 +392,18 @@ fn kept(
 fn answer_all(check: &mut Check, packed: &[u8]) -> StdResult<(), Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
-    read_answers(packed, parse_answer, |id, found| check.answer(id, found))
+    read_answers(packed, answer_accepts, |id, found| check.answer(id, found))
+}
+
+fn offer_all(check: &mut Check, packed: &[u8]) -> StdResult<(), Refusal> {
+    check.check_unbroken().map_err(Refusal::Walk)?;
+
+    read_answers(packed, offer_accepts, |id, found| match found {
+        Found::Body(read, body) => check.offer(id, read, body),
+        Found::Missing | Found::Whole(_) | Found::Unread(_) | Found::Spent => {
+            Err(WalkError::Invariant("an offer that is no body"))
+        }
+    })
 }
 
 fn reached_flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
@@ -413,29 +433,27 @@ fn reached_flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
-    let (id_hex, rest) = packed
-        .split_first_chunk::<ID_HEX_LEN>()
-        .ok_or(Fault::BadAnswers)?;
-    let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
-        AnswerTag::Missing => (Found::Missing, rest),
-        AnswerTag::UnreadBlob => (Found::Unread(ObjectType::Blob), rest),
-        AnswerTag::WholeTyped => {
-            let (kind, remaining) = read_object_type(rest)?;
+fn answer_accepts(tag: AnswerTag) -> bool {
+    match tag {
+        AnswerTag::Missing
+        | AnswerTag::UnreadBlob
+        | AnswerTag::WholeTyped
+        | AnswerTag::CommitBody
+        | AnswerTag::TreeBody
+        | AnswerTag::TagBody => true,
+        AnswerTag::Spent | AnswerTag::UnreadTyped => false,
+    }
+}
 
-            (Found::Whole(kind), remaining)
-        }
-        AnswerTag::Spent | AnswerTag::UnreadTyped => return Err(Fault::BadAnswers),
-        AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
-        AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
-        AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
-    };
-
-    Ok(ParsedAnswer {
-        answer: Answer { id_hex, found },
-        remaining,
-    })
+fn offer_accepts(tag: AnswerTag) -> bool {
+    match tag {
+        AnswerTag::CommitBody | AnswerTag::TreeBody | AnswerTag::TagBody => true,
+        AnswerTag::Missing
+        | AnswerTag::Spent
+        | AnswerTag::UnreadBlob
+        | AnswerTag::UnreadTyped
+        | AnswerTag::WholeTyped => false,
+    }
 }
 
 #[cfg(test)]
@@ -444,7 +462,9 @@ mod tests {
 
     use super::*;
     use crate::handle::{CallOutcome, HandleState};
-    use crate::walk::Answers;
+    use crate::walk::{Answer, Answers};
+    use grove_format::object::ObjectType;
+    use grove_format::walk::Read;
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -482,7 +502,7 @@ mod tests {
             vec![b'w', b'b'],
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, parse_answer)
+        let read: Vec<_> = Answers::new(&packed, answer_accepts)
             .map(|answer| {
                 answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
             })
@@ -508,6 +528,7 @@ mod tests {
         let cases = [
             [good.clone(), hex(B)].concat(),
             [good.clone(), hex(B), vec![b's']].concat(),
+            [good.clone(), hex(B), vec![b'u', b'b']].concat(),
             [good.clone(), hex(B), vec![b'w']].concat(),
             [good.clone(), hex(B), vec![b'w', b'x']].concat(),
             [good.clone(), body(B, b'c', b"abc")[..50].to_vec()].concat(),

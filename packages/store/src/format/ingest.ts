@@ -1,4 +1,4 @@
-import { BASE_BYTES, FEED_BYTES, NO_LIMIT_BYTES, STEP_BYTES } from "../limits.js";
+import { BASE_BYTES, FEED_BYTES, STEP_BYTES } from "../limits.js";
 import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
 import { type Addon, addon, asBuffer, bytesLimit, withHandle, objectsLimit, rustCall } from "./addon.js";
@@ -17,7 +17,7 @@ export interface Resolved {
 
 export type Lookup = (oid: string) => Promise<Resolved | null>;
 
-export type Sink = (o: NewEntry, data: Buffer) => Promise<void>;
+export type Sink = (o: NewEntry, data: Buffer | undefined) => Promise<void>;
 
 export interface PackStore {
   append(bytes: Uint8Array): Promise<void>;
@@ -36,7 +36,7 @@ type IngestPack = (body: AsyncIterable<Uint8Array>, store: PackStore, lookup: Lo
 
 export function coreLimits(limits: PackLimits, meter: Meter) {
   return {
-    maxPackBytes: NO_LIMIT_BYTES,
+    maxPackBytes: bytesLimit(Infinity),
     maxObjectBytes: bytesLimit(limits.maxObjectBytes),
     maxObjects: objectsLimit(limits.maxObjects),
     maxTotalBytes: bytesLimit(meter.left("bytes")),
@@ -45,8 +45,6 @@ export function coreLimits(limits: PackLimits, meter: Meter) {
 }
 
 const yielded = () => new Promise<void>((resolve) => setImmediate(resolve));
-
-const NO_DATA = Buffer.alloc(0);
 
 type Outcome<T> = { threw: false; value: T } | { threw: true; error: unknown };
 
@@ -97,7 +95,7 @@ export function rustIngestPack(binding: Pick<Addon, "PackStream">): IngestPack {
         for (const o of batch.objects) {
           const entry = { oid: o.id, type: o.kind, size: o.size, at: o.at, len: o.len, baseAt: "baseAt" in o ? o.baseAt : null, base: "baseId" in o ? o.baseId : null };
 
-          await sink(entry, o.data ? asBuffer(o.data) : NO_DATA);
+          await sink(entry, o.data ? asBuffer(o.data) : undefined);
         }
       };
 

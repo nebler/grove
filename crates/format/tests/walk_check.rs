@@ -1655,3 +1655,224 @@ fn a_checks_verdict_is_said_once_settled_and_not_before() {
     check.answer(C, Found::Missing).unwrap_err();
     assert_eq!(check.verdict(), Err(WalkError::Broken));
 }
+
+fn offered(store: &Store, limits: Limits) -> Result<Check, WalkError> {
+    let mut check = Check::new(limits);
+
+    for (&id, o) in &store.0 {
+        let read = match (o.at, o.kind) {
+            (At::Pushed, ObjectType::Commit) => Read::Commit,
+            (At::Pushed, ObjectType::Tree) => Read::Tree,
+            (At::Pushed, ObjectType::Tag) => Read::Tag,
+            (At::Pushed, ObjectType::Blob) | (At::Quarantined | At::Out, _) => continue,
+        };
+
+        check.offer(id, read, &o.body)?;
+    }
+
+    Ok(check)
+}
+
+#[test]
+fn a_push_offered_before_its_root_is_asked_only_for_what_was_not_offered_and_checks_the_same() {
+    let store = example();
+    let mut check = offered(&store, NO_LIMIT).unwrap();
+
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
+    assert_eq!(asked, [Asked::Look(vec![P, B2, B]), Asked::Wait]);
+    assert_eq!(verdict, Ok(()));
+    assert_eq!(check.checked().unwrap(), [C, T, S, B2, B]);
+    assert_eq!(
+        check
+            .parents(0, 10)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        [(C, P)]
+    );
+    assert_eq!(
+        [C, P, T, S, B, B2, T2, P2].map(|id| check.reached(&id).unwrap()),
+        [true, true, true, true, true, true, false, false]
+    );
+}
+
+#[test]
+fn an_offered_trees_special_file_is_handed_out_when_a_root_reaches_the_tree_and_not_before() {
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(T, &[]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[("100644", "a", B)]), At::Pushed)
+        .put(C2, ObjectType::Commit, commit(T2, &[]), At::Pushed)
+        .put(
+            T2,
+            ObjectType::Tree,
+            tree(&[
+                ("100644", ".gitattributes", B2),
+                ("100644", ".gitmodules", G),
+            ]),
+            At::Pushed,
+        )
+        .blob(B, At::Pushed)
+        .put(B2, ObjectType::Blob, b"*.c text\n".to_vec(), At::Pushed)
+        .put(G, ObjectType::Blob, BAD_MODULES.to_vec(), At::Pushed);
+
+    let mut check = offered(&store, NO_LIMIT).unwrap();
+
+    check.root(C, None).unwrap();
+    assert_eq!(
+        drive(&mut check, &store, 400),
+        (vec![Asked::Look(vec![B])], Ok(()))
+    );
+    check.root(C2, None).unwrap();
+    assert_eq!(
+        drive(&mut check, &store, 400),
+        (
+            vec![
+                Asked::Look(vec![G, B2]),
+                Asked::Special(vec![
+                    SpecialFile {
+                        id: B2,
+                        kind: Special::Gitattributes,
+                    },
+                    SpecialFile {
+                        id: G,
+                        kind: Special::Gitmodules,
+                    },
+                ]),
+            ],
+            Err(format!("blob {G}: disallowed submodule url"))
+        )
+    );
+}
+
+#[test]
+fn an_offered_object_refuses_a_root_only_if_the_root_reaches_it_in_the_words_of_one_asked_for() {
+    let unsorted = raw_tree(&[("100644", "b", B), ("100644", "a", B)]);
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(T, &[]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[("100644", "a", B)]), At::Pushed)
+        .put(C2, ObjectType::Commit, commit(T2, &[C]), At::Pushed)
+        .put(T2, ObjectType::Tree, unsorted, At::Pushed)
+        .put(X, ObjectType::Tag, tag(T, "commit"), At::Pushed)
+        .put(S, ObjectType::Commit, commit(T, &[P]), At::Pushed)
+        .blob(B, At::Pushed);
+
+    let mut check = offered(&store, NO_LIMIT).unwrap();
+
+    assert_eq!(
+        roots(
+            &mut check,
+            &store,
+            &[(C2, None), (X, None), (S, None), (C, None), (C2, None)]
+        ),
+        [
+            Err(format!("tree {T2}: entries not sorted")),
+            Err(format!("{T} is a tree, not a commit")),
+            Err(format!("missing commit {P}")),
+            Ok(vec![C, T, B]),
+            Err(format!("tree {T2}: entries not sorted")),
+        ]
+    );
+}
+
+#[test]
+fn an_object_offered_twice_keeps_its_first_body_and_one_offered_after_a_root_breaks_the_check() {
+    let store = example();
+    let mut check = offered(&store, NO_LIMIT).unwrap();
+
+    check.offer(T, Read::Tree, &tree(&[])).unwrap();
+    check.offer(C, Read::Commit, &commit(T2, &[])).unwrap();
+    check.root(C, None).unwrap();
+    assert_eq!(
+        check.offer(S, Read::Tree, &tree(&[])),
+        Err(WalkError::LateOffer)
+    );
+    assert_eq!(check.step(1), Err(WalkError::Broken));
+
+    let mut check = offered(&store, NO_LIMIT).unwrap();
+
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+    assert_eq!(check.checked().unwrap(), [C, T, S, B2, B]);
+    assert_eq!(
+        check.offer(S, Read::Tree, &tree(&[])),
+        Err(WalkError::LateOffer)
+    );
+    assert_eq!(check.root(C, None), Err(WalkError::Broken));
+}
+
+#[test]
+fn offers_past_the_checks_limit_are_refused_as_too_large_at_every_point_and_hold_within_it() {
+    let store = example();
+    let whole = {
+        let mut check = offered(&store, NO_LIMIT).unwrap();
+
+        check.root(C, None).unwrap();
+        assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+        check.bytes()
+    };
+    let mut refused = 0;
+
+    for max_bytes in 0..=whole + 64 {
+        let limits = Limits { max_bytes };
+        let mut held = 0;
+        let got = offered(&store, limits).and_then(|mut check| {
+            let walked = (|| {
+                check.root(C, None)?;
+
+                loop {
+                    let ids = match check.step(1)? {
+                        CheckStep::Look(ids) => ids.to_vec(),
+                        CheckStep::Wait | CheckStep::Special(_) => {
+                            panic!("no wait or special file is due")
+                        }
+                        CheckStep::Settled(verdict) => {
+                            return Ok(verdict.map_err(|r| r.to_string()));
+                        }
+                    };
+
+                    for id in ids {
+                        check.answer(id, store.found(id))?;
+                    }
+                }
+            })();
+
+            held = check.bytes();
+            walked.map(|verdict| (verdict, check.checked().unwrap().to_vec()))
+        });
+
+        assert!(held <= max_bytes, "{max_bytes}: {held}");
+
+        match got {
+            Ok(settled) => assert_eq!(settled, (Ok(()), vec![C, T, S, B2, B]), "{max_bytes}"),
+            Err(e) => {
+                assert_eq!(e, WalkError::TooLarge { max: max_bytes });
+                refused += 1;
+            }
+        }
+    }
+
+    assert!(refused > 0 && refused <= whole, "{refused} of {whole}");
+}
+
+#[test]
+fn an_offered_object_below_itself_fails_the_walk_as_one_asked_for_does() {
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(T, &[C2]), At::Pushed)
+        .put(C2, ObjectType::Commit, commit(T, &[C]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[]), At::Pushed);
+
+    let mut check = offered(&store, NO_LIMIT).unwrap();
+
+    check.root(C, None).unwrap();
+    assert_eq!(check.step(400), Err(WalkError::Cycle { id: C }));
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+}

@@ -1,10 +1,11 @@
-import { PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { PACK_INDEX_ENTRY_BYTES, READ_BATCH_IDS } from "./limits.js";
 import { Allowance, KeptMap } from "./kept.js";
 import { type Tx } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
 import { chunks } from "./sql.js";
+import { META } from "./statements.js";
 import { walkBody, setMeta } from "./storage.js";
 
 export type { Want };
@@ -14,17 +15,17 @@ export class PushedObjects {
   readonly #bodies: KeptMap<string, Buffer>;
   pack: number | undefined;
 
-  constructor(maxObjects: number, retainedByteLimit = PUSHED_BODY_BYTES) {
+  constructor(maxObjects: number, retainedByteLimit: number) {
     this.#types = new KeptMap(new Allowance(maxObjects * PACK_INDEX_ENTRY_BYTES, `a push of over ${maxObjects} objects`), () => PACK_INDEX_ENTRY_BYTES);
     this.#bodies = new KeptMap(new Allowance(retainedByteLimit, `over ${retainedByteLimit} bytes of pushed bodies`), (_, data) => data.length);
   }
 
-  add(oid: string, type: ObjectType, data: Buffer) {
+  add(oid: string, type: ObjectType, data: Buffer | undefined) {
     if (this.#types.has(oid)) return;
 
     this.#types.add(oid, type);
 
-    if (type !== "blob") this.#bodies.tryAdd(oid, data);
+    if (type !== "blob" && data !== undefined) this.#bodies.tryAdd(oid, data);
   }
 
   get(oid: string): { type: ObjectType; data?: Buffer } | undefined {
@@ -34,31 +35,38 @@ export class PushedObjects {
     return type === undefined ? undefined : data === undefined ? { type } : { type, data };
   }
 
+  handOver(oid: string): { type: ObjectType; data?: Buffer } | undefined {
+    const held = this.get(oid);
+
+    this.#bodies.evict(oid);
+
+    return held;
+  }
+
   has(oid: string): boolean {
     return this.#types.has(oid);
   }
 }
 
-const VERDICTS_BY = "verdictsBy";
 const RUST_VERDICTS = "rust";
 
 async function ensureRustVerdicts(d: Tx) {
-  if ((await d.meta(VERDICTS_BY)) === RUST_VERDICTS) return;
+  if ((await d.meta(META.verdictsBy)) === RUST_VERDICTS) return;
 
   await d.sql.write("forgetVerdicts");
-  await setMeta(d, VERDICTS_BY, RUST_VERDICTS);
+  await setMeta(d, META.verdictsBy, RUST_VERDICTS);
 }
 
 export function storeOf(d: Tx, pushed: PushedObjects | undefined, unpublished: Map<string, number>): CheckStore {
   let settled = false;
 
   return {
-    pushed: (oid) => pushed?.get(oid),
+    pushed: (oid) => pushed?.handOver(oid),
     charge: (bytes) => d.meter.charge("bytes", bytes),
     async lookUp(oids) {
       const found = await d.lookUpForCheck(oids, pushed?.pack);
 
-      for (const f of found) if (f.unpublishedPack !== undefined) unpublished.set(f.oid, f.unpublishedPack);
+      for (const f of found) if (f.quarantined && f.unpublishedPack !== undefined) unpublished.set(f.oid, f.unpublishedPack);
 
       return found;
     },

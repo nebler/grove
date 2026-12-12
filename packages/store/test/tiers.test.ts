@@ -85,7 +85,7 @@ async function committedOn(names: number, nameBytes: number, budget: number): Pr
 
   const admission = new Watched(budget, { requestWaitMs: 25 });
   const repo = new Repository(sql, { limits: LIMITS, admission });
-  const { commit } = await repo.commit({ changes: { a: ONE }, message: "one file" });
+  const { commit } = await repo.commit({ expect: "any", changes: { a: ONE }, message: "one file" });
 
   return { asked: admission.asked, tree: (await repo.readCommit(commit))?.tree };
 }
@@ -136,7 +136,7 @@ describe("a commit's snapshot, held only under a reservation that covers it", ()
 
         await repo.init({ defaultBranch: "main" });
 
-        const landed = await repo.commit({ changes, message: "waits" }).then(() => "landed", (e: Error) => e.message);
+        const landed = await repo.commit({ expect: "any", changes, message: "waits" }).then(() => "landed", (e: Error) => e.message);
         const files = await Promise.all(["f", "h", "added0"].map(async (p) => text(await repo.read("main", p))));
 
         outcomes.push({ landed, files, attempts: admission.asked.length });
@@ -177,7 +177,7 @@ describe("a commit's snapshot, held only under a reservation that covers it", ()
     const repo = new Repository(memorySql(), { limits: LIMITS, admission });
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes, message: "read twice" });
+    await repo.commit({ expect: "any", changes, message: "read twice" });
 
     assert.deepEqual({ asked: admission.asked.length, read: staged.length, heldWhileWaiting: held }, { asked: 2, read: 2, heldWhileWaiting: [false] });
   });
@@ -204,7 +204,7 @@ describe("a commit's snapshot, held only under a reservation that covers it", ()
       await repo.init({ defaultBranch: "main" });
       collect();
       before = process.memoryUsage().heapUsed;
-      await repo.commit({ changes, message: "many" });
+      await repo.commit({ expect: "any", changes, message: "many" });
       assert.equal(admission.asked.length, 2);
 
       return between;
@@ -239,7 +239,7 @@ describe("a commit's two tiers of admission", () => {
     const before = process.memoryUsage().heapUsed;
     const admission = new Watched(0, { requestWaitMs: 25 });
     const repo = new Repository(memorySql(), { limits: LIMITS, admission });
-    const refused = await repo.commit({ changes, message: "a million" }).then(() => "landed", (e: Error) => e instanceof BusyError);
+    const refused = await repo.commit({ expect: "any", changes, message: "a million" }).then(() => "landed", (e: Error) => e instanceof BusyError);
     const grown = (admission.heldAsAsked[0] ?? Infinity) - before;
 
     assert.deepEqual([refused, read, admission.asked.length, grown < 3 * 8 * 1_000_001], [true, 0, 1, true]);
@@ -253,7 +253,7 @@ describe("a commit's two tiers of admission", () => {
 
     const holder = await admission.enter(80 << 20, 0);
     const changes: CommitInput["changes"] = { f: "before" };
-    const c = { changes, message: "before" };
+    const c = { expect: "any", changes, message: "before" };
     const pending = repo.commit(c);
 
     changes.f = Buffer.from("while waiting");
@@ -270,9 +270,9 @@ describe("a commit's two tiers of admission", () => {
     const repo = new Repository(memorySql(), { limits: LIMITS, admission });
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: { x: "small tree" }, message: "first" });
+    await repo.commit({ expect: "any", changes: { x: "small tree" }, message: "first" });
     admission.asked.length = 0;
-    await repo.commit({ changes: { a: "1", b: "2", c: "3" }, message: "m" });
+    await repo.commit({ expect: "any", changes: { a: "1", b: "2", c: "3" }, message: "m" });
 
     assert.deepEqual(admission.asked, [75_505_581]);
   });
@@ -293,14 +293,14 @@ describe("a commit's two tiers of admission", () => {
     writes.length = 0;
 
     const repo = new Repository(sql, { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
-    const refused = await repo.commit({ changes: { a: ONE }, message: "one file" }).then(() => "landed", (e: Error) => (e instanceof BusyError ? e.message : `${e.message}`));
+    const refused = await repo.commit({ expect: "any", changes: { a: ONE }, message: "one file" }).then(() => "landed", (e: Error) => (e instanceof BusyError ? e.message : `${e.message}`));
 
     assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the commit's trees and contents need 679480984 bytes of the memory budget: try again", [], true]);
 
     const fresh = new Repository(memorySql(), { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
 
     await fresh.init({ defaultBranch: "main" });
-    await fresh.commit({ changes: { a: "1", b: "2", c: "3" }, message: "m" });
+    await fresh.commit({ expect: "any", changes: { a: "1", b: "2", c: "3" }, message: "m" });
   });
 
   it("a root tree at tier one's bound, 24,673 names of 10 bytes, stays in tier one and one name more moves to tier two, each with the tree git makes", async () => {

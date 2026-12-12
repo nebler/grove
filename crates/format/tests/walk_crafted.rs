@@ -53,7 +53,10 @@ fn tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
 }
 
 fn walk(scope: Scope, targets: &[ObjectId], tip: ObjectId) -> Reach {
-    let mut reach = Reach::new(targets, scope, NO_LIMIT).unwrap();
+    let mut reach = match scope {
+        Scope::History => Reach::history(targets, NO_LIMIT).unwrap(),
+        Scope::Everything => Reach::everything(NO_LIMIT),
+    };
 
     reach.tips(&[tip]).unwrap();
     reach
@@ -368,7 +371,7 @@ fn refs_handed_in_once_the_walk_started_are_refused() {
 
 #[test]
 fn ids_are_handed_out_at_most_max_ids_at_a_time_and_at_least_one() {
-    let mut reach = Reach::new(&[E], Scope::History, NO_LIMIT).unwrap();
+    let mut reach = Reach::history(&[E], NO_LIMIT).unwrap();
 
     reach.tips(&[A, B, A, C]).unwrap();
     assert_eq!(look(&mut reach, 0), [A]);
@@ -379,7 +382,7 @@ fn ids_are_handed_out_at_most_max_ids_at_a_time_and_at_least_one() {
 
 #[test]
 fn a_walk_waits_for_the_last_answer_of_a_level_before_the_next() {
-    let mut reach = Reach::new(&[E], Scope::History, NO_LIMIT).unwrap();
+    let mut reach = Reach::history(&[E], NO_LIMIT).unwrap();
     let a = commit(T, &[C]);
 
     reach.tips(&[A, B]).unwrap();
@@ -392,36 +395,34 @@ fn a_walk_waits_for_the_last_answer_of_a_level_before_the_next() {
 
 #[test]
 fn over_history_tips_say_when_every_target_is_met_and_the_walk_then_has_nothing_to_do() {
-    let mut reach = Reach::new(&[B, A, B], Scope::History, NO_LIMIT).unwrap();
+    let mut reach = Reach::history(&[B, A, B], NO_LIMIT).unwrap();
 
     assert!(!reach.tips(&[C, A]).unwrap());
     assert!(reach.tips(&[B]).unwrap());
     assert!(matches!(step(&mut reach), Ask::Done));
     assert_eq!(reached(&reach, &[A, B, C, D]), [true, true, true, false]);
 
-    let mut none = Reach::new(&[], Scope::History, NO_LIMIT).unwrap();
+    let mut none = Reach::history(&[], NO_LIMIT).unwrap();
 
     assert!(none.tips(&[]).unwrap());
     assert!(matches!(step(&mut none), Ask::Done));
 }
 
 #[test]
-fn over_everything_tips_never_say_the_refs_may_stop_whatever_the_targets() {
-    for targets in [&[][..], &[A], &[A, B, C]] {
-        let mut reach = Reach::new(targets, Scope::Everything, NO_LIMIT).unwrap();
-        let said: Vec<bool> = [&[][..], &[A], &[B, A], &[C]]
-            .iter()
-            .map(|page| reach.tips(page).unwrap())
-            .collect();
+fn over_everything_tips_never_say_the_refs_may_stop() {
+    let mut reach = Reach::everything(NO_LIMIT);
+    let said: Vec<bool> = [&[][..], &[A], &[B, A], &[C]]
+        .iter()
+        .map(|page| reach.tips(page).unwrap())
+        .collect();
 
-        assert_eq!(said, [false; 4], "{targets:?}");
-        assert_eq!(look(&mut reach, 400), [A, B, C], "{targets:?}");
-    }
+    assert_eq!(said, [false; 4]);
+    assert_eq!(look(&mut reach, 400), [A, B, C]);
 }
 
 #[test]
 fn a_spent_budget_ends_the_walk_and_answers_still_out_are_taken() {
-    let mut reach = Reach::new(&[E], Scope::History, NO_LIMIT).unwrap();
+    let mut reach = Reach::history(&[E], NO_LIMIT).unwrap();
     let c = commit(T, &[D]);
 
     reach.tips(&[A, B, C]).unwrap();
@@ -445,12 +446,9 @@ fn a_walk_past_its_limit_is_refused_as_too_large() {
     let many: Vec<ObjectId> = (0..1000u32).map(|n| nth(0, n)).collect();
     let too_large = WalkError::TooLarge { max: max_bytes };
 
-    assert_eq!(
-        Reach::new(&many, Scope::History, limits).err(),
-        Some(too_large)
-    );
+    assert_eq!(Reach::history(&many, limits).err(), Some(too_large));
 
-    let mut reach = Reach::new(&[E], Scope::History, limits).unwrap();
+    let mut reach = Reach::history(&[E], limits).unwrap();
 
     assert_eq!(reach.tips(&many), Err(too_large));
     assert!(too_large.is_limit());
@@ -466,7 +464,7 @@ fn targets_refused_by_their_count_alone_are_those_a_walk_refuses() {
             let made = if count <= 1000 {
                 let targets: Vec<ObjectId> = (0..count as u32).map(|n| nth(3, n)).collect();
 
-                Reach::new(&targets, Scope::History, limits).err()
+                Reach::history(&targets, limits).err()
             } else {
                 by_count
             };
@@ -492,7 +490,7 @@ fn targets_refused_by_their_count_alone_are_those_a_walk_refuses() {
 #[test]
 fn a_walk_holds_what_it_counts_within_its_limit() {
     let max_bytes = 20_000;
-    let mut reach = Reach::new(&[E], Scope::Everything, Limits { max_bytes }).unwrap();
+    let mut reach = Reach::everything(Limits { max_bytes });
     let before = reach.bytes();
     let tips: Vec<ObjectId> = (0..100u32).map(|n| nth(1, n)).collect();
 
@@ -507,7 +505,7 @@ fn a_walk_holds_what_it_counts_within_its_limit() {
     assert!(after <= max_bytes, "{after}");
 
     let more: Vec<ObjectId> = (0..1000u32).map(|n| nth(2, n)).collect();
-    let mut again = Reach::new(&[E], Scope::Everything, Limits { max_bytes }).unwrap();
+    let mut again = Reach::everything(Limits { max_bytes });
 
     assert_eq!(
         again.tips(&more),
@@ -545,7 +543,7 @@ fn a_wide_tree_only_reserves_a_follow_slot_for_each_directory() {
 #[test]
 fn after_an_error_the_walk_is_broken_and_says_nothing_of_what_it_reached() {
     let body = wide_tree();
-    let mut reach = Reach::new(&[], Scope::Everything, Limits { max_bytes: 20_000 }).unwrap();
+    let mut reach = Reach::everything(Limits { max_bytes: 20_000 });
 
     reach.tips(&[T]).unwrap();
     look(&mut reach, 400);
@@ -615,7 +613,7 @@ fn fetch_walk(budget: usize) -> (Vec<Vec<ObjectId>>, Reach) {
                 .map(|n| commit(T, &[nth(0x52, n as u32)]))
         }
     };
-    let mut reach = Reach::new(&[nth(0x52, 5)], Scope::History, NO_LIMIT).unwrap();
+    let mut reach = Reach::history(&[nth(0x52, 5)], NO_LIMIT).unwrap();
     let mut left = budget;
     let mut asked = Vec::new();
     let mut spent = false;
@@ -673,7 +671,7 @@ fn drive(
     bodies: &[(ObjectId, Read, Vec<u8>)],
     reverse: bool,
 ) -> (Vec<Vec<ObjectId>>, Reach) {
-    let mut reach = Reach::new(&[], Scope::Everything, NO_LIMIT).unwrap();
+    let mut reach = Reach::everything(NO_LIMIT);
     let mut asked = Vec::new();
 
     reach.tips(tips).unwrap();
@@ -822,7 +820,7 @@ fn a_walk_lists_what_it_reached_only_once_it_is_done_and_never_after_an_error() 
     assert_eq!(reach.seen(&A), Err(WalkError::Unfinished));
 
     let body = wide_tree();
-    let mut broken = Reach::new(&[], Scope::Everything, Limits { max_bytes: 20_000 }).unwrap();
+    let mut broken = Reach::everything(Limits { max_bytes: 20_000 });
 
     broken.tips(&[T]).unwrap();
     look(&mut broken, 400);
@@ -837,7 +835,7 @@ fn select_walk(
     store: &[(ObjectId, Vec<u8>)],
     left: &mut usize,
 ) -> (Vec<Vec<ObjectId>>, Reach) {
-    let mut reach = Reach::new(targets, Scope::History, NO_LIMIT).unwrap();
+    let mut reach = Reach::history(targets, NO_LIMIT).unwrap();
     let mut asked = Vec::new();
 
     reach.tips(refs).unwrap();
@@ -911,7 +909,7 @@ fn a_fetchs_two_walks_over_history_share_one_reach_as_the_typescripts_have_and_s
 type Store = Vec<(ObjectId, ObjectType, Vec<u8>)>;
 
 fn gc_walk(store: &Store, refs: &[ObjectId]) -> Reach {
-    let mut reach = Reach::new(&[], Scope::Everything, NO_LIMIT).unwrap();
+    let mut reach = Reach::everything(NO_LIMIT);
 
     reach.tips(refs).unwrap();
 

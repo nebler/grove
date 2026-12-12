@@ -1,106 +1,24 @@
 import assert from "node:assert/strict";
-import ts from "typescript";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { Allowance, KeptList, KeptMap } from "../src/kept.js";
-import { type Compiled, SRC, compiled, each, lineOf } from "./source-types.js";
+import { compiled } from "./source-types.js";
+import { accessors, unkept } from "./source-guards.js";
 
 const ALLOWED = {
   "body.ts#parts": "a request body's pieces, which BodyBytes's callers hold to their byte limit before they append",
+  "admission.ts#held": "one entry for each reservation held, which its release deletes, not data",
   "admission.ts#queue": "one waiter for each caller waiting for admission, not data",
   "lock.ts#queue": "one waiter for each caller waiting for the repository's lock, not data",
   "packs.ts#blocks": "at most HELD_BLOCKS blocks of a push, a constant, inside PUSH_HELD_BYTES that admission reserves",
+  "packs.ts#streaming": "one read of STREAM_READ_CHUNKS chunks for each fetch whose stream is reading, deleted as the read settles: no fetch has two at once",
   "storage.ts#rows": "an ObjectBatch's rows, flushed at OBJECT_INSERT_ROWS rows or PUSH_BATCH_BYTES",
-  "git-http.ts#NEEDS_MORE": "two error codes, a constant",
-  "http-body.ts#cancel": "one AbortController, whose signal's reason the standard library types as any: it holds the one reason it is aborted with",
+  "storage.ts#storedAlready": "the ids of a commit's objects the store held before the commit wrote them, which the edit meter reserved as staged ids (PACK_INDEX_ENTRY_BYTES each) and the staged objects then do not hold",
   "sql.ts#COMPILED": "one entry for each declared statement, a constant",
   "statements.ts#TABLES": "the names of the schema's tables, a constant",
   "statements.ts#SCHEMA_STATEMENTS": "the names of the schema's statements, a constant",
   "statements.ts#STATEMENTS": "the declared statements, whose widths are lists of constants, a constant",
 } satisfies Record<string, string>;
-
-const KEPT = new Set(["KeptMap", "KeptList"]);
-
-const declaredInStore = (symbol: ts.Symbol | undefined) => (symbol?.declarations ?? []).some((d) => d.getSourceFile().fileName.startsWith(SRC));
-
-const checkedWhereDeclared = (t: ts.Type) => declaredInStore(t.getSymbol()) && (KEPT.has(t.getSymbol()?.name ?? "") || ((t.getSymbol()?.flags ?? 0) & ts.SymbolFlags.Class) !== 0);
-
-const isReference = (t: ts.Type): t is ts.TypeReference => "target" in t;
-
-function reachable(c: Compiled, t: ts.Type): ts.Type[] {
-  const args = [...(isReference(t) ? c.checker.getTypeArguments(t) : []), ...(t.aliasTypeArguments ?? [])];
-
-  if (t.isUnion() || t.isIntersection()) return [...t.types, ...args];
-
-  if (t.flags & ts.TypeFlags.TypeParameter) return [c.checker.getBaseConstraintOfType(t), c.checker.getDefaultFromTypeParameter(t)].flatMap((u) => (u ? [u] : []));
-
-  if (checkedWhereDeclared(t)) return KEPT.has(t.getSymbol()?.name ?? "") ? [] : args;
-
-  if (!(t.flags & ts.TypeFlags.Object)) return args;
-
-  return [
-    ...args,
-    ...c.checker.getPropertiesOfType(t).map((p) => c.checker.getTypeOfSymbol(p)),
-    ...c.checker.getIndexInfosOfType(t).map((info) => info.type),
-    ...(t.isClassOrInterface() ? c.checker.getBaseTypes(t) : []),
-  ];
-}
-
-function grows(c: Compiled, start: ts.Type): boolean {
-  const seen = new Set<ts.Type>();
-  const next = [start];
-
-  for (let t = next.pop(); t !== undefined; t = next.pop()) {
-    if (seen.has(t)) continue;
-
-    seen.add(t);
-
-    if (t.flags & ts.TypeFlags.Any) return true;
-
-    const kept = KEPT.has(t.getSymbol()?.name ?? "") && declaredInStore(t.getSymbol());
-
-    if (!kept && !(t.flags & ts.TypeFlags.Never) && c.checker.isTypeAssignableTo(t, c.growing)) return true;
-
-    next.push(...reachable(c, t));
-  }
-
-  return false;
-}
-
-function accessors(c: Compiled): string[] {
-  const out: string[] = [];
-
-  for (const { path, file } of c.files) {
-    each(file, (n) => {
-      const literal = (ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) && ts.isObjectLiteralExpression(n.parent);
-      const defined = ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "Object" && ["defineProperty", "defineProperties"].includes(n.name.text);
-
-      if (literal || defined) out.push(`${path}:${lineOf(file, n)}`);
-    });
-  }
-
-  return out;
-}
-
-function unkept(c: Compiled): string[] {
-  const out: string[] = [];
-
-  for (const { path, file } of c.files) {
-    if (path === "kept.ts") continue;
-
-    each(file, (n) => {
-      const kept = ts.isPropertyDeclaration(n) || (ts.isVariableDeclaration(n) && ts.isVariableStatement(n.parent.parent) && n.parent.parent.parent === file);
-
-      if (!kept || !ts.isIdentifier(n.name) && !ts.isPrivateIdentifier(n.name)) return;
-
-      const key = `${path}#${n.name.text.replace("#", "")}`;
-
-      if (grows(c, c.checker.getTypeAtLocation(n.name))) out.push(key);
-    });
-  }
-
-  return out;
-}
 
 describe("what the store keeps past a call grows only through a charge", () => {
   it("no class field or module-level value of the store's source reaches, through its properties, index signatures, members, type arguments, base types or type parameters, a type that is a Map, a Set, a WeakMap, a WeakSet, an array or a tuple, or any, but inside KeptMap and KeptList, or is allowed with its reason", () => {

@@ -25,6 +25,10 @@ export default defineConfig({
     "anti-slop/no-widen-then-assert": "error",
     "anti-slop/require-readable-spacing": "error",
     "anti-slop/require-safety-comment-for-type-assertion": "error",
+    // grove-store/transport is grove-git's way into the store's insides; a host imports grove-store and grove-git.
+    "no-restricted-imports": ["error", {
+      paths: [{ name: "grove-store/transport", message: "Only grove-git imports grove-store/transport; a host imports grove-store and grove-git." }],
+    }],
   },
   overrides: [
     {
@@ -58,6 +62,14 @@ export default defineConfig({
       rules: { "no-restricted-imports": "off" },
     },
     {
+      files: ["packages/releases/src/**"],
+      rules: {
+        "no-restricted-imports": ["error", {
+          patterns: [{ group: ["grove-store/*"], message: "grove-releases uses the file store alone: import it from grove-store." }],
+        }],
+      },
+    },
+    {
       // The repros are standalone scripts of 20 to 50 lines, read top to bottom in one screen.
       files: ["repros/**"],
       rules: { "anti-slop/require-readable-spacing": "off" },
@@ -76,6 +88,16 @@ export default defineConfig({
       },
     },
     {
+      // The parse boundary of a commit sent to the app or workspace actor: whatever JSON a caller
+      // sent. Checking its changes, bytes and modes means looking at runtime types.
+      files: ["packages/rivet/src/wire-commit.ts"],
+      rules: {
+        "anti-slop/no-runtime-typeof": "off",
+        "anti-slop/no-unknown-parameters": "off",
+        "anti-slop/no-unsafe-dictionary-type": "off",
+      },
+    },
+    {
       // The parse boundary: action arguments, a fork's input and a copy's refs arrive from the
       // network as whatever JSON a caller sent. Checking them means looking at runtime types.
       files: ["packages/artifacts/src/input.ts"],
@@ -84,6 +106,26 @@ export default defineConfig({
         "anti-slop/no-unknown-parameters": "off",
         "anti-slop/no-unsafe-dictionary-type": "off",
         "anti-slop/no-known-value-widening": "off",
+      },
+    },
+    {
+      files: ["packages/git/**"],
+      rules: { "no-restricted-imports": "off" },
+    },
+    {
+      // grove-git serves git over the store's Repository: its source holds no host Sql, reaches no SQLite
+      // and no addon, and imports no test helper, as the store's own source does not.
+      files: ["packages/git/src/**"],
+      rules: {
+        "no-restricted-imports": ["error", {
+          paths: [
+            { name: "grove-store", importNames: ["Sql"], message: "Only the store's sql.ts holds the host's Sql; grove-git takes a Repository." },
+            { name: "node:sqlite", message: "grove-git reaches SQLite only through the store." },
+            { name: "grove-format-napi", message: "grove-git reaches the addon only through the store's wrappers, in grove-store/transport." },
+            { name: "grove-store/testing", message: "grove-git's source does not import the store's test helpers." },
+          ],
+          patterns: [{ group: ["**/test/**", "../test/*"], message: "grove-git's source does not import its tests' helpers." }],
+        }],
       },
     },
   ],

@@ -44,6 +44,20 @@ describe("gc rewrites packs", () => {
     assert.deepEqual(outcomes, [{ sideBytes: 5_000, packs: [1] }, { sideBytes: 10_400, packs: [2] }, { sideBytes: 20_000, packs: [2] }]);
   });
 
+  it("gc forgets the mark of a pack it deleted entries from when it deletes the pack", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      await dropSide(git, repo, await sideBy(git, repo, 20_000));
+      await repo.gc();
+      assert.deepEqual({ packs: await livePacks(sql), marked: await sql.execute("SELECT pack FROM thinned") }, { packs: [2], marked: [] });
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a rewritten pack holds the live entries as they were stored, each delta against the same base, and one whose base died is stored whole", async () => {
     const git = new Git();
     const sql = memorySql();

@@ -189,12 +189,12 @@ describe("reads", () => {
 
     for (const [name, reader, want] of readers) {
       let held = "";
-      const g = gated(memorySql(), (q, p) => q.includes("length(z) AS stored") && p.includes(held));
+      const g = gated(memorySql(), (q, p) => held !== "" && q.includes("AS compressedHex") && p.some((value) => String(value).includes(held)));
       const repo = new Repository(g.sql);
 
       await repo.init({ defaultBranch: "main" });
 
-      const old = await repo.commit({ changes: { a: "old" }, message: "old" });
+      const old = await repo.commit({ expect: "any", changes: { a: "old" }, message: "old" });
       const fresh = await repo.commit({ branch: "other", expect: null, changes: { a: "new" }, message: "new" });
 
       held = name === "log" ? old.commit : ((await repo.readCommit(old.commit))?.tree ?? "");

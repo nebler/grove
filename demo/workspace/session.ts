@@ -1,37 +1,34 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Registry } from "grove-rivet";
-import type { Change, CommitInfo } from "grove-store";
+import { type WorkspaceRegistry, type WorkspaceClient, forkWorkspace, workspaceClient, workspaceRemote } from "grove-rivet";
+import { type Change, type CommitInfo, ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError } from "grove-store";
 import type { createClient } from "rivetkit/client";
 import { FORK_PLANS, GOALS, PLANS, type PlanName } from "./agent.js";
 
 const GIT_URL = process.env.GROVE_PUBLIC_URL ?? "http://127.0.0.1:8787";
 const MAIN = "refs/heads/main";
-const DIRECTORY = "40000";
 const ALL = { limit: 1000 };
 
-type Client = ReturnType<typeof createClient<Registry>>;
-
-type Repo = ReturnType<Client["repo"]["get"]>;
-
-export type NamespaceActor = Pick<ReturnType<Client["namespace"]["getOrCreate"]>, "create" | "fork" | "createToken">;
+type Client = ReturnType<typeof createClient<WorkspaceRegistry>>;
 
 export interface Actors {
-  namespace(name: string): NamespaceActor;
-  repo(namespace: string, id: string): Repo;
+  workspace(key: string): WorkspaceClient;
+  fork(from: string, to: string): Promise<void>;
 }
 
 export function actorsOf(client: Client): Actors {
-  return { namespace: (name) => client.namespace.getOrCreate([name]), repo: (namespace, id) => client.repo.get([namespace, id]) };
+  return { workspace: (key) => workspaceClient(client.workspace.getOrCreate([key])), fork: (from, to) => forkWorkspace(client.workspace, from, to) };
 }
 
 export class DemoError extends Error {}
+
+const storeRefusal = (e: unknown): e is Error => [ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError].some((refusal) => e instanceof refusal);
 
 class Refused extends DemoError {}
 
 export type Action = { kind: "fork"; at: string } | { kind: "continue"; oid: string } | { kind: "keep"; name: string };
 
 export interface Sent {
-  namespace: string;
+  run: string;
   session: string;
   version: number;
 }
@@ -43,9 +40,7 @@ export interface Done {
 interface Fork {
   from: string;
   at: string;
-  forkMs: number;
-  callMs: number;
-  mode: "fork" | "clone";
+  ms: number;
 }
 
 type Role = "session" | "fork" | "earlier session" | "fork not kept";
@@ -53,7 +48,8 @@ type Role = "session" | "fork" | "earlier session" | "fork not kept";
 interface Line {
   name: string;
   role: Role;
-  repo: Repo;
+  key: string;
+  workspace: WorkspaceClient;
   cloneUrl: string | null;
   plan: PlanName;
   next: number;
@@ -64,12 +60,12 @@ interface Line {
   error: string | null;
 }
 
-const text = (bytes: Uint8Array | null) => (bytes === null ? "" : Buffer.from(bytes).toString("utf8"));
+const text = (bytes: Buffer | null | undefined) => bytes?.toString("utf8") ?? "";
 
 const commitTime = (c: CommitInfo) => Number(/ (\d+) [+-]\d{4}$/.exec(c.committer)?.[1] ?? 0);
 
 export class Session {
-  readonly namespace: string;
+  readonly run: string;
   readonly lines: Line[] = [];
   current: Line | null = null;
   forks: Line[] = [];
@@ -86,12 +82,11 @@ export class Session {
   constructor(actors: Actors, stepMs: number) {
     this.#actors = actors;
     this.#stepMs = stepMs;
-    this.namespace = `ws-${Date.now().toString(36)}`;
+    this.run = `ws-${Date.now().toString(36)}`;
   }
 
   async start(): Promise<void> {
-    const created = await this.#ns().create("workspace");
-    const line = this.#line(created.name, created.id, "build", null, "session");
+    const line = this.#line("workspace", "build", null, "session");
 
     this.lines.push(line);
     await this.#issueCloneUrl(line);
@@ -128,11 +123,11 @@ export class Session {
   async #run(sent: Sent, action: Action): Promise<Done> {
     const session = this.#session();
 
-    if (sent.namespace !== this.namespace) throw new DemoError(`refused: this was sent to ${sent.namespace}, a session of another run of the demo server; this run's is ${this.namespace}`);
+    if (sent.run !== this.run) throw new DemoError(`refused: this was sent to ${sent.run}, a session of another run of the demo server; this run's is ${this.run}`);
 
     if (sent.version !== this.#version) throw new DemoError(`refused: the session has changed since this was sent (it was sent at version ${sent.version}, the session is at ${this.#version}); look again and retry`);
 
-    if (sent.session !== session.name) throw new DemoError(`refused: ${sent.session} is not the session's repository; ${session.name} is`);
+    if (sent.session !== session.name) throw new DemoError(`refused: ${sent.session} is not the session's workspace; ${session.name} is`);
 
     try {
       const done = await this.#perform(action);
@@ -159,24 +154,23 @@ export class Session {
     const line = this.#unforked();
     const made = this.#made.get(oid);
 
-    if (!(await line.repo.log("main", ALL)).some((c) => c.oid === oid) || made === undefined) throw new Refused(`${oid} is not on the session's line`);
+    if (!(await line.workspace.log("main", ALL)).some((c) => c.oid === oid) || made === undefined) throw new Refused(`${oid} is not on the session's line`);
 
-    if (oid === line.tip) throw new Refused(`${oid.slice(0, 7)} is already the session's newest commit`);
+    const tip = line.tip;
+
+    if (tip === null) throw new Refused("the session has no commit yet");
+
+    if (oid === tip) throw new Refused(`${oid.slice(0, 7)} is already the session's newest commit`);
 
     await this.#halt(line);
 
     const saved = `before-rewind-${++this.#rewinds}`;
 
     try {
-      const { results } = await line.repo.updateRefs([
-        { name: `refs/heads/${saved}`, expect: null, to: line.tip },
-        { name: MAIN, expect: line.tip, to: oid },
-      ]);
-
-      for (const r of results) if (!r.ok) throw new DemoError(`${r.name}: ${r.reason}`);
+      await line.workspace.rewind(MAIN, { expect: tip, to: oid, keepAs: saved });
     } catch (e) {
       this.#work(line, line.next);
-      throw e;
+      throw storeRefusal(e) ? new DemoError(e.message) : e;
     }
 
     line.tip = oid;
@@ -189,7 +183,7 @@ export class Session {
   async #fork(at: string): Promise<Done> {
     const from = this.#unforked();
 
-    if (!(await from.repo.log("main", ALL)).some((c) => c.oid === at)) throw new Refused(`${at} is not on the session's line`);
+    if (!(await from.workspace.log("main", ALL)).some((c) => c.oid === at)) throw new Refused(`${at} is not on the session's line`);
 
     await this.#halt(from);
 
@@ -199,13 +193,15 @@ export class Session {
     const created: Line[] = [];
 
     const forks = await Promise.allSettled(FORK_PLANS.map(async (plan) => {
+      const line = this.#line(`try${round}-${plan}`, plan, at, "fork");
       const started = performance.now();
-      const forked = await this.#ns().fork(from.name, `try${round}-${plan}`, { defaultBranchOnly: false });
-      const callMs = Math.round(performance.now() - started);
-      const line = this.#line(forked.name, forked.id, plan, at, "fork");
+
+      await this.#actors.fork(from.key, line.key);
+
+      const ms = Math.round(performance.now() - started);
 
       created.push(line);
-      line.fork = { from: from.name, at, forkMs: forked.forkMs, callMs, mode: forked.mode };
+      line.fork = { from: from.name, at, ms };
 
       try {
         await this.#issueCloneUrl(line);
@@ -219,6 +215,14 @@ export class Session {
 
     const made = FORK_PLANS.flatMap((plan) => created.filter((l) => l.plan === plan));
     const failed = forks.flatMap((f) => (f.status === "rejected" ? [f.reason instanceof Error ? f.reason.message : String(f.reason)] : []));
+
+    const limits = forks.flatMap((f) => (f.status === "rejected" && f.reason instanceof LimitError ? [f.reason.message] : []));
+
+    if (limits.length === forks.length) {
+      this.#work(from, from.next);
+
+      throw new Refused(`refused: ${from.name} can't be forked: ${limits[0]}`);
+    }
 
     this.lines.push(...made);
 
@@ -255,9 +259,9 @@ export class Session {
   }
 
   async #moveMain(line: Line, from: string | null, to: string): Promise<void> {
-    const { results } = await line.repo.updateRefs([{ name: MAIN, expect: from, to }]);
+    if (from === null) throw new DemoError(`${line.name}: the session had no commit to fork from`);
 
-    for (const r of results) if (!r.ok) throw new DemoError(`${line.name}: ${r.name}: ${r.reason}`);
+    await line.workspace.moveBranch(MAIN, { expect: from, to });
   }
 
   async #snapshot() {
@@ -278,39 +282,41 @@ export class Session {
     const commits = (log: CommitInfo[]) => log.map((c) => ({ oid: c.oid, message: c.message.trim(), time: commitTime(c), author: c.author.replace(/ <.*/, "") }));
     const sessionBeforeItsLog = agent(session);
     const forksBeforeTheirLogs = forks.map(agent);
-    const [sessionLog, forkLogs, info] = await Promise.all([session.repo.log("main", ALL), Promise.all(forks.map((l) => l.repo.log("main", ALL))), session.repo.info()]);
+    const [sessionLog, forkLogs, branches] = await Promise.all([session.workspace.log("main", ALL), Promise.all(forks.map((l) => l.workspace.log("main", ALL))), session.workspace.branches()]);
 
     return {
-      namespace: this.namespace,
+      run: this.run,
       version: this.#version,
       session: { ...sessionBeforeItsLog, commits: commits(sessionLog) },
       forks: forksBeforeTheirLogs.map((f, i) => ({ ...f, commits: commits(forkLogs[i] ?? []) })),
-      branches: Object.entries(info.refs).map(([ref, oid]) => ({ name: ref.replace("refs/heads/", ""), oid })),
-      repositories: this.lines.map((l) => ({ name: l.name, cloneUrl: l.cloneUrl, role: l.role, error: l.error })),
+      branches: branches.map((b) => ({ name: b.name, oid: b.oid })),
+      workspaces: this.lines.map((l) => ({ name: l.name, cloneUrl: l.cloneUrl, role: l.role, error: l.error })),
     };
   }
 
   async commit(name: string, oid: string) {
-    const repo = this.lines.find((l) => l.name === name)?.repo;
+    const workspace = this.lines.find((l) => l.name === name)?.workspace;
 
-    if (repo === undefined) throw new DemoError(`no repository ${name} in this session`);
+    if (workspace === undefined) throw new DemoError(`no workspace ${name} in this session`);
 
-    const c = await repo.readCommit(oid);
+    const c = await workspace.readCommit(oid);
 
     if (c === null) throw new DemoError(`no commit ${oid} in ${name}`);
 
     const parent = c.parents[0] ?? null;
-    const paths = await this.#paths(repo, oid, "");
-    const files = await Promise.all(paths.map(async (path) => ({ path, text: text(await repo.read(oid, path)) })));
-    const changes: Change[] = parent === null ? paths.map((path) => ({ path, status: "added" })) : await repo.diff(parent, oid);
-    const before = async (ch: Change) => (parent === null || ch.status === "added" ? "" : text(await repo.read(parent, ch.path)));
+    const paths = await workspace.filePaths(oid);
+    const read = await workspace.readMany(oid, paths);
+    const files = paths.map((path, i) => ({ path, text: text(read[i]) }));
+    const changes: Change[] = parent === null ? paths.map((path) => ({ path, status: "added" })) : await workspace.diff(parent, oid);
+    const earlier = changes.flatMap((ch) => (ch.status === "added" ? [] : [ch.path]));
+    const before = parent === null ? [] : await workspace.readMany(parent, earlier);
 
     return {
       oid,
       parent,
       message: c.message.trim(),
       files,
-      changes: await Promise.all(changes.map(async (ch) => ({ ...ch, before: await before(ch), after: files.find((f) => f.path === ch.path)?.text ?? "" }))),
+      changes: changes.map((ch) => ({ ...ch, before: text(before[earlier.indexOf(ch.path)]), after: files.find((f) => f.path === ch.path)?.text ?? "" })),
     };
   }
 
@@ -318,10 +324,6 @@ export class Session {
     this.#closed = true;
     await this.#queue;
     await Promise.all(this.lines.map((l) => this.#halt(l)));
-  }
-
-  #ns() {
-    return this.#actors.namespace(this.namespace);
   }
 
   #session(): Line {
@@ -336,29 +338,18 @@ export class Session {
     return this.#session();
   }
 
-  #line(name: string, id: string, plan: PlanName, tip: string | null, role: Role): Line {
-    return { name, role, repo: this.#actors.repo(this.namespace, id), cloneUrl: null, plan, next: 0, tip, fork: null, stop: new AbortController(), run: null, error: null };
+  #line(name: string, plan: PlanName, tip: string | null, role: Role): Line {
+    const key = `${this.run}-${name}`;
+
+    return { name, role, key, workspace: this.#actors.workspace(key), cloneUrl: null, plan, next: 0, tip, fork: null, stop: new AbortController(), run: null, error: null };
   }
 
   async #issueCloneUrl(line: Line): Promise<void> {
-    const token = await this.#ns().createToken(line.name, "read");
-    const url = new URL(`${GIT_URL}/${this.namespace}/${line.name}.git`);
+    const url = new URL(workspaceRemote(GIT_URL, line.key));
 
     url.username = "x";
-    url.password = token.plaintext;
+    url.password = await line.workspace.readToken();
     line.cloneUrl = url.href;
-  }
-
-  async #paths(repo: Repo, ref: string, dir: string): Promise<string[]> {
-    const entries = await repo.list(ref, dir);
-
-    const nested = await Promise.all(entries.map((e) => {
-      const path = dir === "" ? e.name : `${dir}/${e.name}`;
-
-      return e.mode === DIRECTORY ? this.#paths(repo, ref, path) : [path];
-    }));
-
-    return nested.flat();
   }
 
   #work(line: Line, from: number): void {
@@ -378,7 +369,7 @@ export class Session {
     for (let step = PLANS[line.plan][line.next]; step !== undefined; step = PLANS[line.plan][line.next]) {
       await sleep(this.#stepMs, undefined, { signal: stop });
 
-      const { commit } = await line.repo.commit({ expect: line.tip, message: step.message, changes: step.changes, author: { name: line.plan, email: `${line.plan}@agents.local` } });
+      const { commit } = await line.workspace.commit({ expect: line.tip, message: step.message, changes: step.changes, bytes: {}, author: { name: line.plan, email: `${line.plan}@agents.local` } });
 
       this.#made.set(commit, { plan: line.plan, step: line.next });
       line.tip = commit;

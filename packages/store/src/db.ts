@@ -6,7 +6,7 @@ import { compress, decompress, inflatedPrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Gate, chunks } from "./sql.js";
-import { type CandidateRow, PARENT_INDEX_ID_COST_BYTES, inflatedCost } from "./statements.js";
+import { type CandidateRow, type MetaKey, PARENT_INDEX_ID_COST_BYTES, inflatedCost } from "./statements.js";
 import { storedObject } from "./storage.js";
 
 export const ROOT_COMMIT_PARENT = "";
@@ -29,6 +29,8 @@ export interface SizedForCheck extends Sized {
   quarantined: boolean;
   unpublishedPack: number | undefined;
 }
+
+export type FoundForCheck = { oid: string; type: ObjectType; quarantined: false } | (SizedForCheck & { quarantined: true });
 
 export interface Body {
   oid: string;
@@ -140,25 +142,28 @@ export class Db {
     }));
   }
 
-  async #body(oid: string, visible: Visible, published: boolean): Promise<GitObject | null> {
+  async #body(oid: string, visible: Visible, published: boolean, type?: ObjectType, callerOwnsBytes = false): Promise<GitObject | null> {
     const most = this.#sqlBytes();
 
-    const [loose] = await this.sql.charged(this.meter, published ? "publishedLooseObject" : "looseObject", oid, most);
+    const [loose] = type === undefined ? await this.sql.charged(this.meter, published ? "publishedLooseObject" : "looseObject", oid, most)
+      : await this.sql.charged(this.meter, "publishedTypedLooseObject", oid, most, type);
 
     if (loose) {
       if (loose.compressedHex === null) this.meter.charge("bytes", inflatedCost(loose));
 
-      return { type: loose.type, data: decompress(Buffer.from(loose.compressedHex ?? "", "hex"), loose.size) };
+      const chunkSize = callerOwnsBytes ? Math.max(64, loose.size + 1) : undefined;
+
+      return { type: loose.type, data: decompress(Buffer.from(loose.compressedHex ?? "", "hex"), loose.size, chunkSize) };
     }
 
     const [found] = await this.#candidates([oid], visible);
     const packed = found && !(published && found.quarantined) ? packedOf(found) : undefined;
 
-    if (!found || !packed) return null;
+    if (!found || !packed || (type !== undefined && found.type !== type)) return null;
 
     const [data] = await this.#packs.resolve([{ packed, size: found.size }]);
 
-    return data ? { type: found.type, data } : null;
+    return data ? { type: found.type, data: callerOwnsBytes ? Buffer.from(data) : data } : null;
   }
 
   object(oid: string): Promise<GitObject | null> {
@@ -262,8 +267,21 @@ export class Db {
     return this.#found(oids, "stored", 0, "commitAndTagCandidates");
   }
 
-  lookUpForCheck(oids: string[], own?: number): Promise<SizedForCheck[]> {
-    return this.#found(oids, { check: own }, this.#inlineBytesPerId(oids.length));
+  async lookUpForCheck(oids: string[], own?: number): Promise<FoundForCheck[]> {
+    if (!oids.length) return [];
+
+    const maxInline = this.#inlineBytesPerId(oids.length);
+    const rows = await this.sql.charged(this.meter, "checkCandidates", [...new Set(oids)], maxInline, own ?? null);
+
+    return rows.map((row): FoundForCheck => {
+      if (!row.quarantined) return { oid: row.oid, type: row.type, quarantined: false };
+
+      const { size, stored } = row;
+
+      if (size === null || stored === null) throw new Error(`${row.oid}: a quarantined object's lookup has no size`);
+
+      return { ...this.#decodeSized({ ...row, size, stored }), quarantined: true, unpublishedPack: row.rank === 2 ? row.pack ?? undefined : undefined };
+    });
   }
 
   #inlineBytesPerId(ids: number): number {
@@ -353,9 +371,15 @@ export class Db {
 
       const [loose] = await tx.sql.fixed("looseCount");
 
+      const copied = packs.map((p) => {
+        const count = Number.parseInt(p.head, 16);
+
+        return { id: p.id, bytes: p.bytes, rows: p.rows ?? count, count };
+      });
+
       return {
-        objects: packs.reduce((n, p) => n + p.rows, loose?.n ?? 0),
-        packs: packs.map((p) => ({ id: p.id, bytes: p.bytes, rows: p.rows, count: Number.parseInt(p.head, 16) })),
+        objects: copied.reduce((n, p) => n + p.rows, loose?.n ?? 0),
+        packs: copied,
         lastLoose: loose?.last ?? 0,
       };
     });
@@ -363,6 +387,10 @@ export class Db {
 
   storedBytes(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
     return this.#packs.bytesBetween(pack, from, to);
+  }
+
+  sharedRuns(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
+    return this.#packs.runsBetween(pack, from, to);
   }
 
   storedEntries(list: Packed[]): Promise<Buffer[]> {
@@ -534,6 +562,12 @@ export class Db {
     return rows.map((r) => r.oid);
   }
 
+  async nearestAncestors(oids: string[], most: number): Promise<string[]> {
+    if (this.meter.left("bytes") < most * PARENT_INDEX_ID_COST_BYTES) return [];
+
+    return (await this.sql.charged(this.meter, "nearestAncestors", oids, most)).map((r) => r.oid);
+  }
+
   async singleParentLine(oid: string, most: number): Promise<{ oid: string; n: number }> {
     const [end] = await this.sql.charged(this.meter, "singleParentLine", oid, most);
 
@@ -585,10 +619,49 @@ export class Db {
     return out;
   }
 
-  async meta(k: string): Promise<string | null> {
+  async meta(k: MetaKey): Promise<string | null> {
     const [r] = await this.sql.fixed("meta", k);
 
     return r?.v ?? null;
+  }
+
+  async firstParentPage(oid: string, most: number): Promise<string[]> {
+    const rows = await this.sql.charged(this.meter, "firstParentPage", oid, most);
+
+    return rows.map((r) => r.oid);
+  }
+
+  async *bodiesInOrder(oids: string[]): AsyncGenerator<[string, Body | undefined]> {
+    const sized = new Map((await this.lookUp(oids)).map((row) => [row.oid, row]));
+
+    for (const batch of runs(oids, (oid) => sized.get(oid)?.size ?? 0)) {
+      const objects = batch.flatMap((oid) => sized.get(oid) ?? []);
+      const bodies = new Map<string, Body>();
+
+      for await (const body of this.bodies(objects)) bodies.set(body.oid, body);
+
+      for (const oid of batch) yield [oid, bodies.get(oid)];
+    }
+  }
+
+  async namedReadRef(head: string, name: string, readBody: boolean): Promise<{ name: string; oid: string; body: Buffer | null } | null> {
+    const [ref] = await this.sql.charged(this.meter, "namedReadRef", head, name, readBody, readBody ? this.#sqlBytes() : 0);
+
+    if (!ref) return null;
+
+    const body = ref.compressedHex === null ? null : decompress(Buffer.from(ref.compressedHex, "hex"), ref.size);
+
+    return { name: ref.name, oid: ref.oid, body };
+  }
+
+  publishedObjectOfType(oid: string, type: ObjectType): Promise<GitObject | null> {
+    return this.#body(oid, "stored", true, type);
+  }
+
+  async fileBytes(oid: string, published: boolean): Promise<Buffer | null> {
+    const object = await this.#body(oid, "stored", published, published ? "blob" : undefined, true);
+
+    return object?.data ?? null;
   }
 }
 
@@ -603,6 +676,14 @@ export interface NewObject {
 export class Tx extends Db {
   putParents(rows: [string, string][]): Promise<void> {
     return insertParentRows(this.sql, rows);
+  }
+
+  async storedAlready(oids: string[]): Promise<Set<string>> {
+    const stored = new Set<string>();
+
+    for (const part of chunks(oids, READ_BATCH_IDS)) for (const r of await this.sql.fixed("storedAlready", part)) stored.add(r.oid);
+
+    return stored;
   }
 
   async putObjects(rows: NewObject[]): Promise<void> {

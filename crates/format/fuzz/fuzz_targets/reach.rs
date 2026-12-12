@@ -117,8 +117,13 @@ fuzz_target!(|data: &[u8]| {
     } else {
         usize::from(bytes.next()) * 64
     };
-    let Ok(mut reach) = Reach::new(&targets, scope, Limits { max_bytes }) else {
-        return;
+    let limits = Limits { max_bytes };
+    let mut reach = match scope {
+        Scope::History => match Reach::history(&targets, limits) {
+            Ok(reach) => reach,
+            Err(_) => return,
+        },
+        Scope::Everything => Reach::everything(limits),
     };
     let tips = picked(bytes.next());
 
@@ -298,14 +303,9 @@ fn marked(bytes: &mut Bytes<'_>) {
 
     let at = |id: &ObjectId| usize::from(id.0[0] - 1);
     let refs = picked(bytes.next());
-    let mut reach = Reach::new(
-        &[],
-        Scope::Everything,
-        Limits {
-            max_bytes: usize::MAX,
-        },
-    )
-    .unwrap();
+    let mut reach = Reach::everything(Limits {
+        max_bytes: usize::MAX,
+    });
 
     reach.tips(&refs).unwrap();
 

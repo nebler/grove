@@ -2,18 +2,19 @@ import {
   type CreateOpts, type ForkOpts, type ForkPolicy, type ListOpts, Namespace, type RepoHost, checkName, checkScope, checkText, checkTtl,
   createOpts, createRepo, createResult, deleteRepo, finishDeletes, forkOpts, forkRepo, listOpts, listResult, repoInfo,
 } from "grove-artifacts";
-import { BusyError, LimitError, type Sql } from "grove-store";
+import { BusyError, ERROR_TEXT_LIMIT, LimitError, type Sql } from "grove-store";
 import { RivetError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
-import { action } from "./errors.js";
+import { action } from "./artifacts-errors.js";
+import { isActorNotFound } from "./errors.js";
 import { actorLog } from "./log.js";
-import { retryingOverload } from "./overload.js";
+import type { RepoRoute } from "./front-door.js";
+import { forkActor, retryingOverload } from "./overload.js";
 import type { Registry } from "./registry.js";
 import type { RepoInput } from "./repo.js";
 
 const PUBLIC_URL = process.env.GROVE_PUBLIC_URL ?? "http://127.0.0.1:8787";
 const NAMESPACE_ACTION_TIMEOUT_MS = 10 * 60_000;
-const ERROR_TEXT_LIMIT = 300;
 
 interface NamespaceVars {
   ns: Namespace | null;
@@ -59,15 +60,7 @@ export function rivetHost(repos: RepoActors, ns: string): RepoHost {
     fork: async (from, to, policy) => {
       const source = await repos.get([ns, from]).resolve();
 
-      try {
-        await retryingOverload(() => repos.fork(source, { key: [ns, to] }));
-      } catch (e) {
-        if (!RivetError.isRivetError(e)) throw e;
-
-        if (e.code === "fork_too_deep") return "too-deep";
-
-        if (e.code !== "duplicate_key") throw e;
-      }
+      if (await forkActor(() => repos.fork(source, { key: [ns, to] })) === "too-deep") return "too-deep";
 
       await sealRepo(repos.get([ns, to]), policy);
 
@@ -92,7 +85,7 @@ export function rivetHost(repos: RepoActors, ns: string): RepoHost {
       try {
         await repos.get([ns, id]).destroy();
       } catch (e) {
-        if (!(RivetError.isRivetError(e) && e.code === "not_found")) throw e;
+        if (!(e instanceof Error && isActorNotFound(e))) throw e;
       }
     },
   };
@@ -147,7 +140,11 @@ export const namespace = actor({
     createToken: (c, repo: string, scope?: "read" | "write", ttl?: number) => action(() => namespaceOf(c).createToken(checkName(repo), checkScope(scope), checkTtl(ttl))),
     listTokens: (c, repo: string) => action(() => namespaceOf(c).listTokens(checkName(repo))),
     revokeToken: (c, repo: string, tokenOrId: string) => action(() => namespaceOf(c).revokeToken(checkName(repo), checkText(tokenOrId, "tokenOrId"))),
-    checkToken: (c, id: string, token: string) => namespaceOf(c).checkToken(id, token),
+    gitRoute: (c, name: string, token: string | null): Promise<RepoRoute> => action(async () => {
+      const { id, access } = await namespaceOf(c).gitRoute(checkName(name), token === null ? null : checkText(token, "token"));
+
+      return { id, access: access === null ? null : access.write ? "write" : "read" };
+    }),
     pushed: (c, id: string, at: string) => namespaceOf(c).pushed(checkText(id, "id"), checkText(at, "at")),
   },
 });

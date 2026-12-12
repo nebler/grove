@@ -18,4 +18,6 @@ export interface Limits {
   maxPushInflatedBytes?: number;
 }
 
+export const defaultLimits: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+
 export const unlimited: Limits = { maxPushBytes: Infinity, maxObjects: Infinity, maxFileBytes: Infinity, maxRefBytes: Infinity };

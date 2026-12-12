@@ -430,6 +430,32 @@ const name = "napi";
       );
     });
 
+    test("an offer takes bodies alone: a batch with any other answer in it is the binding's bad answers, and none of its bodies is taken", () => {
+      const badAnswers = { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" };
+      const tree = body(ID("1"), "r", treeBody());
+
+      const others: [string, Buffer][] = [
+        ["missing", missing(ID("b"))],
+        ["a blob", blobThere(ID("b"))],
+        ["whole", whole(ID("b"), "c")],
+        ["a budget spent", Buffer.from(`${ID("b")}s`)],
+        ["unread of a type", Buffer.from(`${ID("b")}ur`)],
+        ["of no kind", Buffer.from(`${ID("b")}x`)],
+        ["a body cut short", body(ID("b"), "r", treeBody()).subarray(0, 45)],
+        ["a body under an id in uppercase", body(ID("B"), "r", treeBody())],
+      ];
+
+      const check = new binding.CheckWalk(WIDE);
+
+      assert.deepEqual(
+        others.map(([what, other]) => [what, thrownBy(() => check.offer(Buffer.concat([tree, other])))]),
+        others.map(([what]) => [what, badAnswers]),
+      );
+      check.offer(body(ID("a"), "c", commitBody(ID("1"))));
+      check.root(packed([ID("a")]));
+      assert.deepEqual(asked(check.step(400)), [ID("1")]);
+    });
+
     test("an object answered as a blob is a blob: a branch's root answered so is refused for its type", () => {
       const check = new binding.CheckWalk(WIDE);
 
@@ -566,12 +592,14 @@ const name = "napi";
         [
           thrownBy(() => new binding.CheckWalk(WIDE).root(shared)),
           thrownBy(() => check.answer(shared)),
+          thrownBy(() => check.offer(shared)),
           thrownBy(() => check.reached(shared)),
           thrownBy(() => check.kept(shared, "gitmodules")),
           thrownBy(() => check.kept(packed([ID("b")]), "gitmodules", shared)),
+          thrownBy(() => check.judge(shared, "gitmodules", Buffer.alloc(0))),
           thrownBy(() => check.judge(packed([ID("b")]), "gitmodules", shared)),
         ],
-        [fault, fault, fault, fault, fault, fault],
+        [fault, fault, fault, fault, fault, fault, fault, fault],
       );
     });
 

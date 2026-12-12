@@ -1,10 +1,10 @@
-import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
-import { ROOT_COMMIT_PARENT, type Sized, type SizedForCheck } from "../db.js";
+import { CHECK_BYTES, OFFER_RUN_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
+import { type FoundForCheck, ROOT_COMMIT_PARENT, type Sized } from "../db.js";
 import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
-import { OID_HEX_BYTES, type ObjectType, type WalkBodyType } from "./objects.js";
-import { Answers, packIds, unpackIds } from "./walk-wire.js";
+import type { ObjectType, WalkBodyType } from "./objects.js";
+import { Answers, packIds, unpackIds, unpackParentPairs, unpackSpecialFiles } from "./walk-wire.js";
 
 export interface Want {
   oid: string;
@@ -16,7 +16,7 @@ export type Checked = { ok: true; checked: string[]; parents: Iterable<[string, 
 export interface CheckStore {
   pushed(oid: string): { type: ObjectType; data?: Buffer } | undefined;
   charge(bytes: number): void;
-  lookUp(oids: string[]): Promise<SizedForCheck[]>;
+  lookUp(oids: string[]): Promise<FoundForCheck[]>;
   bodies(items: Sized[]): AsyncIterable<{ oid: string; type: WalkBodyType; data: Buffer }>;
   verdicts(oids: string[]): Promise<Map<string, string | null>>;
   blob(oid: string): Promise<Buffer | null>;
@@ -24,6 +24,7 @@ export interface CheckStore {
 }
 
 export interface Checks {
+  offer(oid: string, type: WalkBodyType, data: Buffer): boolean;
   check(store: CheckStore, root: Want, old: string | null): Promise<Checked>;
   forget(): void;
   close(): void;
@@ -54,6 +55,7 @@ function guarded(check: Check): Check {
     root: (id, mustBe) => call(() => check.root(id, mustBe)),
     step: (maxIds) => call(() => check.step(maxIds)),
     answer: (answers) => call(() => check.answer(answers)),
+    offer: (bodies) => call(() => check.offer(bodies)),
     specials: () => call(() => check.specials()),
     kept: (id, kind, problem) => call(() => check.kept(id, kind, problem)),
     judge: (id, kind, blob) => call(() => check.judge(id, kind, blob)),
@@ -68,43 +70,17 @@ function guarded(check: Check): Check {
   };
 }
 
-const SPECIAL_FILE_RECORD_BYTES = OID_HEX_BYTES + 1;
-const GITMODULES_CODE = "m";
-
 interface SpecialVerdict {
   oid: string;
   kind: SpecialFile;
   problem: string | null;
 }
 
-function specialsOf(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }[] {
-  const text = Buffer.from(packedFiles.buffer, packedFiles.byteOffset, packedFiles.byteLength).toString("latin1");
-  const out: { oid: string; kind: SpecialFile }[] = [];
-
-  for (let at = 0; at < text.length; at += SPECIAL_FILE_RECORD_BYTES) {
-    const kindAt = at + OID_HEX_BYTES;
-
-    out.push({ oid: text.slice(at, kindAt), kind: text[kindAt] === GITMODULES_CODE ? "gitmodules" : "gitattributes" });
-  }
-
-  return out;
-}
-
 function* parentPages(check: Check, count: number, isCurrent: () => boolean): Generator<[string, string][]> {
   for (let start = 0; start < count; start += READ_BATCH_IDS) {
     if (!isCurrent()) throw new Error("parent rows belong to an earlier check");
 
-    const ids = unpackIds(check.parents(start, READ_BATCH_IDS));
-    const rows: [string, string][] = [];
-
-    for (let i = 0; i < ids.length; i += 2) {
-      const oid = ids[i]!;
-      const parent = ids[i + 1]!;
-
-      rows.push([oid, oid === parent ? ROOT_COMMIT_PARENT : parent]);
-    }
-
-    yield rows;
+    yield unpackParentPairs(check.parents(start, READ_BATCH_IDS)).map(([oid, parent]): [string, string] => [oid, parent ?? ROOT_COMMIT_PARENT]);
   }
 }
 
@@ -152,7 +128,7 @@ async function answerStoredIds(store: CheckStore, answers: Answers, oids: string
 }
 
 async function answerSpecialFiles(check: Check, store: CheckStore, verdicts: SpecialVerdict[]): Promise<void> {
-  const files = specialsOf(check.specials());
+  const files = unpackSpecialFiles(check.specials());
   const saved = await store.verdicts([...new Set(files.map((f) => f.oid))]);
   let lastBlob: { oid: string; data: Buffer | null } | undefined;
 
@@ -214,12 +190,16 @@ const codeOf = (e: Error) => ("code" in e ? String(e.code) : "none");
 export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void, maxBytes = CHECK_BYTES): NewChecks {
   return () => {
     let check: Check | undefined;
+    let offers: Answers | undefined;
+    let takesOffers = true;
     let generation = Symbol();
 
     const closeCheck = () => {
       const c = check;
 
       check = undefined;
+      offers = undefined;
+      takesOffers = false;
       generation = Symbol();
 
       if (!c) return;
@@ -231,10 +211,34 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
       }
     };
 
+    const offering = (give: (offers: Answers) => void): boolean => {
+      if (!takesOffers) return false;
+
+      const walk = (check ??= guarded(newCheck({ maxBytes })));
+
+      offers ??= new Answers({ answer: (bodies) => walk.offer(bodies) }, OFFER_RUN_BYTES);
+
+      try {
+        give(offers);
+
+        return true;
+      } catch (e) {
+        closeAfterError(closeCheck);
+
+        if (e instanceof CoreCheckFailed && e.error instanceof LimitError) return false;
+
+        throw e instanceof CoreCheckFailed ? e.error : e;
+      }
+    };
+
     return {
+      offer: (oid, type, data) => offering((offers) => offers.body(oid, type, data)),
       async check(store, root, old) {
         const current = Symbol();
 
+        offering((offers) => offers.flush());
+        takesOffers = false;
+        offers = undefined;
         generation = current;
         check ??= guarded(newCheck({ maxBytes }));
 
@@ -256,6 +260,8 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
       },
       forget: () => {
         generation = Symbol();
+        offers = undefined;
+        takesOffers = false;
         check?.forget();
       },
       close: closeCheck,

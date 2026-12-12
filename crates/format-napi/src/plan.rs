@@ -167,7 +167,7 @@ fn planned(state: &mut HandleState<Selecting>, thin: bool) -> CallOutcome<Plan> 
         Err(outcome) => return outcome,
     };
 
-    if let Err(e) = walk.select.selected() {
+    if let Err(e) = walk.select.check_finished() {
         *state = HandleState::Open(walk);
         return CallOutcome::Returned(Err(Refusal::Walk(e).into()));
     }

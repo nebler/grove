@@ -116,7 +116,7 @@ export async function withSource() {
   await createRepo(s.ns, s.host, "src", createOpts({ description: "source" }));
 
   const src = await repoOf(s, "src");
-  const { commit } = await src.commit({ changes: { a: "1" }, message: "1" });
+  const { commit } = await src.commit({ expect: "any", changes: { a: "1" }, message: "1" });
 
   await src.updateRefs([{ name: "refs/heads/feature", expect: null, to: commit }]);
 
@@ -128,7 +128,7 @@ export async function withTwoSources() {
 
   for (const name of ["a", "b"]) {
     await createRepo(s.ns, s.host, name, createOpts({}));
-    await (await repoOf(s, name)).commit({ changes: { [name]: name }, message: name });
+    await (await repoOf(s, name)).commit({ expect: "any", changes: { [name]: name }, message: name });
   }
 
   return s;

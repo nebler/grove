@@ -14,7 +14,7 @@ arg      30 MiB   10689 ms  client RSS +1086 MiB  rivetkit.internal_error: (byte
 result   12 MiB    2430 ms  client RSS + 114 MiB  core.internal_error: An internal error occurred
 ```
 Source: `src/common/encoding.ts`, `base64EncodeUint8Array`, appends characters byte by byte before `btoa`. Run without `32` for defaults. Results log "gateway tunnel connection closed"; the cause remains unknown.
-grove uses Buffer base64 in [releases.ts](../packages/rivet/src/releases.ts) and caps artifacts at 10 MiB in [app.ts](../packages/rivet/src/app.ts).
+grove uses Buffer base64 in [releases.ts](../packages/rivet/src/releases.ts) and caps artifacts at 10 MiB in [limits.ts](../packages/rivet/src/limits.ts).
 Can actions carry binary bytes, and what gateway limit does a 12 MiB result reach?
 
 ## Raw requests share the action timeout
@@ -26,7 +26,7 @@ $ node repros/03b-request-timeout.mjs
  the timed-out onRequest handler: its request's signal aborted at 2996 ms; the handler reached its end at 6001 ms
 ```
 Source: `src/registry/runtime.ts` declares `onRequestTimeoutMs`; actor option wiring in `src/registry/native.ts` passes only `actionTimeoutMs`.
-grove sets ten minutes in [repo.ts](../packages/rivet/src/repo.ts) and [namespace.ts](../packages/rivet/src/namespace.ts).
+grove sets ten minutes in [repo.ts](../packages/rivet/src/repo.ts), [namespace.ts](../packages/rivet/src/namespace.ts) and [workspace.ts](../packages/rivet/src/workspace.ts).
 Can raw requests get a separate timeout, and should handlers use `req.signal` to cancel work?
 
 ## Unreachable engine metadata retries without end
@@ -67,6 +67,26 @@ $ node --expose-gc repros/07-memory-after-request.mjs
 grove lets actors sleep; [dev.sh](../scripts/dev.sh) caps the VFS page cache at 1,024 pages and leaves the pager's caches at their defaults ([measurement](perf.md#where-the-memory-is-2026-11-18)).
 What holds the request's ArrayBuffers until sleep, and the engine's memory afterwards?
 
+## A streamed response keeps every chunk until it ends
+
+In [five rounds of four concurrent workerd clones](perf.md#five-rounds-with-the-rivetkit-response-pump-2026-12-12)
+on a real engine, the patch reduced median peak ArrayBuffers from 309.9 MiB to 73.8 MiB
+when grove passed chunks straight through. With grove's buffer reuse in place the two ranges
+overlapped. The [raw measurements](response-pump-2026-12-12.json) include all 20 runs.
+
+[Run the adapter test and candidate patch](../repros/README.md#test-the-rivetkit-adapter) against RivetKit 3.1.1. On Node 24.23.0 the adapter retained all 100 one-MiB buffers during the last write. With a single cancellation listener it retained one. The test substitutes the native receiver, so it measures the JavaScript adapter alone.
+
+`pumpResponseBody` awaits `Promise.race([reader.read().then(…), cancelled])` once a chunk, and `cancelled` settles only when the native receiver is dropped: each race leaves on it a reaction that keeps that race's result, and so the chunk, reachable while it is pending. A streamed response holds its whole body in ArrayBuffers that a collection does not free, whatever the client has taken; in grove they were freed when the response ended.
+```text
+$ node --expose-gc repros/11-response-chunks.mjs
+read raced against cancelled  100 chunks of 1 MiB written  ArrayBuffers after GC 100 MiB
+$ node --expose-gc repros/11-response-chunks.mjs alone
+read awaited alone           100 chunks of 1 MiB written  ArrayBuffers after GC   1 MiB
+```
+Source: `src/registry/native-http.ts:117-147` (`pumpResponseBody`, and `writeResponseChunk` above it, which awaits a `write` per 64 KiB); on the `onRequest` path (`native.ts:5281`) each `write` goes straight to the native `HttpResponseBodyStream.write`, which copies the bytes (`data.to_vec()`, `rivetkit-napi/src/http.rs:77-90` in Rivet v3.1.1's source) before its promise resolves; `src/registry/napi-runtime.ts:208`'s `Buffer.from` is the copy of the `registry.listen()` path. The script copies that loop and starts no engine. In grove on a local engine, four clones at once of an 80 MiB pack held 317 to 338 MiB of ArrayBuffers that forced collections did not free, all of it gone when the responses ended; the front door's buffers were empty and the clients 22 to 25 MiB behind the actor ([measurement](perf.md#what-four-clones-at-once-hold-on-rivet-2026-12-10)).
+grove's [pumped.ts](../packages/rivet/src/pumped.ts) hands the pump every chunk of a response in one buffer it writes again, which holds only because `onRequest` always gets a native body stream (`call_request` sets it, `rivetkit-napi/src/http.rs:191`), so the body is never read whole with `arrayBuffer()` (`native-http.ts:216`, a fallback that would corrupt any body of more than one chunk through the one buffer), and the pump asks for a chunk after the native `write` has copied the one before.
+Can the pump wait for cancellation without racing it against each read?
+
 ## The engine's block cache keeps what was written
 
 The engine's cold store keeps one bounded block cache for its whole process, shared by every database and kept across an actor's sleep: that is its design, so that later reads find blocks in memory. Its measured consequence for one small host: in one fresh-container Linux run, an actor wrote 128 MiB; 40 s after sleep the engine held 220 MiB more anonymous memory than before, while its block-cache gauge read 132 MiB. In one fresh-container run per configuration, engine anon remained 117 MiB above its start with the block cache capped at 32 MiB, 108 MiB with that cap and a 64 MiB unflushed budget, and 243 MiB with only the unflushed budget capped. The host's pager cache held 136 MiB until the actor slept, in each run.
@@ -80,7 +100,7 @@ slept, 40 s later          engine RSS  173 MiB, anonymous  133 MiB, block cache 
 ```
 Each command runs in its own new container, so each starts with empty engine storage ([repros/README.md](../repros/README.md#10-the-engines-caches-after-a-write)); each peak column is its own sampled maximum.
 Source at tag v3.1.1 (commit `319e4d2`, which the tag resolves to): the cold store's caches default to 512 MiB of data blocks, 512 MiB of metadata and 1 GiB of unflushed memtables, "up to 2 GiB together" for these three budgets, not for the whole engine (`engine/packages/config/src/config/depot.rs:656`, `:709`, `:713`, `:718`), under the config key `storage` (`engine/packages/config/src/config/mod.rs:68`); the block and metadata caches are shared by every database of the process and a closed database's entries age out of the LRU (`engine/packages/env/src/backends/production/slatedb.rs:121-128`). The embedded engine is started without clearing the environment (`rivetkit-rust/packages/engine-process/src/lib.rs:236-239`), and the engine's configuration reads `RIVET`-prefixed variables with `__` as separator over its files (`engine/packages/config/src/lib.rs:79-84`), so `RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES` reaches it; it does not reconfigure an engine running elsewhere. SlateDB pauses writes while unflushed bytes exceed their budget (`vendor/slatedb/out/src/config.rs:823-827`). The host's pager cache is process-wide, 256 MiB by default, and an idle database outside an explicit transaction is eligible for release after 30 s (`engine/packages/sqlite-embedded/src/optimization_flags.rs:19`, `:21`; `worker.rs:1226`, its timer at `worker.rs:643-647`).
-After three workerd-sized pushes in grove's measured workloads, engine anon was 805–811 MiB with defaults and 186–192 MiB with both caps, from two fresh instances per configuration; one fresh instance with only the block cache capped held 192 MiB. The six-push medians were 18.9 and 19.1 s (defaults, both caps), and six-clone medians 7.39 and 7.19 s; [scripts/dev.sh](../scripts/dev.sh) now sets the block cache cap alone for its embedded engine ([measurement](perf.md#where-a-pushs-memory-goes-on-rivet-2026-11-24-34e05ee)). Of the repro's increase above baseline, about 88 MiB with the defaults, 85 with the block cache cap, 111 with the unflushed budget cap and 76 with both was not explained by the block-cache gauge; it was not attributed.
+After three workerd-sized pushes in grove's measured workloads, engine anon was 805–811 MiB with defaults and 186–192 MiB with both caps, from two fresh instances per configuration; one fresh instance with only the block cache capped held 192 MiB. The six-push medians were 18.9 and 19.1 s (defaults, both caps), and six-clone medians 7.39 and 7.19 s; `startGrove` ([start.ts](../packages/rivet/src/start.ts)) now sets the block cache cap alone for the engine it embeds ([measurement](perf.md#where-a-pushs-memory-goes-on-rivet-2026-11-24-34e05ee)). Of the repro's increase above baseline, about 88 MiB with the defaults, 85 with the block cache cap, 111 with the unflushed budget cap and 76 with both was not explained by the block-cache gauge; it was not attributed.
 These are bounded process-wide caches that can benefit later reads; actor sleep does not close the engine. Could the embedded defaults or an idle cache policy trade some of that reuse for lower memory on small hosts?
 
 ## Forks need transition retries and stop at depth 16
@@ -107,7 +127,7 @@ client: first byte sent at 0 ms, last byte sent at 3449 ms; answer 200 ok
 handler: entered at 21 ms, first chunk at 22 ms, last at 3468 ms; 1024 chunks, 67108864 bytes
 ```
 Source: `src/client/raw-utils.ts`, `prepareRetryableInit`, buffers streams. `src/registry/native-http.ts`, `buildNativeHttpRequest`, streams actor input. This probe tests the gateway.
-grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/store/src/git-http.ts) chooses to buffer the bounded push body.
+grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/git/src/git-http.ts) chooses to buffer the bounded push body.
 Can the client wrapper send a stream without first buffering it?
 
 ## A failed serve ends the process

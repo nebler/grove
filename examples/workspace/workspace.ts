@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConflictError, Repository } from "../../packages/store/src/index.js";
+import { ConflictError, Repository } from "grove-store";
 import { type SqliteFile, sqliteFile } from "./sqlite.js";
 
 const dir = mkdtempSync(join(tmpdir(), "workspace-"));

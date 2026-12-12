@@ -1,13 +1,26 @@
 import { setup } from "rivetkit";
-import { ConfigError, createAdmission } from "./admission.js";
+import { createAdmission } from "./admission.js";
 import { appActor } from "./app.js";
-import { limitsFrom, testLimitsLine } from "./limits.js";
+import { limitsFrom } from "./limits.js";
 import { namespace } from "./namespace.js";
 import { repoActor } from "./repo.js";
+import { RIVET_MAX_MESSAGE_BYTES } from "./wire-commit.js";
+import { workspaceActor } from "./workspace.js";
 
-export { ConfigError, limitsFrom, testLimitsLine };
+export { type WorkspaceActors, forkWorkspace, workspaceRemote } from "./workspace.js";
 
-const RIVET_BARE_MAX_MESSAGE_BYTES = 32 << 20;
+export { type WorkspaceClient, type WorkspaceHandle, workspaceClient } from "./workspace-client.js";
+
+const messages = { maxIncomingMessageSize: RIVET_MAX_MESSAGE_BYTES, maxOutgoingMessageSize: RIVET_MAX_MESSAGE_BYTES };
+
+export function createWorkspaceRegistry(endpoint: string | undefined) {
+  const limits = limitsFrom(process.env);
+  const admission = createAdmission(process.env.GROVE_REQUEST_MEMORY_MIB, limits);
+
+  return setup({ endpoint, use: { workspace: workspaceActor(admission, limits) }, ...messages });
+}
+
+export type WorkspaceRegistry = ReturnType<typeof createWorkspaceRegistry>;
 
 export function createRegistry(
   requestMemoryEnv: string | undefined = process.env.GROVE_REQUEST_MEMORY_MIB,
@@ -18,9 +31,8 @@ export function createRegistry(
 
   return setup({
     endpoint,
-    use: { repo: repoActor(admission, limits), namespace, app: appActor(admission) },
-    maxIncomingMessageSize: RIVET_BARE_MAX_MESSAGE_BYTES,
-    maxOutgoingMessageSize: RIVET_BARE_MAX_MESSAGE_BYTES,
+    use: { repo: repoActor(admission, limits), namespace, app: appActor(admission), workspace: workspaceActor(admission, limits) },
+    ...messages,
   });
 }
 

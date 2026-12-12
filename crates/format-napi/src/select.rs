@@ -5,11 +5,8 @@ use super::handle::{
 };
 use super::plan::PlanWalk;
 use super::values::{js_number, size};
-use super::walk::{
-    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, ids_of, read_answers,
-    read_body_answer, read_object_type,
-};
-use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
+use super::walk::{AnswerTag, ID_HEX_LEN, WalkLimits, hex_of, ids_of, read_answers};
+use grove_format::walk::{Limits, Page, Reach, Select, SelectStep, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, JsNumber, JsString, JsTypedArray, Result};
 use napi_derive::napi;
@@ -200,33 +197,18 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Cal
 fn answer_all(select: &mut Select, packed: &[u8]) -> StdResult<(), Refusal> {
     select.check_unbroken()?;
 
-    read_answers(packed, parse_answer, |id, found| select.answer(id, found))
+    read_answers(packed, answer_accepts, |id, found| select.answer(id, found))
 }
 
-fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
-    let (id_hex, rest) = packed
-        .split_first_chunk::<ID_HEX_LEN>()
-        .ok_or(Fault::BadAnswers)?;
-    let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
-        AnswerTag::Missing => (Found::Missing, rest),
-        AnswerTag::UnreadTyped => {
-            let (kind, remaining) = read_object_type(rest)?;
-
-            (Found::Unread(kind), remaining)
-        }
-        AnswerTag::Spent | AnswerTag::UnreadBlob | AnswerTag::WholeTyped => {
-            return Err(Fault::BadAnswers);
-        }
-        AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
-        AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
-        AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
-    };
-
-    Ok(ParsedAnswer {
-        answer: Answer { id_hex, found },
-        remaining,
-    })
+fn answer_accepts(tag: AnswerTag) -> bool {
+    match tag {
+        AnswerTag::Missing
+        | AnswerTag::UnreadTyped
+        | AnswerTag::CommitBody
+        | AnswerTag::TreeBody
+        | AnswerTag::TagBody => true,
+        AnswerTag::Spent | AnswerTag::UnreadBlob | AnswerTag::WholeTyped => false,
+    }
 }
 
 #[cfg(test)]
@@ -235,8 +217,9 @@ mod tests {
 
     use super::*;
     use crate::handle::{CallOutcome, HandleState, run_or_poison};
-    use crate::walk::Answers;
+    use crate::walk::{Answer, Answers};
     use grove_format::object::{ObjectId, ObjectType};
+    use grove_format::walk::{Found, Read};
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -263,7 +246,7 @@ mod tests {
             body,
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, parse_answer)
+        let read: Vec<_> = Answers::new(&packed, answer_accepts)
             .map(|answer| {
                 answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
             })
@@ -282,11 +265,12 @@ mod tests {
         for bad in [
             [hex(A), vec![b's']].concat(),
             [hex(A), vec![b'b']].concat(),
+            [hex(A), vec![b'w', b'c']].concat(),
             [hex(A), vec![b'u', b'x']].concat(),
             [hex(A), vec![b'u']].concat(),
         ] {
             assert_eq!(
-                Answers::new(&bad, parse_answer).last(),
+                Answers::new(&bad, answer_accepts).last(),
                 Some(Err(Fault::BadAnswers)),
                 "{bad:?}"
             );

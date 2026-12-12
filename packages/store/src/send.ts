@@ -17,6 +17,7 @@ export interface SendOptions {
   ofs: boolean;
   thin: boolean;
   includeTag?: boolean;
+  shared?: boolean;
 }
 
 export interface PackStream {
@@ -36,7 +37,7 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
   if (copy) {
     log.info("fetch planned", { objects: copy.objects, packs: copy.packs.length, stored: true, ms: Math.round(performance.now() - t) });
 
-    return { objects: copy.objects, chunks: storedPack(d, copy) };
+    return { objects: copy.objects, chunks: storedPack(d, copy, opts.shared ?? false) };
   }
 
   const planned = await selected(d, wants, common, { includeTag: opts.includeTag ?? false, thin: opts.thin });
@@ -102,7 +103,7 @@ async function readyToSend(d: Db, run: Entry[], found: Map<string, Sendable>, ba
   return ready;
 }
 
-async function* storedPack(d: Db, copy: StoredCopy): AsyncGenerator<Buffer> {
+async function* storedPack(d: Db, copy: StoredCopy, shared: boolean): AsyncGenerator<Buffer> {
   const sha = createHash("sha1");
   let written = 0;
 
@@ -116,7 +117,9 @@ async function* storedPack(d: Db, copy: StoredCopy): AsyncGenerator<Buffer> {
 
   for (const p of copy.packs) {
     if (p.rows === p.count) {
-      for await (const b of d.storedBytes(p.id, PACK_HEADER_BYTES, p.bytes - PACK_TRAILER_BYTES)) yield hashed(b);
+      const [from, to] = [PACK_HEADER_BYTES, p.bytes - PACK_TRAILER_BYTES];
+
+      for await (const b of shared ? d.sharedRuns(p.id, from, to) : d.storedBytes(p.id, from, to)) yield hashed(b);
 
       written += p.rows;
       continue;

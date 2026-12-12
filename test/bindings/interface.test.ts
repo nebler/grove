@@ -53,13 +53,34 @@ describe("napi: the interface", () => {
 
     assert.deepEqual(methodsOf(api.PackStream), ["charged", "close", "constructor", "counts", "feed", "finish", "giveBase", "noBase", "read"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
-    assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
+    assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "offer", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
     assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "page", "plan", "step", "work"]);
 
     const done = new api.SelectWalk({ maxBytes: 1 << 20 }, new Uint8Array(0), new Uint8Array(0), false);
 
     done.step(1);
     assert.deepEqual(methodsOf(done.plan(false).constructor), ["answer", "close", "constructor", "deltas", "entries", "ids", "objects", "step", "work"]);
+  });
+
+  test("a method the loader hands to the addon unwrapped, so with no refusal of a SharedArrayBuffer, is one of these, which take no bytes", () => {
+    const unwrapped = (c: { prototype: object }) =>
+      Object.getOwnPropertyNames(Object.getPrototypeOf(c.prototype))
+        .filter((method) => !Object.hasOwn(c.prototype, method))
+        .toSorted();
+
+    const done = new api.SelectWalk({ maxBytes: 1 << 20 }, new Uint8Array(0), new Uint8Array(0), false);
+
+    done.step(1);
+    assert.deepEqual(
+      [unwrapped(api.PackStream), unwrapped(api.ReachWalk), unwrapped(api.CheckWalk), unwrapped(api.SelectWalk), unwrapped(done.plan(false).constructor)],
+      [
+        ["charged", "close", "counts", "finish", "noBase"],
+        ["close", "step", "work"],
+        ["checked", "close", "forget", "parentCount", "parents", "refusal", "specials", "step", "work"],
+        ["close", "ids", "step", "work"],
+        ["close", "deltas", "entries", "ids", "objects", "step", "work"],
+      ],
+    );
   });
 
   test("an argument of the wrong type is refused with an Error that has napi's status as its code and no blame, so it is never taken for the pusher's input", () => {

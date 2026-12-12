@@ -1,0 +1,62 @@
+--- a/src/registry/native-http.ts
++++ b/src/registry/native-http.ts
+@@ -121,6 +121,20 @@
+-	// Awaiting each write applies native-side backpressure. Racing the next read
+-	// against cancellation also stops an otherwise unbounded SSE response when
+-	// its downstream receiver disappears.
+-	const cancelled = stream
+-		.cancelled()
+-		.then(() => ({ cancelled: true }) as const);
++	let active = true;
++	let disconnected: { error?: unknown } | undefined;
++
++	function disconnect(reason: { error?: unknown }) {
++		if (!active) return;
++
++		disconnected = reason;
++		void reader
++			.cancel(
++				reason.error ??
++					new Error("native http response stream receiver dropped"),
++			)
++			.catch((error) => {
++				logger().debug({
++					msg: "failed to cancel native http response reader",
++					error,
++				});
++			});
++	}
++
+@@ -127,0 +142,4 @@
++		void stream.cancelled().then(
++			() => disconnect({}),
++			(error) => disconnect({ error }),
++		);
+@@ -129,20 +147,3 @@
+-			const read = reader
+-				.read()
+-				.then((next) => ({ cancelled: false, next }) as const);
+-			const result = await Promise.race([read, cancelled]);
+-			if (result.cancelled) {
+-				// Web Streams closes pending reads before waiting for the source's cancel
+-				// callback. Do not let an arbitrary user cancel promise retain the native
+-				// request and connection cleanup indefinitely.
+-				void reader
+-					.cancel(
+-						new Error(
+-							"native http response stream receiver dropped",
+-						),
+-					)
+-					.catch((error) => {
+-						logger().debug({
+-							msg: "failed to cancel native http response reader",
+-							error,
+-						});
+-					});
++			const next = await reader.read();
++			if (disconnected) {
++				if ("error" in disconnected) throw disconnected.error;
+@@ -151 +151,0 @@
+-			const { next } = result;
+@@ -172,0 +173 @@
++		active = false;

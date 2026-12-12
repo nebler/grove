@@ -105,7 +105,6 @@ struct Asking {
     thin: Vec<ThinBase>,
     marks: Vec<u8>,
     handed: usize,
-    unanswered: usize,
     answered: usize,
 }
 
@@ -160,7 +159,6 @@ impl Plan {
                 thin: Vec::new(),
                 marks,
                 handed: 0,
-                unanswered: 0,
                 answered: 0,
             }),
             work,
@@ -268,7 +266,6 @@ impl Plan {
                 }
 
                 a.handed = end;
-                a.unanswered = a.unanswered.checked_add(count).ok_or(broken)?;
                 count_work(&mut self.work, count)?;
 
                 Ok(Next::Bases { start, end })
@@ -315,10 +312,6 @@ impl Plan {
         }
 
         *mark = ANSWERED;
-        a.unanswered = a
-            .unanswered
-            .checked_sub(1)
-            .ok_or(WalkError::Invariant("more answers than ids out"))?;
         a.answered = a
             .answered
             .checked_add(1)

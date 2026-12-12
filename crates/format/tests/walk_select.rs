@@ -51,7 +51,8 @@ fn set(ids: &[ObjectId]) -> BTreeSet<ObjectId> {
 }
 
 #[test]
-fn an_incremental_fetch_asks_what_select_ts_asks_and_sends_what_the_client_lacks() {
+fn an_incremental_fetch_reads_the_clients_tree_beside_the_trees_it_sends_and_sends_what_the_client_lacks()
+ {
     let l = line();
     let s = l.store.select(&[l.c[2]], &[l.c[0]], false).unwrap();
 
@@ -60,8 +61,7 @@ fn an_incremental_fetch_asks_what_select_ts_asks_and_sends_what_the_client_lacks
         [
             Asked::Look(vec![l.c[0], l.c[2]]),
             Asked::Look(vec![l.c[1]]),
-            Asked::Trees(vec![l.t[0]]),
-            Asked::Trees(vec![l.t[2], l.t[1]]),
+            Asked::Trees(vec![l.t[0], l.t[2], l.t[1]]),
         ]
     );
     assert_eq!(s.selected, [l.c[2], l.c[1], l.t[2], l.t[1], l.b[2], l.b[1]]);
@@ -149,6 +149,7 @@ fn answers_in_any_order_make_the_same_selection() {
         out.extend(ask.ids().iter().map(|id| (ask.clone(), *id)));
     }
 
+    assert_eq!(select.check_finished(), Ok(()));
     assert_eq!(
         set(select.selected().unwrap()),
         set(&[l.c[2], l.c[1], l.t[2], l.t[1], l.b[2], l.b[1]])
@@ -274,7 +275,7 @@ fn a_zero_padded_gitlink_names_nothing_to_send() {
 }
 
 #[test]
-fn a_tree_the_client_has_is_neither_sent_nor_read_again() {
+fn a_tree_the_client_has_under_a_name_that_did_not_change_is_neither_sent_nor_read() {
     let mut store = Store::default();
     let s = store.blob("s");
     let d = store.tree(&[(FILE, "s", s)]);
@@ -288,15 +289,117 @@ fn a_tree_the_client_has_is_neither_sent_nor_read_again() {
 
     assert_eq!(
         sel.asked,
-        [
-            Asked::Look(vec![c1, c2]),
-            Asked::Trees(vec![t1]),
-            Asked::Trees(vec![d]),
-            Asked::Trees(vec![t2]),
-        ]
+        [Asked::Look(vec![c1, c2]), Asked::Trees(vec![t1, t2]),]
     );
     assert_eq!(sel.selected, [c2, t2, b2]);
-    assert_eq!(sel.known, set(&[t1, d, s, b1]));
+    assert_eq!(sel.known, set(&[t1, d, b1]));
+}
+
+#[test]
+fn only_the_clients_trees_at_the_paths_that_changed_are_read() {
+    let mut store = Store::default();
+    let files = ["p", "q", "r", "s"].map(|d| store.blob(d));
+    let [p, q, r, s] = files;
+    let s2 = store.blob("s2");
+    let untouched = store.tree(&[(FILE, "p", p)]);
+    let beside = store.tree(&[(FILE, "q", q)]);
+    let deep1 = store.tree(&[(FILE, "s", s)]);
+    let deep2 = store.tree(&[(FILE, "s", s2)]);
+    let mid1 = store.tree(&[
+        (DIR, "beside", beside),
+        (DIR, "deep", deep1),
+        (FILE, "r", r),
+    ]);
+    let mid2 = store.tree(&[
+        (DIR, "beside", beside),
+        (DIR, "deep", deep2),
+        (FILE, "r", r),
+    ]);
+    let t1 = store.tree(&[(DIR, "mid", mid1), (DIR, "untouched", untouched)]);
+    let t2 = store.tree(&[(DIR, "mid", mid2), (DIR, "untouched", untouched)]);
+    let c1 = store.commit(t1, &[], 1);
+    let c2 = store.commit(t2, &[c1], 2);
+    let sel = store.select(&[c2], &[c1], false).unwrap();
+
+    assert_eq!(
+        sel.asked,
+        [
+            Asked::Look(vec![c1, c2]),
+            Asked::Trees(vec![t1, t2]),
+            Asked::Trees(vec![mid2, mid1]),
+            Asked::Trees(vec![deep2, deep1]),
+        ]
+    );
+    assert_eq!(sel.selected, [c2, t2, mid2, deep2, s2]);
+    assert_eq!(sel.known, set(&[t1, mid1, untouched, beside, deep1, r, s]));
+}
+
+#[test]
+fn a_file_moved_up_from_a_directory_read_later_is_not_sent_again() {
+    let mut store = Store::default();
+    let moved = store.blob("moved");
+    let kept = store.blob("kept");
+    let deep1 = store.tree(&[(FILE, "kept", kept), (FILE, "moved", moved)]);
+    let deep2 = store.tree(&[(FILE, "kept", kept)]);
+    let a1 = store.tree(&[(DIR, "deep", deep1)]);
+    let a2 = store.tree(&[(DIR, "deep", deep2)]);
+    let t1 = store.tree(&[(DIR, "a", a1)]);
+    let t2 = store.tree(&[(DIR, "a", a2), (FILE, "moved", moved)]);
+    let c1 = store.commit(t1, &[], 1);
+    let c2 = store.commit(t2, &[c1], 2);
+    let sel = store.select(&[c2], &[c1], false).unwrap();
+
+    assert_eq!(sel.selected, [c2, t2, a2, deep2]);
+    assert_eq!(sel.known, set(&[t1, a1, deep1, kept, moved]));
+}
+
+#[test]
+fn a_root_tree_the_client_has_as_a_directory_is_not_sent_nor_what_it_names_whichever_is_read_first()
+{
+    for other in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let mut store = Store {
+            by_id: true,
+            ..Store::default()
+        };
+        let file = store.blob("file");
+        let inner = store.blob("inner");
+        let other = store.blob(other);
+        let dir = store.tree(&[(FILE, "inner", inner)]);
+        let wanted = store.tree(&[(DIR, "dir", dir), (FILE, "file", file)]);
+        let clients = store.tree(&[(DIR, "kept", wanted), (FILE, "other", other)]);
+        let c1 = store.commit(clients, &[], 1);
+        let c2 = store.commit(wanted, &[c1], 2);
+        let sel = store.select(&[c2], &[c1], false).unwrap();
+
+        assert_eq!(sel.selected, [c2]);
+        assert_eq!(sel.known, set(&[clients, wanted, other, dir, file]));
+    }
+}
+
+#[test]
+fn a_directory_renamed_and_changed_sends_its_unchanged_files_again_more_never_less() {
+    let mut store = Store::default();
+    let same = store.blob("same");
+    let old = store.blob("old");
+    let new = store.blob("new");
+    let before = store.tree(&[(FILE, "changed", old), (FILE, "same", same)]);
+    let after = store.tree(&[(FILE, "changed", new), (FILE, "same", same)]);
+    let t1 = store.tree(&[(DIR, "before", before)]);
+    let t2 = store.tree(&[(DIR, "after", after)]);
+    let c1 = store.commit(t1, &[], 1);
+    let c2 = store.commit(t2, &[c1], 2);
+    let sel = store.select(&[c2], &[c1], false).unwrap();
+
+    assert_eq!(
+        sel.asked,
+        [
+            Asked::Look(vec![c1, c2]),
+            Asked::Trees(vec![t1, t2]),
+            Asked::Trees(vec![after]),
+        ]
+    );
+    assert_eq!(sel.selected, [c2, t2, after, new, same]);
+    assert_eq!(sel.known, set(&[t1, before]));
 }
 
 #[test]
@@ -550,6 +653,7 @@ fn what_was_selected_is_said_only_once_done_and_never_after_an_error() {
     let l = line();
     let select = begun(&l);
 
+    assert_eq!(select.check_finished(), Err(WalkError::Unfinished));
     assert_eq!(select.selected(), Err(WalkError::Unfinished));
     assert!(matches!(select.known(), Err(WalkError::Unfinished)));
     assert!(matches!(select.plan(false), Err(WalkError::Unfinished)));
@@ -558,6 +662,7 @@ fn what_was_selected_is_said_only_once_done_and_never_after_an_error() {
 
     select.answer(l.c[2], Found::Spent).unwrap_err();
 
+    assert_eq!(select.check_finished(), Err(WalkError::Broken));
     assert_eq!(select.selected(), Err(WalkError::Broken));
     assert!(matches!(select.known(), Err(WalkError::Broken)));
     assert_eq!(select.page(Page::Last(&[])), Err(WalkError::Broken));

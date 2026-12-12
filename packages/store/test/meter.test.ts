@@ -44,3 +44,19 @@ describe("a meter's reservations", () => {
     assert.equal(m.left("bytes"), 10);
   });
 });
+
+describe("a meter's scratch copy", () => {
+  it("has the bytes and items the meter has left and no reach, and charging it leaves the meter as it was", () => {
+    const m = new Meter({ bytes: 20, items: 5, reach: 7 });
+
+    m.charge("bytes", 8);
+
+    const scratch = m.scratch();
+
+    scratch.charge("bytes", 12);
+    scratch.charge("items", 5);
+
+    assert.deepEqual([scratch.left("bytes"), scratch.left("items"), scratch.left("reach"), m.left("bytes"), m.left("items"), m.left("reach")], [0, 0, 0, 12, 5, 7]);
+    assert.throws(() => scratch.charge("bytes", 1), LimitError);
+  });
+});

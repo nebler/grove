@@ -55,7 +55,7 @@ const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
 async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
   const sql = memorySql();
   const d = new Db(gateOf(sql), meterOf());
-  const pushed = new PushedObjects(Infinity, most);
+  const pushed = new PushedObjects(Infinity, most ?? Infinity);
 
   await migrate(d);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
@@ -120,7 +120,7 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
   let threw: string | null = null;
 
   try {
-    results = await d.transaction((tx) => moveRefs(tx, moves, pushed, checks));
+    results = await d.transaction((tx) => moveRefs(tx, moves, { pushed, check: { make: checks } }));
   } catch (e) {
     threw = e instanceof Error ? e.message : String(e);
   }
@@ -177,6 +177,105 @@ it("keeps each pushed body once without copying it", () => {
   assert.equal(pushed.get(nothing(2))?.data, second);
 });
 
+it("hands a pushed body to the check once, then holds its kind alone and has the body's room for another", () => {
+  const first = Buffer.from("first");
+  const second = Buffer.from("other");
+  const pushed = new PushedObjects(Infinity, first.length);
+
+  pushed.add(nothing(1), "commit", first);
+
+  assert.deepEqual(pushed.handOver(nothing(1)), { type: "commit", data: first });
+  assert.deepEqual(pushed.handOver(nothing(1)), { type: "commit" });
+
+  pushed.add(nothing(2), "tree", second);
+
+  assert.deepEqual([pushed.get(nothing(1)), pushed.get(nothing(2)), pushed.handOver(nothing(3))], [{ type: "commit" }, { type: "tree", data: second }, undefined]);
+});
+
+const readsNaming = (r: Run, oid: string) => r.reads.filter(([, ...params]) => params.some((v) => String(v).includes(oid))).length;
+
+it("a push offered to the check as it was read is checked without one commit or tree read back, and lands as the same push read back does", async () => {
+  const o = new Objects();
+  const blob = o.blob("a\n");
+  const sub = o.tree([["100644", "b", blob]]);
+  const tree = o.tree([["100644", "a", blob], ["40000", "sub", sub]]);
+  const commit = o.commit(tree);
+  const base = await database(o, 0);
+  const moves = [branch("main", commit)];
+
+  const offering: NewChecks = () => {
+    const graph = rustChecks(checksOf(addon))();
+
+    for (const [oid, x] of o.all) if (x.type !== "blob") assert.equal(graph.offer(oid, x.type, x.data), true);
+
+    return graph;
+  };
+
+  const offered = await run(base, moves, offering);
+  const readBack = await run(base, moves, rustChecks(checksOf(addon)));
+
+  assert.deepEqual([told(offered), offered.quarantine, offered.refs], [["refs/heads/main ok"], [], [["refs/heads/main", commit]]]);
+  assert.deepEqual([told(readBack), readBack.quarantine, readBack.refs], [["refs/heads/main ok"], [], [["refs/heads/main", commit]]]);
+  assert.deepEqual([commit, tree, sub].map((oid) => [readsNaming(offered, oid), readsNaming(readBack, oid)]), [[2, 3], [1, 2], [1, 2]]);
+});
+
+it("offers past the check's limit are dropped with the graph they built when they reach it, and the push is checked by reading it back", async () => {
+  const o = new Objects();
+  const blob = o.blob("a\n");
+  const tree = o.tree([["100644", "a", blob]]);
+  const commit = o.commit(tree);
+  const junk = encodeTree(Array.from({ length: 5000 }, (_, i) => ({ mode: "100644", name: Buffer.from(`f${String(i).padStart(4, "0")}`), oid: nothing(1 + (i % 250)) })));
+  const base = await database(o, 0);
+  const taken: boolean[] = [];
+
+  const offering: NewChecks = () => {
+    const graph = rustChecks(checksOf(addon), undefined, 16 << 10)();
+
+    taken.push(graph.offer(commit, "commit", o.all.get(commit)?.data ?? Buffer.alloc(0)));
+    taken.push(graph.offer(nothing(252), "tree", junk));
+    taken.push(graph.offer(tree, "tree", o.all.get(tree)?.data ?? Buffer.alloc(0)));
+
+    return graph;
+  };
+
+  const r = await run(base, [branch("main", commit)], offering);
+
+  assert.deepEqual(taken, [true, true, true]);
+  assert.deepEqual([told(r), r.quarantine, readsNaming(r, tree)], [["refs/heads/main ok"], [], 2]);
+});
+
+it("offers cross to the check a MiB at a time, a larger body alone, and the push lands as read back", async () => {
+  const o = new Objects();
+  const tree = o.tree([["100644", "a", o.blob("a\n")]]);
+  const first = o.commit(tree, [], "pushed", `${"1".repeat(400 << 10)}\n`);
+  const second = o.commit(tree, [first], "pushed", `${"2".repeat(400 << 10)}\n`);
+  const third = o.commit(tree, [second], "pushed", `${"3".repeat(400 << 10)}\n`);
+  const large = o.commit(tree, [third], "pushed", `${"4".repeat(1536 << 10)}\n`);
+  const base = await database(o, 0);
+  const calls: number[] = [];
+
+  class Counting extends addon.CheckWalk {
+    override offer(bodies: Uint8Array) {
+      calls.push(bodies.length);
+
+      return super.offer(bodies);
+    }
+  }
+
+  const offering: NewChecks = () => {
+    const graph = rustChecks(checksOf({ CheckWalk: Counting }))();
+
+    for (const oid of [tree, first, second, third, large]) assert.equal(graph.offer(oid, o.all.get(oid)?.type === "tree" ? "tree" : "commit", o.all.get(oid)?.data ?? Buffer.alloc(0)), true);
+
+    return graph;
+  };
+
+  const r = await run(base, [branch("main", large)], offering);
+
+  assert.deepEqual(calls, [819_618, 409_794, 1_573_058]);
+  assert.deepEqual([told(r), r.quarantine, readsNaming(r, large)], [["refs/heads/main ok"], [], 2]);
+});
+
 describe("a push's check", () => {
   it("a clone-sized first push, from git: every move whole, every object reached out of quarantine", { timeout: 60_000 }, async () => {
     const git = new Git();
@@ -200,7 +299,7 @@ describe("a push's check", () => {
 
       assert.deepEqual(told(r), ["refs/heads/main ok", "refs/tags/v1 ok"]);
       assert.deepEqual(r.quarantine, []);
-      assert.equal(r.reads.length, 14);
+      assert.equal(r.reads.length, 13);
       assert.ok(work > o.all.size, String(work));
     } finally {
       git.remove();
@@ -216,7 +315,7 @@ describe("a push's check", () => {
 
     const { r } = await checked(o, [branch("main", tip, old)]);
 
-    assert.deepEqual([told(r), r.quarantine, r.reads.length], [["refs/heads/main ok"], [], 5]);
+    assert.deepEqual([told(r), r.quarantine, r.reads.length], [["refs/heads/main ok"], [], 4]);
   });
 
   it("a missing object at each depth: a tree, a parent, a blob, a subtree two below, a tag's object", async () => {
@@ -234,7 +333,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/tree missing tree <id>", "refs/heads/parent missing commit <id>", "refs/heads/blob missing blob <id>", "refs/heads/deep missing blob <id>", "refs/tags/t missing commit <id>"]);
-    assert.equal(r.reads.length, 16);
+    assert.equal(r.reads.length, 15);
   });
 
   it("a wrong type, and an object git's fsck refuses", async () => {
@@ -244,7 +343,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/dir <id> is a blob, not a tree", "refs/heads/mode tree <id>: bad mode", "refs/heads/twice tree <id>: duplicate entry"]);
-    assert.equal(r.reads.length, 7);
+    assert.equal(r.reads.length, 6);
   });
 
   it("refuses non-blob special files for their type and caches no verdict", async () => {
@@ -257,9 +356,9 @@ describe("a push's check", () => {
   });
 
   for (const { order, reads } of [
-    { order: ["good", "bad", "good2"], reads: 12 },
-    { order: ["bad", "good", "good2"], reads: 12 },
-    { order: ["good2", "bad", "good"], reads: 11 },
+    { order: ["good", "bad", "good2"], reads: 11 },
+    { order: ["bad", "good", "good2"], reads: 11 },
+    { order: ["good2", "bad", "good"], reads: 10 },
   ]) {
     it(`several moves in one push, ${order.join(" then ")}: each judged on its own, on one graph`, async () => {
       const o = new Objects();
@@ -305,7 +404,7 @@ describe("a push's check", () => {
 
     assert.deepEqual(r.keeps, kept.map((row) => ["INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", ...row]));
     assert.deepEqual(r.special, [...kept, ...o.kept].toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))));
-    assert.equal(r.reads.length, 27);
+    assert.equal(r.reads.length, 26);
   });
 
   it("a push in two steps, its tree first and its .gitmodules after: nothing kept on the missing blob, and the second push reads it", async () => {
@@ -323,9 +422,9 @@ describe("a push's check", () => {
 
     const asks = first.reads.filter((s) => s[0].includes("FROM special") || s[0].startsWith("SELECT type, size") || modeStatements(first).includes(s));
 
-    assert.deepEqual([first.reads.length, asks.length], [4, 0]);
+    assert.deepEqual([first.reads.length, asks.length], [3, 0]);
 
-    const pushed = new PushedObjects(Infinity);
+    const pushed = new PushedObjects(Infinity, Infinity);
 
     pushed.add(blob, "blob", modules);
     await new Db(gateOf(sql), meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
@@ -333,7 +432,7 @@ describe("a push's check", () => {
     const second = await runOn(sql, pushed, moves, rustOf(work));
     const recorded = second.reads.filter(([q]) => q === FORGET || q === SET_META);
 
-    assert.equal(second.reads.length, 10);
+    assert.equal(second.reads.length, 9);
     assert.deepEqual(recorded, [[FORGET], [SET_META, BY, "rust"]]);
     assert.deepEqual(told(second), ["refs/heads/main blob <id>: disallowed submodule name"]);
   });
@@ -347,7 +446,7 @@ describe("a push's check", () => {
     const spent = `refs/heads/main the request inflates to over ${4000 / 2 ** 20} MiB`;
 
     assert.deepEqual(r.left, { bytes: 812, items: Infinity, reach: Infinity });
-    assert.equal(r.reads.length, 9);
+    assert.equal(r.reads.length, 8);
     assert.deepEqual([told(r), r.special], [[spent], []]);
   });
 
@@ -367,7 +466,7 @@ describe("a push's check", () => {
     const { r: whole } = await checked(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 9600 } });
 
     assert.deepEqual([r.left, partial.left, whole.left], [2, 125, 2675].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
-    assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [5, 7, 9]);
+    assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [4, 6, 8]);
     assert.deepEqual(told(whole), ["refs/heads/a ok", "refs/heads/b ok"]);
   });
 
@@ -380,7 +479,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", tip)], { most: 2000 });
 
     assert.deepEqual(told(r), ["refs/heads/main ok"]);
-    assert.equal(r.reads.length, 24);
+    assert.equal(r.reads.length, 23);
     assert.ok(r.reads.some(([q]) => q.includes("AS quarantined, 0 AS rank")), "some bodies were read back");
   });
 
@@ -390,7 +489,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", o.commit(o.tree(entries)))]);
 
     assert.deepEqual(told(r), ["refs/heads/main missing blob <id>"]);
-    assert.equal(r.reads.length, 6);
+    assert.equal(r.reads.length, 5);
     assert.equal(r.reads.filter(([q]) => q.includes("AS quarantined, 0 AS rank")).length, 3);
   });
 });
@@ -551,6 +650,7 @@ function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefine
       root: (id, mustBe) => (at("root"), check.root(id, mustBe)),
       step: (maxIds) => (at("step"), check.step(maxIds)),
       answer: (answers) => (at("answer"), check.answer(answers)),
+      offer: (bodies) => (at("offer"), check.offer(bodies)),
       specials: () => (at("specials"), check.specials()),
       kept: (id, kind, problem) => (at("kept"), check.kept(id, kind, problem)),
       judge: (id, kind, blob) => (at("judge"), check.judge(id, kind, blob)),
@@ -705,7 +805,7 @@ describe("the check fails closed", () => {
     let results: RefResult[] = [];
 
     try {
-      results = await d.transaction((tx) => moveRefs(tx, asked, base.pushed, checks));
+      results = await d.transaction((tx) => moveRefs(tx, asked, { pushed: base.pushed, check: { make: checks } }));
     } catch (e) {
       threw = e instanceof Error ? e.message : String(e);
     }

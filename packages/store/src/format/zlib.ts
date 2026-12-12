@@ -5,7 +5,7 @@ const FILE_API_DEFLATE_LEVEL = 1;
 
 const outputChunkBytes = (size: number) => Math.min(ZLIB_CHUNK_BYTES, Math.max(64, size + 1));
 
-const inflateOptions = (size: number): ZlibOptions => ({ chunkSize: outputChunkBytes(size), maxOutputLength: Math.max(1, size) });
+const inflateOptions = (size: number, chunkSize: number): ZlibOptions => ({ chunkSize, maxOutputLength: Math.max(1, size) });
 
 export const compress = (data: Uint8Array) => deflateSync(data, { level: FILE_API_DEFLATE_LEVEL, chunkSize: outputChunkBytes(data.length) });
 
@@ -19,8 +19,8 @@ function inflateWithOutputLimit<T>(size: number, inflate: () => T): T {
   }
 }
 
-export function decompress(z: Uint8Array, size: number): Buffer {
-  const data = inflateWithOutputLimit(size, () => inflateSync(z, inflateOptions(size)));
+export function decompress(z: Uint8Array, size: number, chunkSize = outputChunkBytes(size)): Buffer {
+  const data = inflateWithOutputLimit(size, () => inflateSync(z, inflateOptions(size, chunkSize)));
 
   if (data.length !== size) throw new Error(`zlib stream makes ${data.length} bytes, expected ${size}`);
 

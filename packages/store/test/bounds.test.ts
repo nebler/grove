@@ -7,13 +7,10 @@ import { randomBytes } from "node:crypto";
 import { PushedObjects, storeOf } from "../src/connected.js";
 import { LimitError } from "../src/errors.js";
 import { type Want, checks } from "../src/format/checked.js";
-import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
-import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
-import { gitHttp } from "../src/git-http.js";
+import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
-import { uploadPack } from "../src/git-http.js";
-import { fetchMeter, unmetered } from "../src/meter.js";
+import { unmetered } from "../src/meter.js";
 import { objectProblem, specialFileProblem } from "./fsck-oracle.js";
 import { dbOf, fetchInto, meterOf, newRepo, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
@@ -42,22 +39,6 @@ describe("CPU bounds", () => {
 
     assert.equal(specialFileProblem("gitmodules", blob), null);
     assert.match(specialFileProblem("gitmodules", Buffer.alloc((1 << 20) + 1, 0x20)) ?? "", /over 1 MiB/);
-  });
-
-  it("ls-refs with 30,000 refs and 30,000 prefixes compares each ref with one prefix", { timeout: 20_000 }, async () => {
-    const sql = memorySql();
-    const repo = new Repository(sql);
-
-    await repo.init({ defaultBranch: "main" });
-
-    for (let i = 0; i < 30_000; i++) await sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", `refs/tags/t${i}`, "1".repeat(40));
-
-    const prefixes = Array.from({ length: 30_000 }, (_, i) => pkt(`ref-prefix refs/heads/p${i}\n`));
-    const body = Buffer.concat([pkt("command=ls-refs\n"), DELIM, ...prefixes, pkt("ref-prefix refs/tags/t2999\n"), FLUSH]);
-    const res = await uploadPack(repo, body, "main", true, fetchMeter());
-    const text = Buffer.from(await res.arrayBuffer()).toString("latin1");
-
-    assert.deepEqual(text.match(/refs\/tags\/\S+/g), ["refs/tags/t2999", ...Array.from({ length: 10 }, (_, i) => `refs/tags/t2999${i}`)]);
   });
 
   it("a tree of 130,000 entries lands, is kept by gc and is sent", async () => {
@@ -127,7 +108,7 @@ describe("CPU bounds", () => {
     let refRows = 0;
     const sql = spied(memorySql(), (q, rows) => void (refRows += q.includes("FROM refs") ? rows.length : 0));
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
     await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) INSERT INTO refs SELECT 'refs/tags/x/' || i, ? FROM n", commit);
 
@@ -160,7 +141,7 @@ describe("CPU bounds", () => {
   it("a ref name over 4,096 bytes is refused before its place (20,000 directories) is looked up", async () => {
     let lookups = 0;
     const repo = await newRepo(spied(memorySql(), (q) => void (lookups += q.includes("FROM refs WHERE name IN") ? 1 : 0)));
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
     const { results } = await repo.updateRefs([{ name: `refs/tags/${"a/".repeat(20_000)}z`, expect: null, to: commit }]);
 
     assert.deepEqual(results.map((r) => r.ok || r.reason), ["invalid ref name"]);
@@ -169,46 +150,32 @@ describe("CPU bounds", () => {
 
   it("a ref name that is not well-formed, a lone surrogate in it, is refused in every mode, for a move and a commit's branch, and no ref is stored", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
     const { results, moved } = await repo.updateRefs([{ name: "refs/heads/\uD800x", expect: null, to: commit }]);
 
     assert.deepEqual({ results: results.map((r) => r.ok || r.reason), moved }, { results: ["invalid ref name"], moved: [] });
-    await assert.rejects(repo.commit({ branch: "\uDC00", changes: { b: "b" }, message: "b" }), /not a branch name/);
+    await assert.rejects(repo.commit({ expect: "any", branch: "\uDC00", changes: { b: "b" }, message: "b" }), /not a branch name/);
     assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
-  });
-
-  it("a push's ref updates over its limit are refused as they are read, before anything is stored", async () => {
-    const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 1 << 20, maxRefBytes: 4 << 10 } });
-
-    await repo.init({ defaultBranch: "main" });
-
-    const commands = Array.from({ length: 60 }, (_, i) => pkt(`${ZERO} ${"1".repeat(40)} refs/heads/b${i}${i ? "" : "\0report-status"}\n`));
-    const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: Buffer.concat([...commands, FLUSH]) });
-    const { response, push } = await gitHttp(repo, request, { read: true, write: true });
-
-    assert.match(Buffer.from(await response.arrayBuffer()).toString(), /^[0-9a-f]{4}unpack ref updates over 4 KiB\n0000$/);
-    assert.equal(push?.results.length, 0, "no line per ref: the commands past the limit were never read");
-    assert.equal((await repo.metrics()).objects, 0);
   });
 
   it("a commit over a push's size in all is refused before anything is written", async () => {
     const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 512 << 10, maxRefBytes: 1 << 20 } });
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit({ changes: { a: "a" }, message: "first" });
+    await repo.commit({ expect: "any", changes: { a: "a" }, message: "first" });
 
     const third = "x".repeat(400 << 10);
 
-    await assert.rejects(repo.commit({ changes: { a: third, b: third, c: third }, message: "1.2 MiB" }), LimitError);
+    await assert.rejects(repo.commit({ expect: "any", changes: { a: third, b: third, c: third }, message: "1.2 MiB" }), LimitError);
     assert.equal((await repo.log("main", {})).length, 1);
   });
 
   it("a .gitattributes is bounded as git's fsck bounds it: 2 MiB of short lines lands (git reads up to 100 MiB), a line of 2,048 bytes is refused", async () => {
     const repo = await newRepo();
 
-    await repo.commit({ changes: { ".gitattributes": "*.bin binary\n".repeat(160_000) }, message: "large" });
-    await assert.rejects(repo.commit({ changes: { ".gitattributes": `${"x".repeat(2048)}\n` }, message: "long line" }), /too long lines/);
-    await repo.commit({ changes: { ".gitattributes": `${"x".repeat(2047)}\n` }, message: "under it" });
+    await repo.commit({ expect: "any", changes: { ".gitattributes": "*.bin binary\n".repeat(160_000) }, message: "large" });
+    await assert.rejects(repo.commit({ expect: "any", changes: { ".gitattributes": `${"x".repeat(2048)}\n` }, message: "long line" }), /too long lines/);
+    await repo.commit({ expect: "any", changes: { ".gitattributes": `${"x".repeat(2047)}\n` }, message: "under it" });
   });
 
   it("a push's check walks what it holds of its own objects and reads back the rest: the same verdict, whatever it could hold", async () => {
@@ -249,7 +216,7 @@ describe("CPU bounds", () => {
 it("unmetered database reads bind finite numbers", async () => {
   const inner = memorySql();
   const repo = await newRepo(inner);
-  const { commit } = await repo.commit({ changes: { a: "a" }, message: "main" });
+  const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "main" });
 
   const sql: Sql = {
     execute: (query, ...params) => {

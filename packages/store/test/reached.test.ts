@@ -32,6 +32,7 @@ const logging = (sql: Sql, log: string[]): Sql => ({
     else if (query.includes("AS quarantined, 0 AS rank")) log.push(`lookup ${JSON.parse(String(params.find((p) => String(p).startsWith("[")))).length}`);
     else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${JSON.parse(String(params[0])).length}`);
     else if (query.includes("pack_chunks")) log.push("read chunks");
+    else if (query.startsWith("WITH RECURSIVE walk(oid)")) log.push(`look ahead of ${JSON.parse(String(params[0])).length} to ${params[1]}`);
     else if (query.includes("JOIN located l ON l.pack =")) log.push("read bases");
     else log.push(query);
 
@@ -118,12 +119,72 @@ describe("the want/have walk", () => {
     assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: Infinity });
     assert.deepEqual(r.statements.filter((s) => !s.startsWith("read")), [
       "list refs refs/ refs0 2000",
-      ...Array.from({ length: 10 }, () => "lookup 4"),
+      "look ahead of 4 to 32",
+      "lookup 32",
+      "look ahead of 4 to 64",
+      "lookup 34",
+      "look ahead of 4 to 128",
+      "lookup 2",
       "list refs refs/ refs0 2000",
     ]);
     assert.equal(r.statements.filter((s) => s === "read chunks").length, 1);
 
     assert.deepEqual(r.found, [[at("main~10")], [at("main")]]);
+  });
+
+  it("with no parents index a walk asks for the ancestors twice and then reads a level a query, and reaches the have all the same", async () => {
+    const unindexed = memorySql();
+    const repo = await newRepo(unindexed);
+    const pushed = await push(git, repo, ["main"]);
+
+    assert.ok(pushed.results.every((r) => r.ok));
+    await unindexed.execute("DELETE FROM parents");
+
+    const r = await walks(unindexed, {}, [[at("main~5")]]);
+
+    assert.deepEqual(r.statements.filter((s) => !s.startsWith("read")), [
+      "list refs refs/ refs0 2000",
+      "look ahead of 1 to 32",
+      "lookup 1",
+      "look ahead of 1 to 64",
+      ...Array.from({ length: 4 }, () => "lookup 1"),
+    ]);
+    assert.deepEqual(r.found, [[at("main~5")]]);
+  });
+
+  it("a have no ref reaches, on a reach budget of 4,000 bytes: each body read, ahead of the walk or asked by it, is charged once, so the store reads 3,952 bytes of commits and stops", async () => {
+    const meter = meterOf({ reach: 4000 });
+    const statements: string[] = [];
+    const read: number[] = [];
+
+    class Watched extends Db {
+      override async *bodies(...items: Parameters<Db["bodies"]>) {
+        for await (const o of super.bodies(...items)) {
+          read.push(o.data.length);
+          yield o;
+        }
+      }
+    }
+
+    const found = await rustReached(walksOf(addon), () => {})(new Watched(gateOf(logging(sql, statements)), meter), ["1".repeat(40)]);
+
+    assert.deepEqual(
+      { found: [...found], bodies: read.length, bodyBytes: read.reduce((n, size) => n + size, 0), charged: 4000 - meter.left("reach"), statements: statements.filter((s) => !s.startsWith("read")) },
+      { found: [], bodies: 24, bodyBytes: 3952, charged: 3952, statements: ["list refs refs/ refs0 2000", "look ahead of 4 to 32", "lookup 32", "look ahead of 4 to 64", "lookup 42"] },
+    );
+  });
+
+  it("a look ahead of 32 ids is charged 100 bytes for each id it names, and is not made on a meter with less than 3,200 bytes left", async () => {
+    const meter = meterOf({ bytes: 5000 });
+    const statements: string[] = [];
+    const d = dbOf(logging(sql, statements), meter);
+    const first = await d.nearestAncestors([at("main")], 32);
+    const second = await d.nearestAncestors([at("main")], 32);
+
+    assert.deepEqual(
+      { first: first.length, second, left: meter.left("bytes"), statements },
+      { first: 32, second: [], left: 1800, statements: ["look ahead of 1 to 32"] },
+    );
   });
 
   it("haves the server lacks beside one it has: the walk goes through the whole history, and reaches the one", async () => {
@@ -162,7 +223,7 @@ describe("the walk past its memory", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 300; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const small = rustReached(walksOf(addon), () => {}, 4096);
 
@@ -181,12 +242,12 @@ describe("the driver closes its walk", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 300; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const bad = memorySql();
     const badRepo = await newRepo(bad);
 
-    await badRepo.commit({ changes: { a: "a" }, message: "a" });
+    await badRepo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
     await bad.execute("INSERT INTO refs (name, oid) VALUES ('refs/tags/bad', ?)", await stored(bad, "tag", Buffer.from("tag v\n\nm\n")));
 
     let open = 0;
@@ -350,10 +411,10 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
   async function withBad(type: "tag" | "commit", body: Buffer) {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit: first } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit: first } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
 
-    await repo.commit({ changes: { a: "b" }, message: "b" });
-    await repo.commit({ changes: { a: "c" }, message: "c" });
+    await repo.commit({ expect: "any", changes: { a: "b" }, message: "b" });
+    await repo.commit({ expect: "any", changes: { a: "c" }, message: "c" });
 
     const bad = await stored(sql, type, body);
 
@@ -458,7 +519,7 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
     async function upper(type: "tag" | "commit", bodyOf: (commit: string) => Buffer) {
       const sql = memorySql();
       const repo = await newRepo(sql);
-      const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+      const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
       const bad = await stored(sql, type, bodyOf(commit));
 
       await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }]);

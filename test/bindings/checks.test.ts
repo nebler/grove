@@ -161,12 +161,23 @@ describe(`${name}: names`, () => {
 
   describe(`${name}: bytes over a SharedArrayBuffer`, () => {
     test("are refused at every export that takes bytes, each of a call's bytes, with the binding's shared_buffer blamed on the host; the same bytes in an ArrayBuffer, or a Buffer, are read", () => {
-      const { PackStream } = binding;
+      const { PackStream, ReachWalk, CheckWalk, SelectWalk } = binding;
       const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
       const bound = { lines: 1000, bytes: 1 << 20 };
+      const walkLimits = { maxBytes: 1 << 20 };
+      const none = new Uint8Array(0);
+
+      const planOfNothing = () => {
+        const select = new SelectWalk(walkLimits, none, none, false);
+
+        select.step(1);
+
+        return select.plan(false);
+      };
 
       const calls: [string, (b: Uint8Array) => void][] = [
         ["hashObject", (b) => void binding.hashObject("blob", b)],
+        ["commitParents", (b) => void binding.commitParents(b)],
         ["isDotGit", (b) => void binding.isDotGit(b)],
         ["tagTarget", (b) => void binding.tagTarget(b, true)],
         ["applyDelta, its base", (b) => void binding.applyDelta(b, Buffer.from([1, 1, 1, 0x78]), 1)],
@@ -184,6 +195,24 @@ describe(`${name}: names`, () => {
         ["advertisement, its refs", (b) => void binding.advertisement("git-upload-pack", false, Buffer.from(`${"0".repeat(40)}refs/heads/main`), b)],
         ["pkt", (b) => void binding.pkt(b)],
         ["sideband", (b) => void binding.sideband(1, b, 1000)],
+        ["ReachWalk, its targets", (b) => void new ReachWalk(walkLimits, b)],
+        ["ReachWalk.tips", (b) => void new ReachWalk(walkLimits, none).tips(b)],
+        ["ReachWalk.answer", (b) => new ReachWalk(walkLimits, none).answer(b)],
+        ["ReachWalk.reached", (b) => void new ReachWalk(walkLimits, none).reached(b)],
+        ["ReachWalk.mark", (b) => void new ReachWalk(walkLimits, none, "everything").mark(b)],
+        ["CheckWalk.root", (b) => new CheckWalk(walkLimits).root(b)],
+        ["CheckWalk.answer", (b) => new CheckWalk(walkLimits).answer(b)],
+        ["CheckWalk.offer", (b) => new CheckWalk(walkLimits).offer(b)],
+        ["CheckWalk.kept, its id", (b) => new CheckWalk(walkLimits).kept(b, "gitmodules")],
+        ["CheckWalk.kept, its problem", (b) => new CheckWalk(walkLimits).kept(none, "gitmodules", b)],
+        ["CheckWalk.judge, its id", (b) => void new CheckWalk(walkLimits).judge(b, "gitmodules", none)],
+        ["CheckWalk.judge, its blob", (b) => void new CheckWalk(walkLimits).judge(none, "gitmodules", b)],
+        ["CheckWalk.reached", (b) => void new CheckWalk(walkLimits).reached(b)],
+        ["SelectWalk, its wants", (b) => void new SelectWalk(walkLimits, b, none, false)],
+        ["SelectWalk, its common", (b) => void new SelectWalk(walkLimits, none, b, false)],
+        ["SelectWalk.answer", (b) => new SelectWalk(walkLimits, none, none, false).answer(b)],
+        ["SelectWalk.page", (b) => new SelectWalk(walkLimits, none, none, false).page(b, true)],
+        ["PlanWalk.answer", (b) => planOfNothing().answer(b)],
       ];
 
       const outcome = (call: () => void): string => {

@@ -12,7 +12,7 @@
 mod common;
 
 use common::Entry as PackEntry;
-use common::select::Store;
+use common::select::{Case, Expected, Store, vector_cases};
 use common::{
     Git, NO_LIMITS, append_delta, blob_chain, history_with_deltas, read, read_all, write_pack,
 };
@@ -301,6 +301,125 @@ fn include_tag_in_a_clone_sends_what_git_pack_objects_include_tag_packs() {
         assert_eq!(sent.len(), s.selected.len(), "{wants:?}: one twice");
         assert_eq!(sent, packed, "{wants:?}");
     }
+}
+
+fn git_holding(c: &Case) -> Git {
+    let git = Git::new();
+    let deflated: Vec<(ObjectId, ObjectType, usize, Vec<u8>)> = c
+        .store
+        .objects
+        .iter()
+        .map(|(id, (kind, data))| (*id, *kind, data.len(), deflate(data).unwrap()))
+        .collect();
+    let entries: Vec<PackEntry<'_>> = deflated
+        .iter()
+        .map(|(id, kind, size, z)| PackEntry::Whole {
+            id: *id,
+            kind: *kind,
+            size: *size,
+            z,
+        })
+        .collect();
+
+    git.bytes(&write_pack(&entries, true), &["index-pack", "--stdin"]);
+
+    for (k, tag) in c.store.tag_refs.iter().enumerate() {
+        git.run(&["update-ref", &format!("refs/tags/t{k}"), &tag.to_hex()]);
+    }
+
+    git
+}
+
+fn packed_by_git(git: &Git, c: &Case, walk: &str) -> BTreeSet<ObjectId> {
+    let not: Vec<String> = c.common.iter().map(|h| format!("^{h}")).collect();
+    let revs = [hexes(&c.wants), not].concat();
+    let revs: Vec<&str> = revs.iter().map(String::as_str).collect();
+    let flags = if c.include_tag {
+        vec![walk, "--include-tag"]
+    } else {
+        vec![walk]
+    };
+
+    read(&git.pack(&revs, &flags))
+        .unwrap()
+        .objects
+        .into_keys()
+        .collect()
+}
+
+fn the_haves_reach(git: &Git, c: &Case) -> BTreeSet<ObjectId> {
+    if c.common.is_empty() {
+        return BTreeSet::new();
+    }
+
+    rev_list(git, &hexes(&c.common))
+}
+
+fn the_wants_reach(git: &Git, c: &Case) -> BTreeSet<ObjectId> {
+    let mut reached = rev_list(git, &hexes(&c.wants));
+
+    if c.include_tag && !c.store.tag_refs.is_empty() {
+        let tags = rev_list(git, &hexes(&c.store.tag_refs));
+
+        reached.extend(
+            tags.into_iter()
+                .filter(|id| c.store.objects[id].0 == ObjectType::Tag),
+        );
+    }
+
+    reached
+}
+
+const SENDS_MORE_THAN_GIT: [(&str, usize, usize); 4] = [
+    ("the client's walk stops early on times that lie", 9, 3),
+    ("seeded 2", 10, 1),
+    ("seeded 34", 10, 8),
+    ("seeded 49", 3, 2),
+];
+
+#[test]
+fn each_fixture_selection_sends_what_git_packs_or_more_in_four_cases_and_nothing_no_want_reaches_and_knows_nothing_no_have_reaches()
+ {
+    let mut more = Vec::new();
+
+    for c in vector_cases() {
+        let git = git_holding(&c);
+        let s = c.store.select(&c.wants, &c.common, c.include_tag).unwrap();
+        let sent: BTreeSet<ObjectId> = s.selected.iter().copied().collect();
+        let sparse = packed_by_git(&git, &c, "--sparse");
+        let whole = packed_by_git(&git, &c, "--no-sparse");
+
+        let reachable = the_haves_reach(&git, &c);
+        if let Expected::Git {
+            sparse: recorded,
+            haves,
+        } = &c.expected
+        {
+            assert_eq!((recorded, haves), (&sparse, &reachable), "{}", c.what);
+        }
+
+        assert!(sent.is_superset(&whole), "{}: less than git", c.what);
+        assert!(sent.is_superset(&sparse), "{}: less than git", c.what);
+        assert!(
+            sent.is_subset(&the_wants_reach(&git, &c)),
+            "{}: sent what no want reaches",
+            c.what
+        );
+        assert!(
+            s.known.is_subset(&reachable),
+            "{}: known what no have reaches",
+            c.what
+        );
+
+        if sent != sparse {
+            more.push((c.what, sent.len(), sparse.len()));
+        }
+    }
+
+    assert_eq!(
+        more,
+        SENDS_MORE_THAN_GIT.map(|(what, sent, git)| (what.to_string(), sent, git))
+    );
 }
 
 fn with_deltas(

@@ -181,9 +181,9 @@ describe("gc's marking, judged by git", () => {
   it("keeps shared trees when a branch is deleted", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit: first } = await repo.commit({ changes: { a: "1", "d/b": "2" }, message: "1" });
+    const { commit: first } = await repo.commit({ expect: "any", changes: { a: "1", "d/b": "2" }, message: "1" });
 
-    for (let i = 0; i < 30; i++) await repo.commit({ changes: { [`f${i % 3}`]: String(i) }, message: String(i) });
+    for (let i = 0; i < 30; i++) await repo.commit({ expect: "any", changes: { [`f${i % 3}`]: String(i) }, message: String(i) });
 
     const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "gone" }, message: "gone" });
 
@@ -233,7 +233,7 @@ async function handMade() {
   const sql = memorySql();
   const repo = await newRepo(sql);
 
-  await repo.commit({ changes: { a: "main" }, message: "main" });
+  await repo.commit({ expect: "any", changes: { a: "main" }, message: "main" });
 
   const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "gone" }, message: "gone" });
 
@@ -459,7 +459,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 300; i++) await repo.commit({ expect: "any", changes: { a: String(i) }, message: String(i) });
 
     const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "gone" }, message: "gone" });
 
@@ -481,7 +481,7 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
   const sql = memorySql();
   const repo = await newRepo(sql);
 
-  await repo.commit({ changes: { live: "keep this" }, message: "initial" });
+  await repo.commit({ expect: "any", changes: { live: "keep this" }, message: "initial" });
 
   for (let i = 0; i <= GC_PAGE_ROWS; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
 

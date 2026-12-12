@@ -2,19 +2,22 @@
   "name": "grove-rivet",
   "version": "0.0.0",
   "private": true,
-  "description": "grove on Rivet: a repository per actor, a namespace per actor, and a front door for git",
+  "description": "grove on Rivet: a workspace per actor, a repository per actor, a namespace per actor, and a front door for git",
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/registry.ts",
     "./releases": "./src/releases.ts",
-    "./start": "./src/start.ts"
+    "./start": "./src/start.ts",
+    "./testing": "./scripts/engine-actors.ts"
   },
   "scripts": {
-    "start": "tsx src/server.ts"
+    "start": "tsx src/server.ts",
+    "bench:workspace": "tsx scripts/workspace-actor-bench.ts"
   },
   "dependencies": {
     "grove-artifacts": "workspace:*",
+    "grove-git": "workspace:*",
     "grove-releases": "workspace:*",
     "grove-store": "workspace:*",
     "rivetkit": "3.1.1",

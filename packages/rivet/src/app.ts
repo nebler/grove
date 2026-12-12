@@ -1,105 +1,50 @@
-import {
-  type Admission, BusyError, type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
-} from "grove-store";
-import { filesAt, inHistory } from "grove-releases";
-import { UserError, actor } from "rivetkit";
+import { type Admission, Repository } from "grove-store";
+import { ACTIVE_BRANCH, RELEASES_BRANCH, SOURCE_BRANCH, filesAt, inHistory } from "grove-releases";
+import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
+import { runStoreAction } from "./errors.js";
+import { APP_LIMITS } from "./limits.js";
 import { actorLog } from "./log.js";
-import { GC_SOON_MS, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
+import { type StoreCtx, carriedEncoded, storeActions } from "./store-actions.js";
+import { GC_SOON_MS, gcIfNeeded } from "./upkeep.js";
+import { type WireCommit, decodeWireCommit } from "./wire-commit.js";
 
-export const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
+const APP_READ_RESULT_BYTES = 14 << 20;
 
-export const STORE_ERRORS = { conflict: ConflictError, busy: BusyError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
-
-export const STORE_CODES = ["conflict", "busy", "limit", "invalid_input", "not_found", "read_only"] as const;
-
-const storeErrorCodeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
-
-export async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (e) {
-    const err = e instanceof Error ? e : new Error(String(e));
-    const code = storeErrorCodeOf(err);
-
-    if (code === null) throw err;
-
-    const metadata = err instanceof ConflictError ? { ref: err.ref, expected: err.expected, current: err.current } : undefined;
-
-    throw new UserError(err.message, metadata === undefined ? { code } : { code, metadata });
-  }
+export interface AppRefs {
+  source: string | null;
+  releases: string | null;
+  active: string | null;
 }
-
-export interface WireCommit extends Omit<CommitInput, "changes"> {
-  changes: Record<string, string | null>;
-  bytes: Record<string, string>;
-}
-
-function decodeWireCommit(wire: WireCommit): CommitInput {
-  const { bytes, ...commit } = wire;
-  const binaryEntries = Object.entries(bytes).map(([path, base64]): [string, Uint8Array] => [path, Buffer.from(base64, "base64")]);
-
-  return { ...commit, changes: Object.fromEntries([...Object.entries(wire.changes), ...binaryEntries]) };
-}
-
-interface Vars {
-  repo: Repository | null;
-}
-
-const APP_REFS = ["refs/heads/source", "refs/heads/releases", "refs/heads/active"];
 
 export function appActor(admission: Admission) {
-  const repoOf = (c: { db: Sql; vars: Vars; key: string[] }): Repository => {
-    c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: LIMITS, admission });
+  const store = storeActions<StoreCtx, WireCommit>({
+    admission, limits: APP_LIMITS, logOf: (c) => actorLog(["app", ...c.key]), run: runStoreAction, commitInput: decodeWireCommit, refMoves: (moves) => moves,
+  });
 
-    return c.vars.repo;
-  };
+  const { repoOf } = store;
 
   return actor({
     state: { gcAt: 0, gcDeferrals: 0 },
-    createVars: (): Vars => ({ repo: null }),
+    createVars: (): StoreCtx["vars"] => ({ repo: null }),
     db: db({ onMigrate: (d) => new Repository(d).migrate() }),
     onCreate: (c) => new Repository(c.db).init({ defaultBranch: "main", readOnly: false }),
     onWake: (c) => gcIfNeeded(c, repoOf(c), GC_SOON_MS),
     actions: {
       resolveRef: (c, ref: string) => runStoreAction(() => repoOf(c).resolve(ref)),
-      appRefs: (c) => runStoreAction(async () => {
+      appRefs: (c) => runStoreAction(async (): Promise<AppRefs> => {
         const all = await repoOf(c).refs();
 
-        return APP_REFS.map((ref) => all.get(ref) ?? null);
+        return { source: all.get(SOURCE_BRANCH) ?? null, releases: all.get(RELEASES_BRANCH) ?? null, active: all.get(ACTIVE_BRANCH) ?? null };
       }),
-      commit: (c, input: WireCommit) => runStoreAction(async () => {
-        const repo = repoOf(c);
-
-        try {
-          const result = await repo.commit(decodeWireCommit(input));
-
-          announce(c, [result.moved]);
-
-          return result;
-        } finally {
-          await gcAfterWrite(c, repo, actorLog(["app", ...c.key]));
-        }
-      }),
-      updateRefs: (c, moves: RefMove[]) => runStoreAction(async () => {
-        const repo = repoOf(c);
-        const result = await repo.updateRefs(moves);
-
-        announce(c, result.moved);
-        await gcAfterWrite(c, repo, actorLog(["app", ...c.key]));
-
-        return result;
-      }),
-      read: (c, ref: string, path: string) => runStoreAction(async () => {
-        const data = await repoOf(c).read(ref, path);
-
-        return data === null ? null : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
-      }),
+      commit: store.commit,
+      updateRefs: store.updateRefs,
+      read: (c, ref: string, path: string) => runStoreAction(() => carriedEncoded(repoOf(c).read(ref, path), APP_READ_RESULT_BYTES)),
       inHistory: (c, branch: string, oid: string) => runStoreAction(() => inHistory(repoOf(c), branch, oid)),
-      files: (c, commit: string) => runStoreAction(() => filesAt(repoOf(c), commit)),
-      log: (c, ref: string, opts: { limit?: number; offset?: number }) => runStoreAction(() => repoOf(c).log(ref, opts)),
-      diff: (c, from: string, to: string) => runStoreAction(() => repoOf(c).diff(from, to)),
-      gc: (c) => runStoreAction(() => runGc(c, repoOf(c))),
+      files: (c, commit: string) => store.runCarried(() => filesAt(repoOf(c), commit)),
+      log: store.log,
+      diff: store.diff,
+      gc: store.gc,
     },
   });
 }

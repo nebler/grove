@@ -1,9 +1,10 @@
-import { NO_LIMIT_BYTES, NO_LIMIT_OBJECTS } from "../limits.js";
+import { NO_LIMIT_OBJECTS } from "../limits.js";
 import { AddonLoadError, InputError, LimitError } from "../errors.js";
 import type { NewCheck } from "./checked.js";
 import type { ObjectType } from "./objects.js";
 import type { NewWalk } from "./reached.js";
 import type { NewSelect } from "./selected.js";
+import { unpackIds } from "./walk-wire.js";
 
 export type Addon = typeof import("grove-format-napi");
 
@@ -19,7 +20,7 @@ async function loaded(): Promise<Addon> {
 
 export const addon: Addon = await loaded();
 
-export const bytesLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_BYTES);
+export const bytesLimit = (n: number) => Math.min(Math.floor(n), addon.MAX_SIZE);
 
 export const objectsLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_OBJECTS);
 
@@ -47,6 +48,10 @@ export const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.b
 
 export function hashObject(kind: ObjectType, data: Uint8Array): string {
   return rustCall(() => addon.hashObject(kind, data));
+}
+
+export function commitParents(data: Uint8Array): string[] {
+  return unpackIds(rustCall(() => addon.commitParents(data)));
 }
 
 export function tagTarget(z: Uint8Array, cut: boolean): string | null | "more" {

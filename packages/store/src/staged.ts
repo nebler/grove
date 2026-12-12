@@ -2,19 +2,34 @@ import { EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES } from "./limits.
 import { types } from "node:util";
 import type { Person } from "./commit.js";
 import { InputError } from "./errors.js";
+import { isOid } from "./format/objects.js";
 
 export type Content = { text: string } | { bytes: Uint8Array; length: number };
+
+export type FileMode = "100644" | "100755" | "120000";
 
 export interface StagedFile {
   path: string;
   content: Content | null;
+  mode: FileMode | undefined;
 }
+
+export interface StagedTime {
+  seconds: number;
+  offset: number;
+}
+
+export const ANY_TIP = "any";
+
+export type ExpectedTip = typeof ANY_TIP | { tip: string | null };
 
 export interface Staged {
   branch: string | undefined;
-  expect: string | null | undefined;
+  expect: ExpectedTip;
   message: string;
   author: Person | undefined;
+  committer: Person | undefined;
+  time: StagedTime | undefined;
   files: StagedFile[];
 }
 
@@ -52,6 +67,24 @@ function stagedContent(path: string, value: unknown): Content | null {
   return { bytes: new OwnUint8Array(buffer, byteOffsetOf(value), length), length };
 }
 
+function stagedMode(path: string, mode: unknown): FileMode {
+  if (mode === "100644" || mode === "100755" || mode === "120000") return mode;
+
+  throw new InputError(`${named(path)}: a file's mode is "100644" (a file), "100755" (an executable) or "120000" (a symbolic link)`);
+}
+
+const withMode = (value: unknown): value is object => typeof value === "object" && value !== null && !ArrayBuffer.isView(value);
+
+function stagedFile(path: string, value: unknown): StagedFile {
+  if (!withMode(value)) return { path, content: stagedContent(path, value), mode: undefined };
+
+  const [mode, content] = [field(value, "mode"), field(value, "content")];
+
+  if (content === null) throw new InputError(`${named(path)}: a file with a mode has content; null deletes a path`);
+
+  return { path, mode: stagedMode(path, mode), content: stagedContent(path, content) };
+}
+
 function text(value: unknown, what: string): string {
   if (typeof value !== "string") throw new InputError(`${what} is a string`);
 
@@ -64,18 +97,44 @@ function optionalText(value: unknown, what: string): string | undefined {
 
 const field = (o: object, name: string): unknown => Reflect.get(o, name);
 
-function stagedPerson(who: unknown): Person | undefined {
+function stagedPerson(who: unknown, what: string): Person | undefined {
   if (who === undefined) return undefined;
 
-  if (typeof who !== "object" || who === null) throw new InputError("an author has a name and an email");
+  if (typeof who !== "object" || who === null) throw new InputError(`${what} has a name and an email`);
 
   const [name, email] = [field(who, "name"), field(who, "email")];
 
-  return { name: text(name, "an author's name"), email: text(email, "an author's email") };
+  return { name: text(name, `${what}'s name`), email: text(email, `${what}'s email`) };
 }
 
-function stagedExpect(expect: unknown): string | null | undefined {
-  return expect === null ? null : optionalText(expect, "expect");
+function numberOf(value: unknown, what: string): number {
+  if (typeof value !== "number") throw new InputError(`${what} is a number`);
+
+  return value;
+}
+
+function stagedTime(time: unknown): StagedTime | undefined {
+  if (time === undefined) return undefined;
+
+  if (typeof time !== "object" || time === null) throw new InputError("a commit's time has seconds and an offset");
+
+  const [seconds, offset] = [field(time, "seconds"), field(time, "offset")];
+
+  return { seconds: numberOf(seconds, "a commit's seconds"), offset: offset === undefined ? 0 : numberOf(offset, "a commit's time zone offset") };
+}
+
+function stagedExpect(expect: unknown): ExpectedTip {
+  if (expect === undefined) throw new InputError(`a commit names the commit it expects at the branch's tip: its id, null where the branch is not there yet, or "${ANY_TIP}"`);
+
+  if (expect === null) return { tip: null };
+
+  const tip = text(expect, "expect");
+
+  if (tip === ANY_TIP) return ANY_TIP;
+
+  if (!isOid(tip)) throw new InputError(`expect must be a commit id, null or "${ANY_TIP}"`);
+
+  return { tip };
 }
 
 const PATH_ID_BYTES = 2 * EDITED_ID_BYTES;
@@ -147,13 +206,15 @@ function ownValue(changes: object, path: string): unknown {
 
 export function staged(listing: Listing): Staged {
   const { input, changes } = listing;
-  const [branch, expect, message, author] = ["branch", "expect", "message", "author"].map((name) => field(input, name));
+  const [branch, expect, message, author, committer, time] = ["branch", "expect", "message", "author", "committer", "time"].map((name) => field(input, name));
 
   return {
     branch: optionalText(branch, "a branch"),
     expect: stagedExpect(expect),
     message: text(message, "a commit's message"),
-    author: stagedPerson(author),
-    files: listing.keys.map((path) => ({ path, content: stagedContent(path, ownValue(changes, path)) })),
+    author: stagedPerson(author, "an author"),
+    committer: stagedPerson(committer, "a committer"),
+    time: stagedTime(time),
+    files: listing.keys.map((path) => stagedFile(path, ownValue(changes, path))),
   };
 }

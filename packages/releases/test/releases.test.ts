@@ -19,29 +19,45 @@ class FakeHost implements Host {
     return this.limits.maxFileBytes;
   }
 
-  async open(appId: string, create: boolean): Promise<ReleaseRepository | null> {
+  async #paused(): Promise<void> {
     const pause = this.pauseNextOpen;
 
     if (pause !== null) {
       this.pauseNextOpen = null;
       await pause;
     }
+  }
 
-    let r = this.repos.get(appId);
+  async open(appId: string): Promise<ReleaseRepository | null> {
+    await this.#paused();
 
-    if (!r && create) {
-      const sql = memorySql();
-      const repo = new Repository(sql, { limits: this.limits });
-
-      r = { sql, repo, ready: repo.init({ defaultBranch: "main" }) };
-      this.repos.set(appId, r);
-    }
+    const r = this.repos.get(appId);
 
     if (!r) return null;
 
     await r.ready;
 
     return this.#handle(r.repo);
+  }
+
+  async create(appId: string): Promise<ReleaseRepository> {
+    await this.#paused();
+
+    const r = this.repos.get(appId) ?? this.#made(appId);
+
+    await r.ready;
+
+    return this.#handle(r.repo);
+  }
+
+  #made(appId: string) {
+    const sql = memorySql();
+    const repo = new Repository(sql, { limits: this.limits });
+    const r = { sql, repo, ready: repo.init({ defaultBranch: "main" }) };
+
+    this.repos.set(appId, r);
+
+    return r;
   }
 
   async fork(from: string, to: string): Promise<void> {
@@ -121,9 +137,9 @@ it("walks release history and nested files with one read of each body", async ()
   });
 
   await repo.init({ defaultBranch: "main" });
-  const first = await repo.commit({ changes: { "a/b/c/file": "text" }, message: "first" });
+  const first = await repo.commit({ expect: "any", changes: { "a/b/c/file": "text" }, message: "first" });
 
-  for (let i = 0; i < 5; i++) await repo.commit({ changes: {}, message: String(i) });
+  for (let i = 0; i < 5; i++) await repo.commit({ expect: "any", changes: {}, message: String(i) });
 
   const releases = releaseRepository(repo);
 
@@ -133,7 +149,7 @@ it("walks release history and nested files with one read of each body", async ()
 
   objects = 0;
   assert.deepEqual(await releases.files(first.commit), ["a/b/c/file"]);
-  assert.deepEqual([historyReads, objects], [6, 6]);
+  assert.deepEqual([historyReads, objects], [6, 5]);
 });
 
 describe("releases", () => {

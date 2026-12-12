@@ -2,7 +2,10 @@ export { ArtifactsError, type ArtifactsErrorCode, fail, toArtifactsError } from 
 
 export { type Forked, type ForkOutcome, type Made, type NamespaceState, type RepoHost, applyForkPolicy, createRepo, deleteRepo, finishDeletes, forkRepo } from "./flows.js";
 
-export * from "./input.js";
+export {
+  type CreateOpts, type FileArgs, type ForkOpts, type ForkPolicy, type ListOpts, type LogOpts,
+  checkHash, checkName, checkScope, checkText, checkTtl, commitInput, createOpts, fileArgs, forkOpts, forkPolicy, listOpts, logOpts, refMoves,
+} from "./input.js";
 
 export { LIMITS } from "./limits.js";
 
