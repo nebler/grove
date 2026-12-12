@@ -50,6 +50,23 @@ it("the embedded engine gets two arenas on small Linux hosts and honors independ
   ], [{ ...block, ...allocator }, { ...block, ...allocator }, block, allocator, {}, block, block]);
 });
 
+it("large Linux hosts can opt into two engine arenas without overriding the operator's allocator settings", () => {
+  const block = { RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" };
+  const small = { ...block, _RJEM_MALLOC_CONF: "dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2" };
+  const engine = { GROVE_LOW_MEMORY: "engine" };
+
+  assert.deepEqual([
+    engineCaps(engine, "linux", 8),
+    engineCaps(engine, "linux", 12),
+    engineCaps({ ...engine, _RJEM_MALLOC_CONF: "" }, "linux", 12),
+    engineCaps({ ...engine, _RJEM_MALLOC_CONF: "narenas:4" }, "linux", 8),
+    engineCaps({ ...engine, GROVE_ENGINE_DEFAULTS: "1" }, "linux", 12),
+    engineCaps({ GROVE_LOW_MEMORY: "pager" }, "linux", 8),
+    engineCaps({ GROVE_LOW_MEMORY: "1" }, "linux", 8),
+    engineCaps(engine, "darwin", 12),
+  ], [small, small, block, block, {}, block, block, block]);
+});
+
 it("the demo's registry runs only the workspace actor", () => {
   const registry = createWorkspaceRegistry("http://127.0.0.1:6420");
 

@@ -353,10 +353,10 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.deepEqual(issued(join(ROOT, "scripts", "dev.sh")), edited);
   });
 
-  it("dev.sh restart and start set none of the engine's budgets, which startGrove caps, and pass GROVE_ENGINE_DEFAULTS=1 on to the server", () => {
+  it("dev.sh passes the engine memory choice on both start paths and leaves the budgets to Grove", () => {
     const bin = join(dir, "dev-caps-bin");
     const log = join(dir, "dev-caps-log");
-    const cap = " -e GROVE_ENGINE_DEFAULTS=1 ";
+    const flags = /-e (?:GROVE_ENGINE_DEFAULTS|GROVE_LOW_MEMORY|RIVET__\w+|_RJEM_MALLOC_CONF)=\S+/g;
 
     mkdirSync(bin, { recursive: true });
 
@@ -365,16 +365,21 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       chmodSync(join(bin, tool), 0o755);
     }
 
-    const started = (cmd: string, defaults: string) => {
+    const started = (cmd: string, defaults: string, memory: string) => {
       writeFileSync(log, "");
       spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), cmd], {
-        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_ENGINE_DEFAULTS: defaults },
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_ENGINE_DEFAULTS: defaults, GROVE_LOW_MEMORY: memory },
       });
 
-      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => [l.split(cap).length - 1, l.split("RIVET__").length - 1]);
+      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => l.match(flags) ?? []);
     };
 
-    assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[0, 0]], [[0, 0]], [[1, 0]], [[1, 0]]]);
+    for (const cmd of ["start", "restart"]) {
+      assert.deepEqual(started(cmd, "0", "0"), [[]]);
+      assert.deepEqual(started(cmd, "0", "engine"), [["-e GROVE_LOW_MEMORY=engine"]]);
+      assert.deepEqual(started(cmd, "1", "engine"), [["-e GROVE_ENGINE_DEFAULTS=1"]]);
+      assert.deepEqual(started(cmd, "1", "0"), [["-e GROVE_ENGINE_DEFAULTS=1"]]);
+    }
   });
 
   it("dev.sh start and restart can independently leave Node and SQLite at their defaults", () => {
@@ -412,7 +417,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     }
   });
 
-  it("bench-server.sh passes GROVE_ENGINE_DEFAULTS on to bench.sh on the server, whose dev.sh start reads it", async () => {
+  it("bench-server.sh forwards both engine settings to the server", async () => {
     const fakes = join(dir, "engine-defaults-fakes");
     const host = join(dir, "engine-defaults-host");
 
@@ -432,13 +437,13 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
 
     const { calls } = await run("bench-server.sh", [], {
       PATH: `${fakes}:${fakeDf(76000, 7000)}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"), GROVE_PORT: "8793",
-      HOST_MEMINFO: join(host, "meminfo"), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master", GROVE_ENGINE_DEFAULTS: "1",
+      HOST_MEMINFO: join(host, "meminfo"), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master", GROVE_ENGINE_DEFAULTS: "1", GROVE_LOW_MEMORY: "engine",
     });
 
     const benches = calls.filter((c) => c.includes(" scripts/bench.sh"));
 
     assert.equal(benches.length, 1, calls.join("\n"));
-    assert.match(benches[0] ?? "", /^ssh u@h cd \S+ && GROVE_CONTAINER=grove-perf .* env .* GROVE_ENGINE_DEFAULTS=1 .*scripts\/bench\.sh$/);
+    assert.match(benches[0] ?? "", /^ssh u@h cd \S+ && GROVE_CONTAINER=grove-perf .* env .* GROVE_ENGINE_DEFAULTS=1 GROVE_LOW_MEMORY=engine .*scripts\/bench\.sh$/);
   });
 
   it("parts on an instance bench.sh does not own run on it as it stands, and each part's section says what ran before it", async () => {

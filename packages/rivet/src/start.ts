@@ -18,7 +18,9 @@ export function engineCaps(env: NodeJS.ProcessEnv, platform = process.platform, 
 
   if (env[ENGINE_BLOCK_CACHE_KEY] === undefined) caps[ENGINE_BLOCK_CACHE_KEY] = String(ENGINE_BLOCK_CACHE_BYTES);
 
-  if (platform === "linux" && cpus <= 4 && env._RJEM_MALLOC_CONF === undefined) {
+  const twoArenas = cpus <= 4 || env.GROVE_LOW_MEMORY === "engine";
+
+  if (platform === "linux" && twoArenas && env._RJEM_MALLOC_CONF === undefined) {
     caps._RJEM_MALLOC_CONF = "dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2";
   }
 

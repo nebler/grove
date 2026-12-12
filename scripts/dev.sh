@@ -7,6 +7,7 @@ case "$CMD" in
     echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 GROVE_ENGINE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
     echo "GROVE_LOW_MEMORY=pager caps only the process pager cache at 48 MiB. 1 uses the smaller 32 MiB profile. GROVE_SQLITE_DEFAULTS=1 leaves SQLite settings alone."
+    echo "GROVE_LOW_MEMORY=engine opts larger Linux hosts into two allocator arenas for the embedded engine. GROVE_ENGINE_DEFAULTS=1 takes precedence."
     echo "restart rsyncs with --delete into GROVE_DIR and replaces GROVE_CONTAINER; sh rsyncs too, and needs both named"
     echo "build rsyncs, builds the addon and installs, and starts nothing"
     echo "start syncs nothing: it creates GROVE_CONTAINER on the named volume GROVE_DATA_VOLUME, starts it, waits for it and prints its id;"
@@ -42,7 +43,11 @@ NODE_MEMORY_ENV="-e MALLOC_MMAP_THRESHOLD_=65536"
 NODE_FLAGS="--max-semi-space-size=4"
 if [ "${GROVE_NODE_DEFAULTS:-0}" = 1 ]; then NODE_MEMORY_ENV=; NODE_FLAGS=; fi
 ENGINE_ENV=
-[ "${GROVE_ENGINE_DEFAULTS:-0}" = 1 ] && ENGINE_ENV=" -e GROVE_ENGINE_DEFAULTS=1"
+if [ "${GROVE_ENGINE_DEFAULTS:-0}" = 1 ]; then
+  ENGINE_ENV=" -e GROVE_ENGINE_DEFAULTS=1"
+elif [ "${GROVE_LOW_MEMORY:-0}" = engine ]; then
+  ENGINE_ENV=" -e GROVE_LOW_MEMORY=engine"
+fi
 SELFHOST=${SELFHOST:-0}
 ENVFLAG=; WHERE="with its own engine"
 if [ "$SELFHOST" = 1 ]; then ENVFLAG="--env-file /root/rivet-cp/node.env"; WHERE="on the self-hosted control plane"; fi

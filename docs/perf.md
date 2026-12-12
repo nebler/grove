@@ -457,6 +457,74 @@ baseline and the [runner](../scripts/perf/push-clone.py) from this change.
 python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" engine collect collect engine engine collect
 ```
 
+## Embedded engine memory on eight CPUs (2026-12-12)
+
+With two arenas and faster page release, median container anonymous
+memory fell from 251.5 to 182.7 MiB before the clones and the sampled
+peak fell from 343.4 to 273.0 MiB. Most of the saving was already there
+before the first clone. Subtracting each batch's starting memory from
+its peak gives a median increase of 91.3 MiB by default, 89.2 MiB with
+two arenas and 81.3 MiB with four.
+
+Both settings lowered the sampled peak in every round. The two-arena
+batch ran faster than default in three rounds and slower in three.
+We did not measure allocator lock waits. On Linux hosts above four
+CPUs the two-arena setting is available with `GROVE_LOW_MEMORY=engine`.
+The default stays unchanged.
+
+We gave the server eight of the twelve Linux CPUs on the same M4 Pro
+used for the [12-CPU runs](#embedded-engine-memory-on-12-cpus-2026-12-12).
+We used all six orders of the three settings. Each batch started a fresh
+container, pushed express, checked the tip and waited twelve seconds.
+Ten Git clients on the Mac then cloned at once, without a warm-up clone.
+The two- and four-arena settings both used 500 ms dirty decay and zero
+muzzy decay. The default column used jemalloc defaults. All three kept
+the 32 MiB block cache.
+
+| Median (range) across six batches | Default | Two arenas | Four arenas |
+| --- | ---: | ---: | ---: |
+| Before clones, MiB | 251.5 (246.6–279.2) | 182.7 (177.7–198.3) | 195.2 (188.8–206.8) |
+| Engine before, MiB | 123.9 (116.3–142.8) | 55 (53.3–56.6) | 64.1 (58.6–78) |
+| Clone peak, MiB | 343.4 (340.5–371.5) | 273 (270–279.1) | 279.4 (269.5–283.7) |
+| After clones, MiB | 288.1 (271.3–334.4) | 206.2 (195.1–229.9) | 221.2 (210.7–268.5) |
+| Batch wall, ms | 3,480.5 (1,703–6,382) | 3,489.5 (1,607–6,746) | 3,093 (1,843–4,626) |
+| Container CPU, ms | 2,694.5 (1,744–4,912) | 2,084.5 (1,635–6,489) | 2,312 (1,668–4,427) |
+| Client p50, ms | 3,386 (1,621–6,190) | 3,300 (1,521–6,598.5) | 2,867.2 (1,782–4,597.5) |
+| Client p95, ms | 3,476 (1,694–6,293) | 3,475.5 (1,602–6,721) | 3,077 (1,834–4,616) |
+| Longest sampling gap, ms | 44.5 (31–107) | 57 (37–105) | 40.5 (31–77) |
+
+The client p50 is the median of ten times within each batch. The
+nearest-rank p95 of ten is the slowest client. The table summarizes
+these per-batch numbers. The [12-CPU table](#ten-express-clones-at-once)
+pools clients instead. The clone peak covers the interval between probes,
+including the starting sample. A Node timer sampled cgroup anonymous
+memory every 25 ms when the event loop could run. The gaps show how
+long a spike could go unnoticed. All 180 clones matched the pushed tip
+and passed `git fsck --full --strict` outside the timers.
+
+To repeat, use the [Docker Desktop setup](#repeat-on-docker-desktop)
+with just express. The [recorded runner and rows](allocator-8cpu-2026-12-12.json)
+apply the allocator settings directly to `12dee74`. In a separate
+eight-CPU run we mounted the new startup module, set only
+`GROVE_LOW_MEMORY=engine` for allocator tuning and checked the exact
+`_RJEM_MALLOC_CONF` value after startup. The push, clone, tip check
+and strict fsck passed.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+data = json.loads(Path("docs/allocator-8cpu-2026-12-12.json").read_bytes())
+rows = data["rows"]
+lines = "".join(json.dumps(row) + "\n" for row in rows)
+assert hashlib.sha256(lines.encode()).hexdigest() == data["rowsSha256"]
+script = Path(os.environ["W"], "eight.py")
+script.write_text(data["script"])
+assert {row["runner"] for row in rows} == {hashlib.sha256(script.read_bytes()).hexdigest()}
+subprocess.run([sys.executable, script, "8", *[row["mode"] for row in rows]], check=True)
+PYTHON
+```
+
 ## Embedded engine memory on 12 CPUs (2026-12-12)
 
 On a second host the container held 241.6 MiB less anonymous memory

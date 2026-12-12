@@ -711,7 +711,10 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   dirty-page decay and zero muzzy-page decay let jemalloc return unused pages sooner.
   Decay controls reclamation over time and gives no deadline or upper bound on memory.
   The [engine measurements](perf.md#embedded-engine-memory-after-a-push-2026-12-12)
-  cover a four-CPU host. Larger hosts keep their arena count to avoid extra contention.
+  cover a four-CPU host. Larger hosts keep their arena count by default to avoid extra contention.
+  On larger Linux hosts, `GROVE_LOW_MEMORY=engine` selects the same two arenas and decay
+  settings without changing the SQLite pager budget. On [12 CPUs](perf.md#embedded-engine-memory-on-12-cpus-2026-12-12)
+  the engine held less memory after a push, but some concurrent clones took longer.
   Both startup paths set `_RJEM_MALLOC_CONF` in the Node process before RivetKit starts
   the engine. Other children inherit it too. An existing value wins, including an empty
   one. `GROVE_ENGINE_DEFAULTS=1` skips both the allocator and the block-cache settings.
