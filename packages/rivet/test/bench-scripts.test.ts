@@ -345,7 +345,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       .replace("podman rm -f grove-perf >/dev/null 2>&1;", "podman rm -f --ignore grove-perf >/dev/null &&")
       .replace(/(npx tsx src\/server\.ts >\/dev\/null) &&(\s+)(for i in )/, '$1 ||$2{ echo "grove-perf was not restarted: the install, the removal of the old container or the start failed" >&2; exit 1; };$2$3')
       .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 ")
-      .replace("-e MALLOC_ARENA_MAX=2 ", "-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=65536 ")
+      .replace("-e MALLOC_ARENA_MAX=2 ", "-e GROVE_REQUEST_MEMORY_MIB=1152 -e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=65536 ")
       .replace("npx tsx src/server.ts", "node --require tsx/preflight --import tsx --max-semi-space-size=4 src/server.ts"));
 
     assert.equal(onMain.length, 26);
@@ -353,7 +353,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.deepEqual(issued(join(ROOT, "scripts", "dev.sh")), edited);
   });
 
-  it("dev.sh passes the engine memory choice on both start paths and leaves the budgets to Grove", () => {
+  it("dev.sh leaves room for the engine on both start paths and respects explicit request budgets", () => {
     const bin = join(dir, "dev-caps-bin");
     const log = join(dir, "dev-caps-log");
     const flags = /-e (?:GROVE_ENGINE_DEFAULTS|GROVE_LOW_MEMORY|RIVET__\w+|_RJEM_MALLOC_CONF)=\S+/g;
@@ -365,20 +365,24 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       chmodSync(join(bin, tool), 0o755);
     }
 
-    const started = (cmd: string, defaults: string, memory: string) => {
+    const started = (cmd: string, defaults: string, memory: string, request = "") => {
       writeFileSync(log, "");
       spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), cmd], {
-        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_ENGINE_DEFAULTS: defaults, GROVE_LOW_MEMORY: memory },
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_ENGINE_DEFAULTS: defaults, GROVE_LOW_MEMORY: memory, GROVE_REQUEST_MEMORY_MIB: request },
       });
 
-      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => l.match(flags) ?? []);
+      const commands = readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l));
+
+      assert.deepEqual(commands.map((l) => l.slice(l.search(/podman (run -d|create) /)).match(/--memory \S+|-e GROVE_REQUEST_MEMORY_MIB=\S+/g)), [["--memory 2g", `-e GROVE_REQUEST_MEMORY_MIB=${request || "1152"}`]]);
+
+      return commands.map((l) => l.match(flags) ?? []);
     };
 
     for (const cmd of ["start", "restart"]) {
       assert.deepEqual(started(cmd, "0", "0"), [[]]);
       assert.deepEqual(started(cmd, "0", "engine"), [["-e GROVE_LOW_MEMORY=engine"]]);
       assert.deepEqual(started(cmd, "1", "engine"), [["-e GROVE_ENGINE_DEFAULTS=1"]]);
-      assert.deepEqual(started(cmd, "1", "0"), [["-e GROVE_ENGINE_DEFAULTS=1"]]);
+      assert.deepEqual(started(cmd, "1", "0", "1200"), [["-e GROVE_ENGINE_DEFAULTS=1"]]);
     }
   });
 

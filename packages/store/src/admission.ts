@@ -48,7 +48,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
   switch (kind) {
     case "push":
       return limits.maxRefBytes + PUSH_HELD_BYTES + limits.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT * limits.maxFileBytes
-        + STEP_BYTES + CHECK_BYTES + RUN_BYTES;
+        + 2 * Math.max(STEP_BYTES, limits.maxFileBytes) + CHECK_BYTES + RUN_BYTES;
     case "unbundle":
       return worstCase("push", limits) + bodyBytes(limits.maxPushBytes);
     case "fetch":

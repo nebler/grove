@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSH_HELD_BYTES, PUSH_OBJECTS_IN_FLIGHT, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
+import { CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, RUN_BYTES, SELECT_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Admission, minBudget, worstCase } from "../src/admission.js";
@@ -25,11 +25,6 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 describe("Admission", () => {
   it("computes each operation's worst case from the store's limit constants and rejects non-finite limits", () => {
-    assert.equal(
-      worstCase("push", PROD_LIMITS),
-      PROD_LIMITS.maxRefBytes + PUSH_HELD_BYTES + PROD_LIMITS.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT * PROD_LIMITS.maxFileBytes
-        + STEP_BYTES + CHECK_BYTES + RUN_BYTES,
-    );
     assert.equal(worstCase("unbundle", PROD_LIMITS), worstCase("push", PROD_LIMITS) + PROD_LIMITS.maxPushBytes);
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
@@ -53,6 +48,12 @@ describe("Admission", () => {
     assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs);
   });
 
+  it("a push reserves both copies of a batch even when its first tree exceeds the step size", () => {
+    assert.deepEqual([1, 8, 16, 32].map((mib) => worstCase("push", { ...PROD_LIMITS, maxFileBytes: mib << 20 })), [
+      136_823_424, 158_843_520, 200_786_560, 284_672_640,
+    ]);
+  });
+
   it("reserves the documented byte totals under the Artifacts limits", () => {
     assert.deepEqual({
       push: worstCase("push", PROD_LIMITS),
@@ -63,13 +64,13 @@ describe("Admission", () => {
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
     }, {
-      push: 225_952_384,
-      unbundle: 293_061_248,
+      push: 284_672_640,
+      unbundle: 351_781_504,
       fetch: 285_212_672,
       gc: 536_870_912,
       updateRefs: 68_157_440,
-      clone: 578_273_920,
-      minimum: 863_486_592,
+      clone: 636_994_176,
+      minimum: 922_206_848,
     });
   });
 

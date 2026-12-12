@@ -16,6 +16,13 @@ interface Repacked {
 const PLANNED_PACK_BYTES = 64;
 const OFFSET_PAIR_BYTES = 2 * Float64Array.BYTES_PER_ELEMENT;
 
+export function repackPlanBytes(packs: number, rows: number, largest: number): number {
+  const pages = Math.floor(packs / GC_PAGE_ROWS) + 1;
+  const offsets = Math.min(rows, Math.max(largest, REPACK_ROWS));
+
+  return pages * GC_PAGE_ROWS * PLANNED_PACK_BYTES + offsets * OFFSET_PAIR_BYTES;
+}
+
 function mostlyDead(p: LivePack, forkedAt: number): boolean {
   const entries = p.bytes - PACK_HEADER_BYTES - PACK_TRAILER_BYTES;
   const dead = entries - p.live;
@@ -23,10 +30,8 @@ function mostlyDead(p: LivePack, forkedAt: number): boolean {
   return p.id <= forkedAt ? 4 * dead >= 3 * entries : 2 * dead >= entries;
 }
 
-async function* livePacks(d: Db, spend: (bytes: number) => void): AsyncGenerator<LivePack[]> {
+async function* livePacks(d: Db): AsyncGenerator<LivePack[]> {
   for (let after = 0; ;) {
-    spend(GC_PAGE_ROWS * PLANNED_PACK_BYTES);
-
     const page = await d.sql.page("livePacksAfter", after);
 
     yield page;
@@ -37,11 +42,11 @@ async function* livePacks(d: Db, spend: (bytes: number) => void): AsyncGenerator
   }
 }
 
-async function chosen(d: Db, spend: (bytes: number) => void, forkedAt: number): Promise<{ sources: LivePack[]; more: boolean }> {
+async function chosen(d: Db, forkedAt: number): Promise<{ sources: LivePack[]; more: boolean }> {
   const dead: LivePack[] = [];
   const small: LivePack[] = [];
 
-  for await (const page of livePacks(d, spend)) {
+  for await (const page of livePacks(d)) {
     for (const p of page) {
       if (p.rows === 0) continue;
 
@@ -61,8 +66,6 @@ async function chosen(d: Db, spend: (bytes: number) => void, forkedAt: number): 
     bytes += p.live;
     rows += p.rows;
   }
-
-  spend(rows * OFFSET_PAIR_BYTES);
 
   return { sources, more: sources.length < candidates.length };
 }
@@ -161,8 +164,8 @@ async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<nu
   if (own.length !== pack.rows) throw new Error(`pack ${pack.id} holds ${own.length} entries, not the ${pack.rows} gc counted`);
 }
 
-export async function repack(d: Db, spend: (bytes: number) => void, forkedAt: number): Promise<Repacked> {
-  const { sources, more } = await chosen(d, spend, forkedAt);
+export async function repack(d: Db, forkedAt: number): Promise<Repacked> {
+  const { sources, more } = await chosen(d, forkedAt);
 
   if (!sources.length) return { packs: 0, more };
 

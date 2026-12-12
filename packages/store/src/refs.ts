@@ -39,8 +39,6 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
 }
 
 async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks, unpublished: Map<string, number>): Promise<Checked> {
-  if (!validRefName(m.name, m.to === null)) return { ok: false, reason: "invalid ref name" };
-
   if (current !== m.expect) return { ok: false, reason: "stale info (ref moved)" };
 
   if (m.to === null) return { ok: true, checked: [], parents: [], oldReached: false };
@@ -90,6 +88,11 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
     const indexed = Array.from(moves.entries());
 
     for (const [index, m] of [...indexed.filter(([, x]) => x.to === null), ...indexed.filter(([, x]) => x.to !== null)]) {
+      if (!validRefName(m.name, m.to === null)) {
+        results[index] = { result: { name: m.name, ok: false, reason: "invalid ref name" }, current: null };
+        continue;
+      }
+
       const known = readInThisTransaction?.get(m.name);
       const current = known === undefined ? await tx.ref(m.name) : known;
       const r = await checkMove(tx, m, current, pushed, graph, unpublished);

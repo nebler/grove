@@ -4,7 +4,7 @@ CMD=${1:-restart}
 case "$CMD" in
   -h|--help)
     echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>|build|start]"
-    echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 GROVE_ENGINE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
+    echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_REQUEST_MEMORY_MIB=1152 GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 GROVE_ENGINE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
     echo "GROVE_LOW_MEMORY=pager caps only the process pager cache at 48 MiB. 1 uses the smaller 32 MiB profile. GROVE_SQLITE_DEFAULTS=1 leaves SQLite settings alone."
     echo "GROVE_LOW_MEMORY=engine opts larger Linux hosts into two allocator arenas for the embedded engine. GROVE_ENGINE_DEFAULTS=1 takes precedence."
@@ -32,6 +32,8 @@ NAME=${GROVE_CONTAINER:-grove}
 DIR=${GROVE_DIR:-/root/grove}
 PORT=${GROVE_PORT:-8787}
 MEM=${GROVE_MEMORY:-2g}
+REQUEST_MIB=${GROVE_REQUEST_MEMORY_MIB:-1152}
+[[ $REQUEST_MIB =~ ^[0-9]+$ ]] || { echo "GROVE_REQUEST_MEMORY_MIB must be a whole number of MiB" >&2; exit 2; }
 SQLITE_ENV="-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024"
 if [ "${GROVE_LOW_MEMORY:-0}" = pager ]; then
   SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=49152"
@@ -65,7 +67,7 @@ for v in GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATE
 done
 BUILD="cd $DIR && mkdir -p .cargo-registry && podman run --rm --memory $MEM -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
 INSTALL="( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm --memory $MEM -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) )"
-RUNS="--name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $NODE_MEMORY_ENV $SQLITE_ENV$ENGINE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
+RUNS="--name $NAME --memory $MEM $NET -e GROVE_REQUEST_MEMORY_MIB=$REQUEST_MIB -e MALLOC_ARENA_MAX=2 $NODE_MEMORY_ENV $SQLITE_ENV$ENGINE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w"
 HEALTH="node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))'"
 cd "$(dirname "$0")/.."
 if [ "$CMD" != start ]; then

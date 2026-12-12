@@ -137,7 +137,7 @@ run the following from the source tree for that setting.
 python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" engine
 ```
 
-All settings include the GC and ref fixes. For `before`, use
+All settings use the store at `00c4b15`, including the GC and ref fixes. For `before`, use
 `packages/store/src/receive.ts` and `packages/store/src/format/ingest.ts`
 from `e9b2db8`. For `batch`, use the new reader and writer. For `batch8`,
 also change `BASE_BYTES` in `packages/store/src/limits.ts` from 16 to

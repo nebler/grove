@@ -26,6 +26,27 @@ async function ingest(p: Buffer): Promise<{ handed: number; order: string[]; err
 }
 
 describe("a pushed pack's bounds", () => {
+  it("a commit larger than the 8 MiB step reaches JavaScript with the exact body Git stored", async () => {
+    const git = new Git();
+
+    try {
+      const tree = git.run("mktree");
+      const tip = git.bytes(Buffer.alloc(9 << 20, 97), "commit-tree", tree).toString().trim();
+      const pack = git.bytes(Buffer.from(`${tip}\n`), "pack-objects", "--stdout");
+      const handed: [string, Buffer | undefined][] = [];
+
+      await ingestBuffer(pack, async () => null, (entry, data) => {
+        handed.push([entry.oid, data]);
+
+        return undefined;
+      }, limits, pushMeter());
+
+      assert.deepEqual(handed, [[tip, git.bytes(Buffer.alloc(0), "cat-file", "commit", tip)]]);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("the reader waits for a pending write between two synchronous entries", async () => {
     const git = new Git();
 

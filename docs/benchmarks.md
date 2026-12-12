@@ -123,11 +123,13 @@ with the engine's data for them; the base images and build caches; sources clone
 `BENCH_SOURCES`. A repository, container or image it cannot remove is named at the end and the run
 exits 1. A run killed with SIGKILL removes nothing.
 
-The three test limits are read only when grove starts, and its log names them. They set a push's
-admission reservation to 253,152,384 bytes instead of 225,952,384 (ten pushes still fit in the
-3 GiB budget), an unbundle's (a fork past depth 16) to 521,587,840 instead of 293,061,248, a
-clone's to 806,800,512 instead of 578,273,920, and a commit's to 201,326,592 instead of 134,217,728.
-Of the paths below, only those reservations differ from a grove started without them.
+Grove reads the three test limits at startup and names them in its log. With both copies
+of the ingest batch accounted for, the test limits raise a push's reservation from 284,672,640
+to 311,872,640 bytes, an unbundle's from 351,781,504 to 580,308,096 and a clone's from
+636,994,176 to 865,520,768. The recorded runs predate that change. To repeat the old
+concurrency settings, use the measured revision. The current `scripts/dev.sh` reserves
+1,152 MiB for concurrent requests by default, enough for three simultaneous pushes at
+the raised limits. The container memory cap is separate.
 
 **The room check** estimates what the run will use for the workload measured before, scaled by
 the sizes of the sources it pushes; it is an estimate, not a bound. Sources it has to fetch are

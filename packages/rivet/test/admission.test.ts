@@ -173,7 +173,7 @@ describe("rivet process admission", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);
 
     assert.equal(DEFAULT_REQUEST_MEMORY_MIB, 3072);
-    assert.equal(minMiB, 824);
+    assert.equal(minMiB, 880);
     assert.equal(requestMemoryBytes(undefined), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes("   "), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes(String(minMiB)), minMiB * 2 ** 20);
@@ -187,12 +187,12 @@ describe("rivet process admission", () => {
     assert.ok(createRegistry("2048"));
   });
 
-  it("holds the app actor's limits too: with the repo actor's limits lowered until its minimum is 754 MiB, a budget under the app actor's 758 MiB is refused", () => {
-    const lowered = limitsFrom({ GROVE_TEST_MAX_PUSH_BYTES: "1", GROVE_TEST_MAX_OBJECTS: "1" });
+  it("holds the app actor's limits too: a budget below the app minimum is refused even when the repo needs less", () => {
+    const lowered = { ...limitsFrom({ GROVE_TEST_MAX_PUSH_BYTES: "1", GROVE_TEST_MAX_OBJECTS: "1" }), maxFileBytes: 10 << 20 };
 
-    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 754);
-    assert.throws(() => requestMemoryBytes("757", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 758 MiB (clone plus incoming bundle), got "757"'));
-    assert.equal(requestMemoryBytes("758", lowered), 758 * 2 ** 20);
+    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 700);
+    assert.throws(() => requestMemoryBytes("769", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 770 MiB (clone plus incoming bundle), got "769"'));
+    assert.equal(requestMemoryBytes("770", lowered), 770 * 2 ** 20);
   });
 
   it("does not fail on import with a bad setting, and fails server start with one clear line", () => {
@@ -497,11 +497,11 @@ describe("test-only limits read at start", () => {
     }
   });
 
-  it("reserve what Cloudflare's limits reserve unless set, and more for workerd's: a push 225,952,384 bytes or 253,152,384", () => {
+  it("reserve more for workerd's larger push and object limits", () => {
     const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
 
-    assert.deepEqual(reserved({}), [225_952_384, 293_061_248, 578_273_920]);
-    assert.deepEqual(reserved(RAISED), [253_152_384, 521_587_840, 806_800_512]);
+    assert.deepEqual(reserved({}), [284_672_640, 351_781_504, 636_994_176]);
+    assert.deepEqual(reserved(RAISED), [311_872_640, 580_308_096, 865_520_768]);
   });
 
   it("reach the repository a request opens", async () => {

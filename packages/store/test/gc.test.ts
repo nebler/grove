@@ -13,6 +13,24 @@ import { silent } from "../src/seams.js";
 import { gated, memorySql, spied } from "./sqlite.js";
 
 describe("Repository: crashes and gc", () => {
+  it("gc reserves the repack scan before deleting even one loose object", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    await repo.commit({ expect: "any", changes: { f: "live" }, message: "one" });
+    await stored(sql, "blob", Buffer.from("dead"));
+
+    const writes: string[] = [];
+
+    const observed = spied(sql, (q) => {
+      if (/^\s*(DELETE|INSERT|UPDATE|REPLACE)/i.test(q)) writes.push(q);
+    });
+
+    await assert.rejects(collectGarbage(gateOf(observed), silent, undefined, 64 << 10), /pending changes/);
+    assert.deepEqual(writes, []);
+    assert.deepEqual((await sql.execute("SELECT count(*) AS n FROM objects")).map((r) => r.n), [4]);
+  });
+
   it("a push killed between its objects and its refs: its objects wait in quarantine; a restart sees them and its gc clears them", async () => {
     const git = source();
     const sql = memorySql();

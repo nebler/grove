@@ -30,6 +30,7 @@ interface WorkspaceState {
 const FRESH_STATE: WorkspaceState = { gcAt: 0, gcDeferrals: 0, readToken: null };
 
 interface WorkspaceCtx extends StoreCtx {
+  vars: StoreCtx["vars"] & { savingReadToken?: Promise<string> };
   state: { gcAt: number; gcDeferrals?: number; readToken?: ReadToken | null };
   saveState(opts: { immediate: boolean }): Promise<void>;
 }
@@ -51,6 +52,8 @@ export async function forkWorkspace(workspaces: WorkspaceActors, from: string, t
 export const workspaceRemote = (publicUrl: string, name: string) => `${publicUrl}/_workspace/${encodeURIComponent(name)}.git`;
 
 async function readTokenOf(c: WorkspaceCtx): Promise<string> {
+  if (c.vars.savingReadToken) return c.vars.savingReadToken;
+
   const key = JSON.stringify(c.key);
   const kept = c.state.readToken;
 
@@ -59,9 +62,17 @@ async function readTokenOf(c: WorkspaceCtx): Promise<string> {
   const token = randomBytes(READ_TOKEN_BYTES).toString("base64url");
 
   c.state.readToken = { key, token };
-  await c.saveState({ immediate: true });
 
-  return token;
+  try {
+    c.vars.savingReadToken = c.saveState({ immediate: true }).then(() => token);
+
+    return await c.vars.savingReadToken;
+  } catch (error) {
+    c.state.readToken = kept ?? null;
+    throw error;
+  } finally {
+    delete c.vars.savingReadToken;
+  }
 }
 
 const digest = (token: string) => createHash("sha256").update(token).digest();

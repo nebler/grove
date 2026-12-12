@@ -48,7 +48,7 @@ The store does not need Rivet. [`grove-store`](packages/store/README.md) is a `R
 
 ## Why not plain git, Cloudflare Artifacts or S3?
 
-Plain git needs a file system and a process for each workspace, and its history sits beside the app's state, not in it. Artifacts and S3 are services outside your process. grove is a library. The history is rows in the SQLite database the actor already has. A commit lands in the same place as the actor's other state, the history forks when the actor does, and you host it yourself. What grove adds to a database fork is the history: the log, the diff, any earlier version, and a clone by any git client.
+With plain Git, you manage a repository on disk alongside the actor's state. Artifacts and S3 keep data in a separate service. Grove stores Git history in the SQLite database the actor already has. Fork the actor and the history comes with it. You can inspect a diff, restore an earlier version or clone the fork with a standard Git client.
 
 ## How it is built
 
@@ -119,7 +119,7 @@ cargo fmt --check && cargo clippy --all-targets && cargo test
 
 ## What it does not do
 
-- A workspace's commit sends its files as base64 in one action message, so they come to at most about 24 MiB on Rivet. The client's `commit` refuses a larger one as a limit before it is sent.
+- A workspace commit must fit in one Rivet action message. Binary files use base64 and fit about 24 MiB in total. Text travels directly. The client checks the encoded request size before sending it.
 - A workspace forks at most 16 deep, Rivet's limit. The 17th fork is refused, with no full copy to fall back on.
 - A workspace's git URL is read-only, and its token is never rotated. To cut a reader off, fork the workspace and drop the old one.
 - Actor actions are for trusted callers only. The engine's port must not be reachable from outside.

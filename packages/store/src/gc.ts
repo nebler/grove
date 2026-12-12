@@ -8,7 +8,7 @@ import { compress } from "./format/zlib.js";
 import { Allowance, KeptList } from "./kept.js";
 import { unmetered } from "./meter.js";
 import { deletePack } from "./packs.js";
-import { repack } from "./repack.js";
+import { repack, repackPlanBytes } from "./repack.js";
 import type { Log } from "./seams.js";
 import { type Gate, chunks } from "./sql.js";
 import { META } from "./statements.js";
@@ -219,9 +219,16 @@ async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promis
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
 
+    let livePacks = 0;
+    let liveRows = 0;
+    let largestPack = 0;
+
     for await (const page of packPages(d)) {
       for (const { id, state, rows } of page) {
         if (state === "live") {
+          livePacks++;
+          liveRows += rows;
+          largestPack = Math.max(largestPack, rows);
           plan.spend(PLANNED_ENTRY_BYTES);
           await planPack(d, marking, plan, id);
         } else {
@@ -242,6 +249,8 @@ async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promis
 
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
+
+    plan.spend(repackPlanBytes(livePacks, liveRows, largestPack));
 
     return plan;
   });
@@ -340,7 +349,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
     for (const { id } of empty) await deletePack(d, id);
   }
 
-  const repacked = await repack(d, (bytes) => plan.spend(bytes), Number(await d.meta(META.forkedAt) ?? 0));
+  const repacked = await repack(d, Number(await d.meta(META.forkedAt) ?? 0));
 
   await d.transaction(async (tx) => {
     if (repacked.more) await markGcNeeded(tx);

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { gateOf } from "../src/sql.js";
 import { describe, it } from "node:test";
-import { Db } from "../src/db.js";
+import { collectGarbage } from "../src/gc.js";
 import { LimitError } from "../src/errors.js";
-import { unmetered } from "../src/meter.js";
-import { repack } from "../src/repack.js";
+import { silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { clonedAsGitHas, dropSide, editedVersions, livePacks, newRepo, sideBy, smallPushes, storedPack } from "./repos.js";
@@ -170,32 +169,27 @@ describe("gc rewrites packs", () => {
     assert.deepEqual(runs, [{ repacked: 256, packs: 45, needsGc: true }, { repacked: 45, packs: 1, needsGc: false }]);
   });
 
-  it("a repack with no room in gc's plan refuses before it reads the packs, and with room for the packs alone, before it writes", async () => {
+  it("gc reserves the repack pages and offset pairs before writing or scanning the survivors", async () => {
     const git = new Git();
     const sql = memorySql();
     const statements: string[] = [];
-    const watched = spied(sql, (q) => statements.push(q));
+
+    const watched = spied(sql, (q) => {
+      if (!q.startsWith("SELECT") || q.startsWith("SELECT id, bytes")) statements.push(q);
+    });
 
     try {
       await smallPushes(git, await newRepo(sql), 17);
 
-      const outcomes = [];
-
-      for (const room of [0, 128_000]) {
-        let spent = 0;
-
-        const spend = (bytes: number) => {
-          spent += bytes;
-
-          if (spent > room) throw new LimitError("no room");
-        };
-
-        statements.length = 0;
-        await assert.rejects(repack(new Db(gateOf(watched), unmetered()), spend, 0), LimitError);
-        outcomes.push({ room, statements: statements.map((q) => q.slice(0, 16)) });
+      for (const room of [128_000, 132_352]) {
+        await assert.rejects(collectGarbage(gateOf(watched), silent, undefined, room), LimitError);
+        assert.deepEqual(statements, []);
       }
 
-      assert.deepEqual(outcomes, [{ room: 0, statements: [] }, { room: 128_000, statements: ["SELECT id, bytes"] }]);
+      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 133_168);
+
+      assert.equal(repacked, 17);
+      await clonedAsGitHas(await newRepo(sql), git);
     } finally {
       git.remove();
     }

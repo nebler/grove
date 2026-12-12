@@ -635,9 +635,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   `RIVET_MAX_FORK_DEPTH` is its one constant): past Rivet's fork depth (16) it refuses with
   `LimitError`, since the namespace's fallback, a clone through the
   repository actor's `/bundle` and `/clone` requests, belongs to the repository actor, and onto a
-  name that has an actor it refuses with `ConflictError`. A `commit`'s bytes travel in its one
-  message as base64, so a commit's files come to at most about 24 MiB on Rivet, under the store's
-  32 MiB a file. RivetKit's client refuses a larger message before sending it as
+  name that has an actor it refuses with `ConflictError`. A `commit` travels in one message. Binary files expand to base64,
+  leaving about 24 MiB for their contents. Text travels directly and its size depends on UTF-8
+  encoding and JSON escaping. Paths and other fields share the message budget. RivetKit's client refuses a larger message before sending it as
   `rivetkit.internal_error` ("too large buffer", bare-ts's 32 MiB), so the workspace client's
   commit and the app host's (`sendableCommit`, `wire-commit.ts`, written once) refuse it first with `LimitError` when the commit's JSON is over 32 MiB less
   64 KiB (`MAX_WIRE_COMMIT_BYTES`): the CBOR RivetKit sends is no longer than that JSON for strings
@@ -659,7 +659,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   read-only `Access`, so it refuses a push too. The workspace checks the token itself against its
   read token (`readToken`), comparing the two's SHA-256 digests with `timingSafeEqual`, and answers
   401 to none or any other. The token is 32 random bytes kept in the actor's state with the actor's
-  key, saved before it is returned. An actor whose key is not the one stored with the token makes a
+  key, saved before it is returned. Concurrent readers await the same save in the actor's
+  temporary variables. If persistence fails, all waiting calls fail, the previous state is
+  restored and a later call retries (`workspace.test.ts`). An actor whose key is not the one stored with the token makes a
   new one before it answers, so a fork, whose key is its own whatever of its source's state Rivet
   copies, never takes its source's token. A workspace that does not exist is the gateway's 404. The
   token is never revoked or rotated, and a workspace has no Artifacts codes, tokens of several
@@ -1033,9 +1035,12 @@ clone whose request fails starts over once, on a new incarnation.
    entry was copied before it becomes an ofs-delta to that entry, its delta as it was; a ref-delta
    whose base is elsewhere stays one. Each entry's base comes along or is live elsewhere, since step 2
    stored whole the entries whose base dies. One transaction makes the new pack live and the copied
-   ones dead, which are then deleted as in step 6. The plan's 256 MiB is charged 64 bytes for each
-   pack of a page before the page is read, and 16 bytes for each entry chosen (its offsets, old and
-   new) before anything is written.
+   ones dead, which are then deleted as in step 6. Step 1 reserves the repack's share of the
+   256 MiB plan before the first write. The live pack and entry counts can only fall before
+   selection. Reserve 64 bytes per slot of every full page plus a final page, even when empty.
+   Each old and new offset pair costs 16 bytes. Reserve for up to 2^20 rows or the largest pack,
+   whichever is larger, capped at the original live packs' combined row count. The first pack can
+   exceed the row target. A collection can therefore refuse even if fewer rows would survive.
 8. Clear the `gcNeeded` mark, or set it if step 7 left packs it would have chosen, and, in the same
    transaction, set `clean` if nothing is left in quarantine or in a pack no push published, and no
    object is stored twice.
@@ -1059,8 +1064,8 @@ judges): "a pack half dead or more is rewritten … and a pack a third dead is k
 holds the live entries as they were stored …", "a fork keeps a pack it inherited two thirds dead,
 which its source rewrites, and rewrites one four fifths dead", "more than 16 live packs under 1 MiB are
 joined into one …, and 16 are left as they are", "one gc joins at most 256 packs and leaves the rest
-to the next, which needsGc asks for", "a repack with no room in gc's plan refuses before it reads the
-packs, and with room for the packs alone, before it writes"; "a gc that leaves work for the next one
+to the next, which needsGc asks for", "gc reserves the repack pages and offset pairs before
+writing or scanning the survivors"; "a gc that leaves work for the next one
 schedules it 10 minutes on" (`upkeep.test.ts`).
 
 The host asks `needsGc` on start and after every write: no `clean` mark, a ref moved off its history,
@@ -1193,8 +1198,8 @@ to them, higher or lower: `GROVE_TEST_MAX_PUSH_BYTES`, `GROVE_TEST_MAX_OBJECTS` 
 it). A blank one counts as unset. Its log then has a line naming each one set with its value, and a
 value that is not a positive whole number in decimal digits stops the start. Nothing gates them to a
 test: a server started with them applies them. A repository the size of cloudflare/workerd needs all
-three ([docs/benchmarks.md](benchmarks.md)); with them a push reserves 253,152,384 bytes of the
-admission budget instead of 225,952,384, an unbundle 521,587,840 instead of 293,061,248.
+three ([docs/benchmarks.md](benchmarks.md)); with them a push reserves 311,872,640 bytes of the
+admission budget instead of 284,672,640, an unbundle 580,308,096 instead of 351,781,504.
 
 The store defines its limits in `packages/store/src/limits.ts`, and grove-git the pkt-line, side-band and
 status-line sizes of its smart HTTP in `packages/git/src/limits.ts`. Each request's meter applies
@@ -1222,7 +1227,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Stored pack chunk (`CHUNK_BYTES`) | 256 KiB (Storage, above) |
 | Chunks and resolved objects a repository keeps in memory (`CHUNK_CACHE_BYTES`, `OBJECT_CACHE_BYTES`) | 8 MiB each; an object over 256 KiB is not kept (`CACHED_OBJECT_BYTES`) |
 | Runs of chunks a repository's fetches have streamed, kept in memory (`STREAM_CACHE_BYTES`) | 16 MiB: sixteen runs of four chunks, so clones started together share each read and a clone of up to 16 MiB of stored packs that follows another reads none; each chunk SQLite returns crosses as hex text, twice its bytes, to be decoded and collected |
-| Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
+| Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB targets. A larger first object can travel alone. |
 | A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges the push's meter nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB: it reserves each query's text from the 2 MiB set aside for it. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md). On Rivet, in three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s (docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | Bodies offered to a push's check in one call (`OFFER_RUN_BYTES`) | 1 MiB, or one larger body alone: the bodies are copied into a buffer of this size as the stream hands them on, about 150 calls for workerd's 150 MiB of trees |
@@ -1302,7 +1307,9 @@ fell (the stream fuzz target found that it did).
 What a push holds at once, beside the host's own piece of its body: the commands (at most
 `maxRefBytes`); the pack's blocks (16 MiB); the stream's index (136
 bytes an object at most), its cache (16 MiB) and the objects it works on (three of the per-file
-limit at most, a few KiB for most pushes); a batch of bodies handed to JavaScript (8 MiB); the bodies
+limit at most, a few KiB for most pushes); the Rust batch and the JavaScript copy made by the
+addon (`Bodies::of` in `format-napi/src/pack.rs`), each up to 8 MiB or one larger non-blob body
+alone so the reader always makes progress (`hand_on` in `pack/stream.rs`); the bodies
 kept for the check (64 MiB); the check's walk (64 MiB); and one run of bodies the check reads back
 (8 MiB). None of it grows with the pack's bytes: the index grows with its count of objects, which
 the object limit bounds, and the rest has a size of its own. The test "what a stream holds grows
@@ -1318,12 +1325,12 @@ identical execution order). Constructing a `Repository` with an `Admission` requ
 reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: a push reserves
-`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + STEP_BYTES + CHECK_BYTES + RUN_BYTES`,
-what it holds at once (Limits, above): about 215 MiB under Cloudflare's limits, against 469 MiB when
+`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + 2 × max(STEP_BYTES, maxFileBytes) + CHECK_BYTES + RUN_BYTES`,
+what it holds at once (Limits, above): about 271 MiB under Cloudflare's limits, against 469 MiB when
 a push held its body whole, and none of it the body (the stream's index uses about 6.5 MiB at 50,000
 objects). `unbundle`, which still gathers its body whole before it reads the bundle's head, reserves
 a push's share and the body once up to 64 MiB, twice past it, because such a body is gathered in
-parts and then joined (about 279 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+parts and then joined (about 335 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -1507,8 +1514,11 @@ number awake. 100 awake repositories whose packs were cloned hold 3.2 GiB of it 
 took 256), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below 824 MiB (the larger of what the repo actor's limits and the app actor's need) so one clone fits in the gate and leaves a fetch share free,
-or values whose byte count overflows safe integers).
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 880 MiB under the standard limits (the larger of what the repo actor's limits and the app actor's need) so one clone fits in the gate and leaves a fetch share free,
+or values whose byte count overflows safe integers). For the 2 GiB development container,
+`scripts/dev.sh` sets a smaller default of 1,152 MiB. The benchmark limits require at least
+1,098 MiB. This leaves 896 MiB for the runtime, engine and other uncharged memory in the default
+container. Admission limits active work and cannot guarantee a ceiling on resident memory.
 
 ## Known limits
 
