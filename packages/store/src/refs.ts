@@ -82,7 +82,7 @@ export async function moveRefs(tx: Tx, moves: RefMove[], options: MoveOptions = 
 
 export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = { make: checks }, readInThisTransaction }: MoveOptions = {}): Promise<Observed[]> {
   const results = new Map<RefMove, Observed>();
-  const checked: string[] = [];
+  const checked = new Set<string>();
   const unpublished = new Map<string, number>();
   let orphans = false;
 
@@ -99,7 +99,7 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
 
       await publish(tx, r.checked, r.parents);
 
-      for (const oid of r.checked) checked.push(oid);
+      for (const oid of r.checked) checked.add(oid);
 
       if (m.to === null) await tx.sql.write("deleteRef", m.name);
       else await tx.sql.write("setRef", m.name, m.to);

@@ -46,6 +46,10 @@ export class PushedObjects {
   has(oid: string): boolean {
     return this.#types.has(oid);
   }
+
+  get size(): number {
+    return this.#types.size;
+  }
 }
 
 const RUST_VERDICTS = "rust";
@@ -93,24 +97,32 @@ export function storeOf(d: Tx, pushed: PushedObjects | undefined, unpublished: M
 export async function publish(d: Tx, oids: string[], parents: Iterable<[string, string][]>) {
   for (const rows of parents) await d.putParents(rows);
 
+  if (oids.length > READ_BATCH_IDS && (await d.sql.fixed("hasQuarantine"))[0]?.present === 0) return;
+
   for (const part of chunks(oids, READ_BATCH_IDS)) await d.sql.write("publishIds", part);
 }
 
-export async function publishPacks(d: Tx, checked: string[], pushed: PushedObjects | undefined, unpublished: Map<string, number>): Promise<Set<number>> {
+export async function publishPacks(d: Tx, checked: ReadonlySet<string>, pushed: PushedObjects | undefined, unpublished: Map<string, number>): Promise<Set<number>> {
   const own = pushed?.pack;
   const packs = new Set<number>();
+  let covered = 0;
 
   for (const oid of checked) {
     const held = unpublished.get(oid);
 
     if (held !== undefined) packs.add(held);
 
-    if (own !== undefined && pushed?.has(oid)) packs.add(own);
+    if (own !== undefined && pushed?.has(oid)) covered++;
   }
 
-  const json = packs.size ? JSON.stringify(checked) : "[]";
+  if (own !== undefined && covered > 0) packs.add(own);
+
+  let json: string | undefined;
 
   for (const pack of packs) {
+    if (pack === own && covered === pushed?.size) continue;
+
+    json ??= JSON.stringify([...checked]);
     await d.sql.write("quarantineRestOfPack", pack, json);
   }
 

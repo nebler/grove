@@ -6,6 +6,7 @@ case "$CMD" in
     echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>|build|start]"
     echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 GROVE_ENGINE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
+    echo "GROVE_LOW_MEMORY=pager caps only the process pager cache at 48 MiB. 1 uses the smaller 32 MiB profile. GROVE_SQLITE_DEFAULTS=1 leaves SQLite settings alone."
     echo "restart rsyncs with --delete into GROVE_DIR and replaces GROVE_CONTAINER; sh rsyncs too, and needs both named"
     echo "build rsyncs, builds the addon and installs, and starts nothing"
     echo "start syncs nothing: it creates GROVE_CONTAINER on the named volume GROVE_DATA_VOLUME, starts it, waits for it and prints its id;"
@@ -31,7 +32,9 @@ DIR=${GROVE_DIR:-/root/grove}
 PORT=${GROVE_PORT:-8787}
 MEM=${GROVE_MEMORY:-2g}
 SQLITE_ENV="-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024"
-if [ "${GROVE_LOW_MEMORY:-0}" = 1 ]; then
+if [ "${GROVE_LOW_MEMORY:-0}" = pager ]; then
+  SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=49152"
+elif [ "${GROVE_LOW_MEMORY:-0}" = 1 ]; then
   SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_CACHE_SIZE_KIB=1024 -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=32768 -e RIVETKIT_SQLITE_OPT_VFS_STAGING_CACHE_TTL_MS=1000"
 fi
 [ "${GROVE_SQLITE_DEFAULTS:-0}" = 1 ] && SQLITE_ENV=
@@ -71,7 +74,7 @@ case "$CMD" in
     ssh "$HOST" "cd $DIR && mkdir -p data && \
       $INSTALL && \
       podman rm -f --ignore $NAME >/dev/null && \
-      podman run -d $RUNS -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx $NODE_FLAGS src/server.ts >/dev/null || \
+      podman run -d $RUNS -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE node --require tsx/preflight --import tsx $NODE_FLAGS src/server.ts >/dev/null || \
       { echo \"$NAME was not restarted: the install, the removal of the old container or the start failed\" >&2; exit 1; }; \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME $HEALTH 2>/dev/null && break; sleep 1; done; \
       podman logs $NAME 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line (scripts/dev.sh logs)\" >&2; exit 1; }; \
@@ -86,7 +89,7 @@ case "$CMD" in
     LABEL=${GROVE_LABEL:-}
     [ -z "$LABEL" ] || [[ $LABEL =~ ^[a-z0-9.-]+=[A-Za-z0-9._-]+$ ]] || { echo "dev.sh start: GROVE_LABEL is key=value in letters, digits, . _ -, got '$LABEL'" >&2; exit 2; }
     [ -z "$LABEL" ] || CID="$CID --label $LABEL"
-    START="cd $DIR && id=\$(podman create $CID $RUNS -v $VOLUME:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx $NODE_FLAGS src/server.ts) && echo \$id && { podman start \$id >/dev/null || exit 1; } && \
+    START="cd $DIR && id=\$(podman create $CID $RUNS -v $VOLUME:/root/.rivetkit -w /w/packages/rivet $IMAGE node --require tsx/preflight --import tsx $NODE_FLAGS src/server.ts) && echo \$id && { podman start \$id >/dev/null || exit 1; } && \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec \$id $HEALTH 2>/dev/null && break; sleep 1; done; \
       podman logs \$id 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line\" >&2; exit 1; }"
     if [ "$HOST" = local ]; then bash -c "$START"; else ssh "$HOST" "$START"; fi ;;

@@ -1,0 +1,84 @@
+{
+  "baseline": "06df19fd71f741a9824a81bd8a1dd5135851184f",
+  "sources": {
+    "express": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+    "workerd": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c"
+  },
+  "host": {
+    "os": "Linux",
+    "arch": "arm64",
+    "cpus": 4,
+    "containerMiB": 3072,
+    "git": "2.53.0",
+    "node": "22.23.5",
+    "rivetkit": "3.1.1",
+    "sampleMs": 25
+  },
+  "releaseAddonSha256": "567e0383654aba830f8836ae07046f517d2915228abf247fa325c6d561cbcf66",
+  "prototypeAddonSha256": "e5d74920bf1312f30b5f1d4faafc3724297e32f8a27c2b546525f17b2e7ff519",
+  "fields": {
+    "idle": "container anon MiB before repo creation",
+    "stored": "push stored ms",
+    "checked": "push checked ms",
+    "push, warm, ten": [
+      "wall ms",
+      "cgroup CPU ms",
+      "initial anon MiB",
+      "peak anon MiB"
+    ],
+    "warm": "first verification clone",
+    "ten": "ten concurrent clones",
+    "processes": "Diagnostic idle RssAnon estimates by command-line substring. Paths containing .pnpm can be counted as npm. Excluded from the comparisons."
+  },
+  "measuredStoreSha256": {
+    "packages/store/src/connected.ts": "74e7c6ff06ad74366d28b534f341f6e9822d20b316e8eefe5e37007390925087",
+    "packages/store/src/statements.ts": "e680396b39f810f00ec4145b3be369448ab58115e106fd2942f3e12331be05d8",
+    "packages/store/src/refs.ts": "eecb495601429a0c1703ce6da57f6ab11bc80f1676a46db339aac8515691763c"
+  },
+  "provenance": {
+    "description": "Historical session before publication stopped consuming the push index. Each group contains the original JSON lines. Source tips were recorded once per workload. The maintained replay was written afterward.",
+    "launcher": {
+      "rowsSha256": "67d0a0672af6c9f369624e6742aeb62a3d800fd602a86c5e94e2da94bd4bd60e",
+      "runnerSha256": null,
+      "runner": "Earlier trial.py without push phase timing. Exact version unavailable."
+    },
+    "publication": {
+      "rowsSha256": "d32d412274d4f89f9a226a3d4c33b00aacf29a8a633a165e84764e86e80cdc98",
+      "runnerSha256": "ae1e5fea6ab37a9e0a0ca0db0d08c40169aa30c26e76afb7004af114937babf5",
+      "runner": "trial.py"
+    },
+    "experimentalHandoff": {
+      "rowsSha256": "840174bb83770a6561047826e27edcf0d23eda1cfd0f4f27c518db16ccb72ba6",
+      "runnerSha256": "31382c61da1f0da3fd2ed768df4b75982536375b84bb5f37f007bd2fb6baa1e4",
+      "runner": "runproto.py, fixture-only build"
+    }
+  },
+  "launcher": [
+    {"test": "express", "mode": "launcher", "idle": 172.28, "processes": {"npm": 52.84, "tsx": 16.38, "server": 90.88, "engine": 12.18}, "push": [2214, 3362, 163.24, 314.66], "warm": [676, 337, 307.57, 324.6], "ten": [3341, 2224, 317.22, 360.43]},
+    {"test": "express", "mode": "direct", "idle": 112.48, "processes": {"server": 87.2, "npm": 12.53, "engine": 12.74}, "push": [2217, 3407, 116.94, 260.54], "warm": [697, 383, 248.92, 258.88], "ten": [3385, 2339, 247.48, 296.51]},
+    {"test": "express", "mode": "direct", "idle": 111.48, "processes": {"server": 84.89, "npm": 15.07, "engine": 11.52}, "push": [2230, 3240, 118.06, 282.04], "warm": [691, 321, 270.83, 289.95], "ten": [3462, 2428, 282.5, 327.24]},
+    {"test": "express", "mode": "launcher", "idle": 170.03, "processes": {"npm": 55.26, "tsx": 16.01, "server": 86.47, "engine": 12.29}, "push": [2426, 3658, 161.83, 316.5], "warm": [710, 373, 310.66, 329.47], "ten": [3565, 2612, 322.47, 363.07]},
+    {"test": "express", "mode": "launcher", "idle": 171.23, "processes": {"npm": 52.85, "tsx": 15.8, "server": 89.19, "engine": 13.4}, "push": [2377, 3591, 161.66, 323.48], "warm": [734, 375, 318.99, 326.19], "ten": [3540, 2579, 311.29, 363.88]},
+    {"test": "express", "mode": "direct", "idle": 107.93, "processes": {"server": 81.76, "npm": 13.6, "engine": 12.57}, "push": [2301, 3381, 111.54, 283.89], "warm": [712, 356, 279.49, 286.97], "ten": [3563, 2567, 278.73, 319.84]}
+  ],
+  "publication": [
+    {"test": "workerd", "mode": "direct", "idle": 111.04, "processes": {"server": 85.9, "npm": 13.13, "engine": 12.02}, "push": [13422, 19154, 116.88, 544.93], "stored": 10752, "checked": 1447, "warm": [6736, 2455, 485.0, 507.81]},
+    {"test": "workerd", "mode": "sql", "idle": 115.48, "processes": {"server": 89.33, "npm": 13.12, "engine": 13.1}, "push": [12794, 18461, 119.49, 515.48], "stored": 10772, "checked": 812, "warm": [6771, 2780, 502.66, 524.57]},
+    {"test": "workerd", "mode": "sql", "idle": 112.07, "processes": {"server": 87.75, "npm": 12.41, "engine": 11.91}, "push": [12696, 18322, 116.95, 508.99], "stored": 10739, "checked": 783, "warm": [6752, 2509, 507.48, 534.43]},
+    {"test": "workerd", "mode": "direct", "idle": 114.15, "processes": {"server": 87.14, "npm": 13.84, "engine": 12.98}, "push": [13660, 19754, 118.18, 556.28], "stored": 11034, "checked": 1470, "warm": [6901, 2745, 500.23, 519.8]},
+    {"test": "workerd", "mode": "direct", "idle": 109.64, "processes": {"server": 84.22, "npm": 13.45, "engine": 11.98}, "push": [13306, 19437, 115.8, 555.25], "stored": 10729, "checked": 1374, "warm": [6723, 2403, 495.45, 519.94]},
+    {"test": "workerd", "mode": "sql", "idle": 110.24, "processes": {"server": 85.36, "npm": 12.89, "engine": 11.99}, "push": [12755, 18182, 115.49, 514.23], "stored": 10777, "checked": 807, "warm": [6799, 2688, 514.75, 518.24]},
+    {"test": "workerd", "mode": "sql", "idle": 112.16, "processes": {"server": 85.66, "npm": 14.02, "engine": 12.47}, "push": [12800, 18519, 117.69, 515.82], "stored": 10821, "checked": 806, "warm": [6786, 2666, 516.23, 530.93]},
+    {"test": "workerd", "mode": "direct", "idle": 114.05, "processes": {"server": 87.71, "npm": 13.31, "engine": 13.03}, "push": [13383, 19437, 117.69, 534.87], "stored": 10771, "checked": 1455, "warm": [6752, 2514, 468.45, 489.64]},
+    {"test": "workerd", "mode": "direct", "idle": 113.2, "processes": {"server": 87.11, "npm": 13.66, "engine": 12.43}, "push": [13565, 19587, 117.47, 546.32], "stored": 10916, "checked": 1464, "warm": [6862, 2641, 497.4, 528.16]},
+    {"test": "workerd", "mode": "sql", "idle": 112.56, "processes": {"server": 87.3, "npm": 13.26, "engine": 11.99}, "push": [12858, 18793, 117.42, 537.42], "stored": 10865, "checked": 822, "warm": [6803, 2381, 512.38, 530.86]}
+  ],
+  "experimentalHandoff": [
+    {"test": "workerd", "mode": "sql", "idle": 116.43, "processes": {"server": 88.93, "npm": 14.28, "engine": 13.23}, "push": [13002, 19207, 120.33, 532.79], "stored": 11062, "checked": 814, "warm": [6762, 2432, 509.57, 535.43]},
+    {"test": "workerd", "mode": "handoff", "idle": 115.11, "processes": {"server": 87.09, "npm": 15.32, "engine": 12.7}, "push": [12466, 18256, 119.02, 518.27], "stored": 10461, "checked": 846, "warm": [6758, 2478, 457.9, 496.68]},
+    {"test": "workerd", "mode": "handoff", "idle": 107.18, "processes": {"server": 82.02, "npm": 11.78, "engine": 13.37}, "push": [12468, 17831, 92.64, 518.23], "stored": 10425, "checked": 820, "warm": [6854, 2872, 499.63, 524.05]},
+    {"test": "workerd", "mode": "sql", "idle": 108.76, "processes": {"server": 83.94, "npm": 13.14, "engine": 11.69}, "push": [12492, 17908, 113.96, 523.85], "stored": 10481, "checked": 842, "warm": [6724, 2506, 510.74, 533.9]},
+    {"test": "workerd", "mode": "sql", "idle": 115.79, "processes": {"server": 88.05, "npm": 13.98, "engine": 13.77}, "push": [12823, 18300, 119.02, 524.7], "stored": 10806, "checked": 837, "warm": [6825, 2573, 519.04, 541.53]},
+    {"test": "workerd", "mode": "handoff", "idle": 113.66, "processes": {"server": 87.51, "npm": 12.77, "engine": 13.38}, "push": [12554, 18398, 117.91, 525.32], "stored": 10488, "checked": 869, "warm": [6773, 2469, 497.49, 522.12]}
+  ]
+}

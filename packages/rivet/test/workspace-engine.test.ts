@@ -70,7 +70,7 @@ async function freePort(): Promise<number> {
 
 const PROBE = `await import(${JSON.stringify(new URL("./engine-probe.ts", import.meta.url))});`;
 
-type Probe = `refs/heads/${string}` | "chunks" | "recovery";
+type Probe = `refs/heads/${string}` | "chunks" | "recovery" | "packLive" | "deleteEntriesAt" | "packsDead" | "watchPacks";
 
 async function startGroveProcess(probe?: Probe): Promise<Running> {
   const script = probe === undefined ? GROVE : PROBE + GROVE;
@@ -584,15 +584,47 @@ async function restart(probe?: Probe) {
   running = await startGroveProcess(probe);
 }
 
-async function interrupted(write: Promise<unknown>, onRestart?: Probe) {
+async function confirmCrash() {
   const host = engineRunning();
-  const finished = outcome(write);
 
   assert.deepEqual(await Promise.race([host.stopped, setTimeout(30_000, "no crash", { ref: false })]), [null, "SIGKILL"]);
   await host.client.dispose();
   running = null;
+}
+
+async function interrupted(write: Promise<unknown>, onRestart?: Probe) {
+  const finished = outcome(write);
+
+  await confirmCrash();
   await restart(onRestart);
   await finished;
+}
+
+function stopGitGroup(pid: number) {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (e) {
+    if (!(e instanceof Error && "code" in e && e.code === "ESRCH")) throw e;
+  }
+}
+
+async function interruptedPush(cwd: string, remote: string, refs: string[], onRestart: Probe) {
+  const client = spawn("git", ["push", "-q", remote, ...refs], {
+    cwd, env: { ...process.env, ...GIT_ENV }, detached: true, stdio: "ignore",
+  });
+
+  await once(client, "spawn");
+
+  const closed = once(client, "close");
+
+  try {
+    await confirmCrash();
+  } finally {
+    if (client.pid && client.exitCode === null && client.signalCode === null) stopGitGroup(client.pid);
+    await closed;
+  }
+
+  await restart(onRestart);
 }
 
 it("a SIGKILL during a streamed push leaves a quarantined batch that wake-time gc collects before git retries", { timeout: 120_000 }, async () => {
@@ -607,7 +639,7 @@ it("a SIGKILL during a streamed push leaves a quarantined batch that wake-time g
   const { token, id } = await grove().namespace.getOrCreate(["recovery"]).create("push");
   const remote = () => `http://x:${token}@127.0.0.1:${engineRunning().port}/recovery/push.git`;
 
-  await interrupted(git(src, "push", "-q", remote(), "main"), "recovery");
+  await interruptedPush(src, remote(), ["main"], "recovery");
 
   const repo = grove().repo.get(["recovery", id]);
   const { refs, objects } = await repo.info();
@@ -619,6 +651,88 @@ it("a SIGKILL during a streamed push leaves a quarantined batch that wake-time g
   ] });
   await git(src, "push", "-q", remote(), "main");
   assert.equal(await gitLine(src, "ls-remote", remote(), "refs/heads/main"), tip + "\trefs/heads/main");
+});
+
+async function crashRepo(name: string) {
+  const { token, id } = await grove().namespace.getOrCreate(["crashes"]).create(name);
+
+  return {
+    repo: () => grove().repo.get(["crashes", id]),
+    remote: () => `http://x:${token}@127.0.0.1:${engineRunning().port}/crashes/${name}.git`,
+  };
+}
+
+async function verifiedClone(remote: string, name: string) {
+  const path = join(dir, name);
+
+  await git(dir, "clone", "-q", remote, path);
+
+  return { tip: await gitLine(path, "rev-parse", "HEAD"), fsck: await gitLine(path, "fsck", "--full", "--strict") };
+}
+
+const recoveredPacks = () => Promise.race([engineRunning().recovery, setTimeout(15_000, "no cleanup", { ref: false })]);
+
+it("a SIGKILL after making a large push's pack live rolls back both refs and wake-time gc clears the pack before a retry", { timeout: 120_000 }, async () => {
+  const src = await gitRepo("publishing");
+  const files = Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`f${i}`, `${i}\n`]));
+  const tip = await gitCommit(src, files, "publish");
+
+  await restart("packLive");
+
+  const { repo, remote } = await crashRepo("publish");
+  const refsToPush = ["main", "main:refs/heads/copy"];
+
+  await interruptedPush(src, remote(), refsToPush, "watchPacks");
+
+  const { refs, objects } = await repo().info();
+
+  assert.deepEqual({ refs, objects, packs: await recoveredPacks() }, { refs: {}, objects: 0, packs: [
+    { gc: [{ due: 1 }], packs: [["quarantine", 2003]] },
+    { gc: [{ due: 0 }], packs: [] },
+  ] });
+  await git(src, "push", "-q", remote(), ...refsToPush);
+  assert.deepEqual({ refs: (await repo().info()).refs, clone: await verifiedClone(remote(), "publish-clone") }, {
+    refs: { "refs/heads/main": tip, "refs/heads/copy": tip }, clone: { tip, fsck: "" },
+  });
+});
+
+async function interruptedCollection(target: "deleteEntriesAt" | "packsDead", name: string) {
+  const src = await gitRepo(name);
+  const tip = await gitCommit(src, { keep: "keep\n" }, "keep");
+
+  await git(src, "checkout", "-qb", "discard");
+  await gitCommit(src, { drop: BIG.subarray(0, 64 << 10) }, "discard");
+  await restart(target);
+
+  const { repo, remote } = await crashRepo(name);
+
+  await git(src, "-c", "pack.window=0", "push", "-q", remote(), "main", "discard");
+  await git(src, "push", "-q", remote(), ":refs/heads/discard");
+  await interrupted(repo().gc(), "watchPacks");
+
+  const { refs } = await repo().info();
+  const packs = await recoveredPacks();
+  const { objects } = await repo().info();
+
+  assert.deepEqual({ refs, objects, clone: await verifiedClone(remote(), name + "-clone") }, {
+    refs: { "refs/heads/main": tip }, objects: 3, clone: { tip, fsck: "" },
+  });
+
+  return packs;
+}
+
+it("a SIGKILL while gc deletes dead pack entries leaves the old index intact and wake-time gc reclaims only the discarded branch", { timeout: 120_000 }, async () => {
+  assert.deepEqual(await interruptedCollection("deleteEntriesAt", "collect"), [
+    { gc: [{ due: 1 }], packs: [["live", 6]] },
+    { gc: [{ due: 0 }], packs: [["live", 3]] },
+  ]);
+});
+
+it("a SIGKILL while repacking rolls back the pack swap and wake-time gc leaves one complete live pack", { timeout: 120_000 }, async () => {
+  assert.deepEqual(await interruptedCollection("packsDead", "repack"), [
+    { gc: [{ due: 1 }], packs: [["live", 3], ["quarantine", 3]] },
+    { gc: [{ due: 0 }], packs: [["live", 3]] },
+  ]);
 });
 
 it("a SIGKILL after the first ref write of a rewind leaves only the original branch on disk", { timeout: 120_000 }, async () => {

@@ -314,7 +314,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(readFileSync(join(dir, "dev-start-log"), "utf8"), "");
   });
 
-  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, the server's allocator and young heap bounded, and a removal that fails stopping the restart", () => {
+  it("dev.sh restart, logs and sh issue main's commands (7b34f40), but for the build and install containers' memory limit, the test limits passed on, the server started directly with its allocator and young heap bounded, and a removal that fails stopping the restart", () => {
     const bin = join(dir, "dev-sh-bin");
     const log = join(dir, "dev-sh-log");
     const main = join(dir, "dev-sh-main", "scripts", "dev.sh");
@@ -346,7 +346,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       .replace(/(npx tsx src\/server\.ts >\/dev\/null) &&(\s+)(for i in )/, '$1 ||$2{ echo "grove-perf was not restarted: the install, the removal of the old container or the start failed" >&2; exit 1; };$2$3')
       .replace("-e GROVE_TEST_HOOKS=1 -eX=1 ", "-e GROVE_TEST_HOOKS=1 -e GROVE_TEST_MAX_PUSH_BYTES=1 -eX=1 ")
       .replace("-e MALLOC_ARENA_MAX=2 ", "-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=65536 ")
-      .replace("npx tsx src/server.ts", "npx tsx --max-semi-space-size=4 src/server.ts"));
+      .replace("npx tsx src/server.ts", "node --require tsx/preflight --import tsx --max-semi-space-size=4 src/server.ts"));
 
     assert.equal(onMain.length, 26);
     assert.equal(onMain.filter((l, k) => l !== edited[k]).length, 4);
@@ -377,7 +377,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[0, 0]], [[0, 0]], [[1, 0]], [[1, 0]]]);
   });
 
-  it("dev.sh restart and start give the server a fixed mmap threshold of 64 KiB and a young heap of 4 MiB a half, and GROVE_NODE_DEFAULTS=1 leaves both out", () => {
+  it("dev.sh start and restart can independently leave Node and SQLite at their defaults", () => {
     const bin = join(dir, "dev-node-bin");
     const log = join(dir, "dev-node-log");
 
@@ -388,16 +388,28 @@ describe("benchmark scripts own what they remove and report what failed", () => 
       chmodSync(join(bin, tool), 0o755);
     }
 
-    const started = (cmd: string, defaults: string) => {
+    const started = (cmd: string, defaults: Record<string, string>) => {
       writeFileSync(log, "");
       spawnSync("bash", [join(ROOT, "scripts", "dev.sh"), cmd], {
-        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", GROVE_NODE_DEFAULTS: defaults },
+        cwd: ROOT, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: process.env.HOME ?? "/", DEV_LOG: log, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_DATA_VOLUME: "v1", ...defaults },
       });
 
-      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => [l.includes(" -e MALLOC_MMAP_THRESHOLD_=65536 "), l.includes(" npx tsx --max-semi-space-size=4 src/server.ts"), / npx tsx +src\/server\.ts/.test(l)]);
+      return readFileSync(log, "utf8").split("\n").filter((l) => /podman (run -d|create) /.test(l)).map((l) => ({
+        mmap: l.includes(" -e MALLOC_MMAP_THRESHOLD_=65536 "),
+        heap: l.includes(" --max-semi-space-size=4 "),
+        direct: / node --require tsx\/preflight --import tsx (?:--max-semi-space-size=4)? *src\/server\.ts/.test(l),
+        pages: l.includes(" -e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024 "),
+        pager: l.match(/RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=\d+/g) ?? [],
+      }));
     };
 
-    assert.deepEqual([started("restart", "0"), started("start", "0"), started("restart", "1"), started("start", "1")], [[[true, true, false]], [[true, true, false]], [[false, false, true]], [[false, false, true]]]);
+    for (const cmd of ["restart", "start"]) {
+      assert.deepEqual(started(cmd, {}), [{ mmap: true, heap: true, direct: true, pages: true, pager: [] }]);
+      assert.deepEqual(started(cmd, { GROVE_NODE_DEFAULTS: "1" }), [{ mmap: false, heap: false, direct: true, pages: true, pager: [] }]);
+      assert.deepEqual(started(cmd, { GROVE_LOW_MEMORY: "pager" }), [{ mmap: true, heap: true, direct: true, pages: true, pager: ["RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=49152"] }]);
+      assert.deepEqual(started(cmd, { GROVE_LOW_MEMORY: "1" }), [{ mmap: true, heap: true, direct: true, pages: true, pager: ["RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=32768"] }]);
+      assert.deepEqual(started(cmd, { GROVE_LOW_MEMORY: "pager", GROVE_SQLITE_DEFAULTS: "1" }), [{ mmap: true, heap: true, direct: true, pages: false, pager: [] }]);
+    }
   });
 
   it("bench-server.sh passes GROVE_ENGINE_DEFAULTS on to bench.sh on the server, whose dev.sh start reads it", async () => {

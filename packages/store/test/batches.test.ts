@@ -4,12 +4,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { PushedObjects, publishPacks } from "../src/connected.js";
 import { LimitError } from "../src/errors.js";
 import { deletePack, putLocated } from "../src/packs.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { clonedAsGitHas, dbOf, dropSide, editedVersions, fetchInto, livePacks, newRepo, push, readsAsGitDoes, sideBy, smallPushes, storedPack } from "./repos.js";
+import { clonedAsGitHas, dbOf, dropSide, editedVersions, fetchInto, livePacks, newRepo, push, readsAsGitDoes, sideBy, smallPushes, stored, storedPack } from "./repos.js";
 import { type MemoryOptions, memorySql } from "./sqlite.js";
 
 const FILES = 4500;
@@ -72,7 +73,7 @@ function listed() {
 
 const SMALL_PUSH_STATEMENTS = [
   "INSERT INTO packs", "INSERT INTO pack_chunks", "UPDATE packs SET", "INSERT INTO located", "SELECT oid FROM", "SELECT name FROM", "INSERT OR IGNORE",
-  "DELETE FROM quarantine", "INSERT INTO refs", "INSERT OR IGNORE", "UPDATE packs SET", "DELETE FROM meta",
+  "DELETE FROM quarantine", "INSERT INTO refs", "UPDATE packs SET", "DELETE FROM meta",
 ];
 
 async function* inPieces(bytes: Buffer, size: number): AsyncGenerator<Uint8Array> {
@@ -268,7 +269,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     }
   });
 
-  it("a push of 4,002 objects stores its first 2,000 index rows in a transaction of their own and the other 2,002 with the pack's end", async () => {
+  it("a push of 4,002 objects stores its first 2,000 index rows in a transaction of their own and the other 2,002 with the pack's end, then checks once for an empty quarantine", async () => {
     const git = new Git();
 
     try {
@@ -290,11 +291,70 @@ describe("multi-batch steps resume after a failure between any two batches", () 
             ["INSERT INTO packs"],
             ["INSERT INTO located"],
             ["INSERT INTO pack_chunks", "UPDATE packs SET", "INSERT INTO located", "INSERT INTO located"],
-            ["SELECT oid FROM", "SELECT name FROM", "INSERT OR IGNORE", ...Array<string>(11).fill("DELETE FROM quarantine"), "INSERT INTO refs", "INSERT OR IGNORE", "UPDATE packs SET", "DELETE FROM meta"],
+            ["SELECT oid FROM", "SELECT name FROM", "INSERT OR IGNORE", "SELECT EXISTS (SELECT", "INSERT INTO refs", "UPDATE packs SET", "DELETE FROM meta"],
           ],
           tip,
         ],
       );
+      git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("publishing the same pack after rollback still finds every pushed id", async () => {
+    const git = new Git();
+
+    try {
+      const tip = git.commit("one");
+      const tree = git.run("rev-parse", "HEAD^{tree}");
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const move = { name: "refs/heads/main", expect: null, to: tip };
+
+      await repo.receive(git.pack(["main"]), [move, { ...move }]);
+
+      const [pack] = await sql.execute<{ id: number }>("SELECT id FROM packs");
+      const pushed = new PushedObjects(2, 0);
+
+      assert.ok(pack);
+      pushed.pack = pack.id;
+      pushed.add(tip, "commit", undefined);
+      pushed.add(tree, "tree", undefined);
+
+      const publish = (rollback: boolean) => dbOf(sql).transaction(async (tx) => {
+        await publishPacks(tx, new Set([tip, tree]), pushed, new Map());
+
+        if (rollback) throw new Error("rollback");
+      });
+
+      await assert.rejects(publish(true), /rollback/);
+      await publish(false);
+      assert.deepEqual([pushed.has(tip), pushed.has(tree), await livePacks(sql)], [true, true, [pack.id]]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a large push clears previously quarantined ids and keeps an extra packed blob hidden even with two refs at the same tip", async () => {
+    const git = new Git();
+
+    try {
+      for (let i = 0; i < 420; i++) writeFileSync(join(git.dir, `f${i}`), `${i}\n`);
+
+      const tip = git.commit("420 files");
+      const extra = git.bytes(Buffer.from("extra"), "hash-object", "-w", "--stdin").toString().trim();
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const moves = ["main", "same"].map((branch) => ({ name: `refs/heads/${branch}`, expect: null, to: tip }));
+
+      await stored(sql, "blob", Buffer.from("0\n"));
+      const result = await repo.receive(git.pack(["main", extra]), moves);
+
+      const hidden = await sql.execute("SELECT oid FROM quarantine");
+
+      assert.deepEqual([result.unpack, await repo.refs(), hidden.map((r) => r.oid)],
+        ["ok", new Map([["refs/heads/main", tip], ["refs/heads/same", tip]]), [extra]]);
       git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
     } finally {
       git.remove();

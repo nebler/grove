@@ -29,7 +29,7 @@ case "${1:-}" in
     "$CLI" create --name "$NAME" -p "127.0.0.1:$PORT:8787" \
       -e GROVE_LISTEN=0.0.0.0 -e "GROVE_PUBLIC_URL=http://127.0.0.1:$PORT" -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
       -e GROVE_TEST_MAX_PUSH_BYTES -e GROVE_TEST_MAX_OBJECTS -e GROVE_TEST_MAX_INFLATED_BYTES \
-      -w /w "$IMAGE" sh -c 'corepack enable && pnpm install --frozen-lockfile --reporter=silent && cd packages/rivet && exec npx tsx src/server.ts' >/dev/null
+      -w /w "$IMAGE" sh -c 'corepack enable && pnpm install --frozen-lockfile --reporter=silent && cd packages/rivet && exec node --require tsx/preflight --import tsx src/server.ts' >/dev/null
     git archive --prefix=w/ HEAD | "$CLI" cp - "$NAME:/"
     "$CLI" cp "$BUILDER:/w/crates/format-napi/grove-format.node" - | "$CLI" cp - "$NAME:/w/crates/format-napi/"
     "$CLI" rm -f "$BUILDER" >/dev/null 2>&1 || true

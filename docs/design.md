@@ -64,7 +64,11 @@ too. A check that cannot finish (a limit, an error of its own) refuses the move 
 verdict. Only then are the checked objects published (`publish`, `publishPacks`): their quarantine
 rows go, and a pack in quarantine or dead that holds one of them becomes live, after a quarantine
 row is put for each of its objects that no landed move checked and that is not already stored
-elsewhere. A push none of whose moves landed marks its pack dead. An object out of quarantine was
+elsewhere. If the checked ids would take more than one batch to delete, `publish` first asks
+whether the quarantine table is empty, in that same transaction. After the last ref check,
+`publishPacks` counts the distinct checked ids found in the push's index without changing it.
+If the count matches the index size, the new pack has no unchecked id to quarantine. Packs from earlier pushes
+still need the full query. A push none of whose moves landed marks its pack dead. An object out of quarantine was
 found whole before, so the walk stops there. A file-API commit hands its check the objects it has
 just stored, as a push hands its own: their ids and types, and the bodies of its trees and commit,
 so the walk reads none of them back and looks up in SQLite only the ids it inherits (its parent and
@@ -671,6 +675,12 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   grove-rivet.
 - `sqlite-settings.ts` checks RivetKit 3.1.1's undocumented
   `RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES` setting on first wake and warns if ignored.
+- With `GROVE_LOW_MEMORY=pager`, `scripts/dev.sh` sets the SQLite pager budget across the
+  process to 48 MiB and keeps the 1,024-page VFS cache. The [post-push measurements](perf.md#paired-git-runs-and-memory-after-a-push-2026-12-12)
+  track the pager separately because releasing pages may leave memory in the process.
+- `scripts/dev.sh` and `scripts/quickstart.sh` load tsx directly in Node to avoid keeping npm and
+  the tsx launcher in the container. The [startup comparison](perf.md#direct-node-startup-and-publishing-a-checked-pack-2026-12-12)
+  measured the server before creating a repository and again with ten clones.
 - `scripts/dev.sh` starts the server with a young heap of 4 MiB a half (`--max-semi-space-size=4`)
   and glibc's mmap threshold fixed at 64 KiB (`MALLOC_MMAP_THRESHOLD_=65536`): a push and a clone
   make garbage at the rate they read (each chunk's hex text, twice its bytes), Node's default young
@@ -682,7 +692,7 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   (`RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES`, set in its process's environment before the
   registry starts the engine, unless it is set already; RivetKit 3.1.1's default is 512 MiB), so
   every grove server has it, `scripts/dev.sh`'s instances, those `bench.sh` starts and
-  `quickstart.sh`'s alike ("startGrove caps the engine it starts …", `start.test.ts`; "grove
+  `quickstart.sh`'s alike ("the embedded engine gets two arenas …", `start.test.ts`; "grove
   started with no engine of its own has given the engine it starts a block cache of 32 MiB",
   `workspace-engine.test.ts`). The engine inherits the process's environment, and that is the one way
   in: RivetKit 3.1.1 hands the engine it spawns no environment of its own (its serve config,
@@ -696,6 +706,16 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   remains at 1 GiB: one instance with it capped alone at 64 MiB showed no reduction in engine peak or
   retained anon for this workload, and SlateDB pauses writes while unflushed bytes exceed it. `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's default
   (`scripts/dev.sh` passes it on to the server, and `bench-server.sh` to `dev.sh` on the server).
+- On Linux with at most four CPUs available to Node, the embedded engine uses two jemalloc
+  arenas. Fewer arenas leave fewer separate pools of free memory after a push. A 500 ms
+  dirty-page decay and zero muzzy-page decay let jemalloc return unused pages sooner.
+  Decay controls reclamation over time and gives no deadline or upper bound on memory.
+  The [engine measurements](perf.md#embedded-engine-memory-after-a-push-2026-12-12)
+  cover a four-CPU host. Larger hosts keep their arena count to avoid extra contention.
+  Both startup paths set `_RJEM_MALLOC_CONF` in the Node process before RivetKit starts
+  the engine. Other children inherit it too. An existing value wins, including an empty
+  one. `GROVE_ENGINE_DEFAULTS=1` skips both the allocator and the block-cache settings.
+  Connecting to a configured endpoint leaves both settings alone.
 - `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across
   its JavaScript and native layers.
 - The front door (`front-door.ts`) asks the namespace actor once a request (`gitRoute`) for the
@@ -1105,6 +1125,14 @@ Another test kills grove during a real Git push after SQLite writes the second b
 but before it commits that batch. On wake, the first `needsGc` check sees one quarantined pack
 with 32 chunks (8 MiB). No refs or objects are visible. The scheduled collection removes the
 pack and its chunks, the next check reports no work, and Git can push the same tip again.
+
+Three more tests stop the process after a SQLite write and before its transaction commits.
+A push of 2,003 objects dies after marking its pack live. Both refs roll back and wake-time
+gc removes the quarantined pack before a retry. Killing gc during an index deletion leaves
+all six rows in the source pack. Killing a repack after it marks the source dead leaves
+three rows in the live source and three in a quarantined replacement. In both cases the next
+collection leaves one live pack with three rows. Git clones the surviving branch and checks
+it with `fsck --full --strict`. These tests cover the named statements, not every crash point.
 
 | Stopped during | Left behind | What happens next |
 |---|---|---|

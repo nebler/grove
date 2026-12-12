@@ -354,6 +354,10 @@ export const STATEMENTS = {
 
   forgetVerdicts: write({ text: "DELETE FROM special", params: none }),
   keepVerdict: write({ text: "INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", widths: [ID, KIND, PROBLEM], params: (oid: string, kind: string, problem: string | null) => [oid, kind, problem] }),
+  hasQuarantine: fixed<{ present: number }, []>({
+    text: "SELECT EXISTS (SELECT 1 FROM quarantine) AS present LIMIT 2",
+    limit: 2, params: none, most: one, columns: { present: NUMBER },
+  }),
   publishIds: write({ text: "DELETE FROM quarantine WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
   quarantineRestOfPack: write({
     text: `INSERT OR IGNORE INTO quarantine (oid) SELECT lower(hex(l.oid)) FROM located l WHERE l.pack = ?
