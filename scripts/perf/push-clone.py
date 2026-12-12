@@ -46,6 +46,69 @@ def measure(group, operation):
         return [ms, round((counter(group, "cpu.stat", "usage_usec") - cpu) / 1000), before, max(peak, anon(group))]
 
 
+def trace_source(store, output):
+    source = (store / "receive.ts").read_text()
+    begin = "  const writer = new PackWriter(d);"
+    end = "bases: read.peakBaseBytes, ms: Math.round(performance.now() - t)"
+    if source.count(begin) != 1 or source.count(end) != 1:
+        raise RuntimeError("expected one pack writer and one store timing")
+    probe = r"""
+import { Gate } from "./sql.js";
+import { addon } from "./format/addon.js";
+
+function timeStorage() {
+  const values = { stream: 0, streamCalls: 0, tx: 0, txCalls: 0, callback: 0, chunks: 0, located: 0, readBack: 0 };
+  const restore = [];
+  function wrap(target, name, wrapCall) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, name);
+    const call = wrapCall(target[name]);
+    Object.defineProperty(target, name, { value: call, configurable: true });
+    restore.push(() => descriptor ? Object.defineProperty(target, name, descriptor) : delete target[name]);
+  }
+  for (const name of ["feed", "read", "giveBase", "noBase", "finish"]) {
+    wrap(addon.PackStream.prototype, name, original => function (...args) {
+      const start = performance.now();
+      const result = original.apply(this, args);
+      values.stream += performance.now() - start;
+      values.streamCalls++;
+      return result;
+    });
+  }
+  wrap(Gate.prototype, "transaction", original => async function (fn) {
+    const start = performance.now();
+    const result = await original.call(this, async gate => {
+      const enter = performance.now();
+      const value = await fn(gate);
+      values.callback += performance.now() - enter;
+      return value;
+    });
+    values.tx += performance.now() - start;
+    values.txCalls++;
+    return result;
+  });
+  for (const name of ["write", "charged"]) {
+    wrap(Gate.prototype, name, original => async function (...args) {
+      const op = name === "write" ? args[0] : args[1];
+      const start = performance.now();
+      const result = await original.apply(this, args);
+      const ms = performance.now() - start;
+      if (op === "putLocated") values.located += ms;
+      if (op === "writeChunks") values.chunks += ms;
+      if (op === "readBackChunks") values.readBack += ms;
+      return result;
+    });
+  }
+  return () => {
+    for (const undo of restore) undo();
+    console.log("pack-timing " + JSON.stringify(values));
+    return {};
+  };
+}
+"""
+    output.write_text(probe + source.replace(begin, "  const report = timeStorage();\n" + begin)
+                      .replace(end, end + ", ...report()"))
+
+
 def profile_source(source, output):
     start = source.read_text()
     hook = "    await registry.startAndWait();"
@@ -188,6 +251,15 @@ def trial(args, mode, container):
             if not elapsed:
                 raise RuntimeError(f"missing push {what} timing")
             result[what] = int(elapsed[1])
+            if what == "stored":
+                result["ingest"] = {key: int(value) for key, value in re.findall(r" (objects|transactions|rereads|bases)=(\d+)", lines[-1])}
+                if len(result["ingest"]) != 4:
+                    raise RuntimeError("missing ingest counters")
+        if args.trace_store:
+            trace, = [json.loads(s.removeprefix("pack-timing ")) for s in logs if s.startswith("pack-timing ")]
+            if min(trace[k] for k in ("streamCalls", "txCalls", "chunks", "located")) <= 0:
+                raise RuntimeError("incomplete pack timing")
+            result["timing"] = trace
 
     with tempfile.TemporaryDirectory() as tmp:
         def clone(i):
@@ -212,15 +284,18 @@ def main(profile):
     parser.add_argument("test", choices=["express", "workerd"])
     parser.add_argument("repo", type=Path)
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("modes", nargs="+", choices=["launcher", "direct", "sql", "release", "pager", "engine", "collect", "mmap16", "git"])
+    parser.add_argument("modes", nargs="+", choices=["launcher", "direct", "sql", "release", "pager", "engine", "engine48", "collect", "mmap16", "git"])
     parser.add_argument("--node-image", default="docker.io/library/node:22-bookworm-slim")
     parser.add_argument("--git-image", default="localhost/grove-perf-git")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--trace-store", action="store_true")
     args = parser.parse_args()
     if args.profile and "launcher" in args.modes:
         parser.error("profiling needs a direct server process")
     if "collect" in args.modes and not args.profile:
         parser.error("collect requires --profile")
+    if args.trace_store and any(mode not in ("engine", "engine48") for mode in args.modes):
+        parser.error("--trace-store needs engine or engine48 mode")
     root = Path(__file__).resolve().parents[2]
     store = root / "packages/store/src"
     env = [
@@ -233,18 +308,22 @@ def main(profile):
         if mode == "git":
             server = ["-p", "127.0.0.1:39781:8080", args.git_image]
         else:
-            current = mode in ("engine", "collect", "mmap16")
+            current = mode in ("engine", "engine48", "collect", "mmap16")
             mount = ["-v", f"{store}:/w/packages/store/src:ro"] if current or mode in ("sql", "release", "pager") else []
             start = (root if current else args.baseline) / "packages/rivet/src/start.ts"
             if args.profile:
                 profile_source(start, profile)
             if args.profile or current:
                 mount += ["-v", f"{profile if args.profile else start}:/w/packages/rivet/src/start.ts:ro"]
+            if args.trace_store:
+                trace = profile.with_name("receive.ts")
+                trace_source(store, trace)
+                mount += ["-v", f"{trace}:/w/packages/store/src/receive.ts:ro"]
             threshold = 16384 if mode == "mmap16" else 65536
             flags = [*env, f"MALLOC_MMAP_THRESHOLD_={threshold}"]
             if mode == "release":
                 flags.append("RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS=5000")
-            if mode == "pager":
+            if mode in ("pager", "engine48"):
                 flags.append("RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=49152")
             cmd = ["npx", "tsx"] if mode == "launcher" else ["node", "--require", "tsx/preflight", "--import", "tsx"]
             if "collect" in args.modes:

@@ -1,6 +1,6 @@
 # grove against plain git
 
-See the [full benchmark](benchmarks.md), [engine memory results](#embedded-engine-memory-after-a-push-2026-12-12) and the [paired Git runs and memory profiles](#paired-git-runs-and-memory-after-a-push-2026-12-12) for the latest comparisons and rerun instructions.
+See the [full benchmark](benchmarks.md), [push timings](#where-a-workerd-push-spends-its-storage-time-2026-12-12), [engine memory results](#embedded-engine-memory-after-a-push-2026-12-12) and the [paired Git runs and memory profiles](#paired-git-runs-and-memory-after-a-push-2026-12-12) for the latest comparisons and rerun instructions.
 
 What grove costs next to plain git on the same machine, and where grove's time goes.
 `scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
@@ -78,20 +78,94 @@ Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=655
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
 
+## Where a workerd push spends its storage time (2026-12-12)
+
+With the default pager, pack storage took 10.03 s of an 11.87 s push.
+Calls into the pack reader took 4.96 s, including the cost of translating
+the results for JavaScript. Database transactions accounted for 2.70 s.
+The pack reader counted 6,718 entry rereads. The writer can serve these
+from memory. Calls to read chunks back through SQLite took only 15 ms.
+
+Keep the 48 MiB process pager cap optional (`GROVE_LOW_MEMORY=pager` in
+`scripts/dev.sh`). It saved 18.86 MiB at the median push peak and 38.96 MiB
+at twelve seconds. At that point one capped run had a much smaller V8 heap
+than the others and the container ranges overlap. The next clone cost 42%
+more server CPU at the median and its median peak was 17.24 MiB higher.
+Every capped run used more clone CPU than every control. The
+[earlier pager experiment](#what-stayed-resident) also found higher clone CPU.
+
+| Workerd, median (range) | Default pager | 48 MiB pager |
+| --- | ---: | ---: |
+| Whole push, ms | 11,866 (11,794–12,006) | 12,200 (12,081–12,316) |
+| Storing the pack, ms | 10,033 (9,938–10,101) | 10,233 (10,046–10,241) |
+| PackStream calls, ms | 4,955.95 (4,895.23–4,997.47) | 5,119.61 (4,979.48–5,145.21) |
+| Transactions, ms | 2,698.92 (2,647.33–2,699.61) | 2,669.49 (2,634.43–2,684.13) |
+| Inside transaction callbacks, ms | 1,234.32 (1,207.33–1,237.32) | 1,234.08 (1,198.65–1,243.99) |
+| Index writes, ms | 976.11 (970.68–987.90) | 974.24 (958.42–978.22) |
+| Chunk writes, ms | 233.83 (221.15–239.35) | 218.93 (208.28–269.22) |
+| Chunk reads from SQLite, ms | 15.06 (10.76–15.23) | 33.65 (30.18–37.80) |
+| Transaction time outside callbacks, ms | 1,462.29 (1,440.01–1,464.60) | 1,440.14 (1,400.35–1,470.84) |
+| Remaining storage time, ms | 2,384.67 (2,362.21–2,389.54) | 2,413.72 (2,348.74–2,423.56) |
+| Push peak, MiB | 435.82 (432.37–436.51) | 416.96 (413.42–423.20) |
+| SQLite pager at 12 s, MiB | 86.51 (86.51–86.51) | 48.00 (48.00–48.00) |
+| Node anonymous at 12 s, MiB | 265.97 (247.96–274.08) | 220.32 (178.77–250.56) |
+| Engine anonymous at 12 s, MiB | 88.30 (87.52–89.32) | 92.59 (92.39–92.79) |
+| Container anonymous at 12 s, MiB | 368.21 (351.09–375.64) | 329.25 (283.75–355.54) |
+| Clone peak, MiB | 382.53 (380.82–383.18) | 399.77 (365.79–400.97) |
+| Clone, ms | 6,659 (6,630–6,677) | 6,843 (6,749–6,863) |
+| Clone CPU, ms | 2,455 (2,428–2,465) | 3,477 (3,166–4,047) |
+
+### How to read the timers
+
+The [six runs](store-timing-2026-12-12.json) used fresh 3 GiB containers
+on the four-CPU Linux arm64 host. Both modes use the tuned embedded engine
+and the same probes. Each push stored 132,563 objects and used up to 16 MiB
+for delta bases. The first clone followed the twelve-second sample. All six
+clones had the expected tip and passed `git fsck --full --strict`.
+
+* The [runner](../scripts/perf/push-clone.py) mounts a temporary copy of
+  `receive.ts` in the benchmark container. It times 14,535 calls to
+  `PackStream` per push, including feeding the pack, answering requests
+  and finishing. These are elapsed times on the server.
+* The 15 batches in the `push stored` log count groups of index rows.
+  The probe counts all 24 calls to `Gate.transaction` during storage.
+  Index and chunk writes are **inside** the callbacks. Time outside the
+  callback includes starting and ending the transaction and waiting on
+  the host. The probe cannot separate these costs.
+* The remainder subtracts pack calls, transactions and SQLite chunk reads
+  from storage time in each run, before taking the median. It includes
+  receiving bytes, buffering chunks, offering bodies to the checker,
+  scheduling and probe overhead. The timers cover one push in isolation.
+  The probe wraps methods across the process and would also count
+  concurrent work.
+
+Use the [container setup](#reproduce-the-comparison) with `12dee74` as the
+baseline and the runner and store from this change.
+
+```sh
+python3 scripts/perf/push-clone.py --trace-store --profile workerd "$WORKERD_REPO" "$BASELINE" engine48 engine engine engine48 engine48 engine
+```
+
 ## Where the anonymous pages sit after a push (2026-12-12)
 
 Keep the 64 KiB glibc threshold. At 16 KiB the median push peak was
 9.15 MiB lower, but the push took 162 ms longer. A similar peak difference
 appeared in the collection runs even though the collection request came
 *after* the push. Three runs per mode give little confidence in that saving.
-At twelve seconds the two threshold settings differed by only 2.70 MiB of
-container memory at the median, well within the spread of the controls.
+The twelve-second container medians differed by 2.70 MiB, but each mixes
+different heap states. In the first round, both threshold settings reached
+about 36.7 MiB of V8 heap used on their own. Node still held 205.54 MiB of
+anonymous memory in the control and 258.16 MiB at 16 KiB. That leaves only
+one pair with small heaps. The other four unforced runs used over 73 MiB of
+V8 heap each.
 
-Requesting collection made the V8 heap readings more consistent. One control
-already reached 36.64 MiB of used heap on its own and had the lowest Node
-anonymous reading of all nine trials. The other controls were still above
-75 MiB of used heap. The median CPU cost across the observation window was
-346 ms higher with a request. Leave scheduling to V8.
+Requesting collection made the V8 heap readings more consistent. The CPU
+median across the observation window was 346 ms higher in those runs.
+Position may matter too. Both unforced trials that ran third used about
+1,100 ms, close to the requested runs. The other unforced trials used
+648–768 ms. These timings cannot isolate collection cost. Clone peak ranges
+overlap and the request adds work on a path that sometimes collected on its
+own, so leave scheduling to V8.
 
 Three rounds on the same four-CPU Linux arm64 host, rotating the order so
 each mode ran first, second and third once. All used the embedded engine
