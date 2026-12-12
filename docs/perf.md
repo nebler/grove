@@ -78,6 +78,50 @@ Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=655
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
 
+## How much Node can release after a push (2026-12-12)
+
+A single major V8 collection lowered median Node anonymous memory by 29.28 MiB
+and container anonymous memory by 29.73 MiB at twelve seconds. The container
+still held 325.31 MiB. The next clone peaked 2.17 MiB higher and took 33 ms
+longer, with overlapping ranges. This experiment diagnoses reclaimable memory.
+It gives no reason to force collection on every push.
+
+Three alternating pairs on the same four-CPU arm64 Linux host. Both modes use
+the tuned embedded engine in `12dee74` and enable Node's `--expose-gc` in the
+benchmark container. Only `collect` asks V8 for one asynchronous major collection
+after the time-zero readings. The server normally leaves collection to V8.
+The client starts its first clone twelve seconds after verifying the pushed
+ref. Both modes check the tip and run `git fsck --full --strict` on each clone.
+
+| Workerd, median (range) | V8 scheduling | One requested collection |
+| --- | ---: | ---: |
+| V8 heap used, MiB | 73.33 (64.73–75.18) | 36.70 (36.70–36.72) |
+| V8 heap total, MiB | 83.50 (76.92–86.12) | 44.65 (41.39–44.65) |
+| Node external, MiB | 17.69 (17.49–37.97) | 5.56 (5.52–5.57) |
+| Of which ArrayBuffers, MiB | 8.05 (7.85–28.33) | 1.53 (1.52–1.53) |
+| SQLite pager, MiB | 86.51 (86.51–86.51) | 86.51 (86.51–86.51) |
+| Node anonymous, MiB | 252.85 (242.31–263.79) | 223.57 (220.55–225.52) |
+| Engine anonymous, MiB | 89.56 (87.84–90.02) | 89.11 (88.96–91.09) |
+| Container anonymous, MiB | 355.04 (346.00–364.54) | 325.31 (322.65–331.86) |
+| Clone peak, MiB | 375.08 (372.16–378.87) | 377.25 (376.95–386.39) |
+| Clone, ms | 6,604 (6,567–6,605) | 6,637 (6,572–6,650) |
+| Clone CPU, ms | 2,426 (2,419–2,439) | 2,469 (2,396–2,531) |
+
+The memory readings above are at twelve seconds except the clone peak, which
+covers the clone itself. The [individual runs](node-memory-2026-12-12.json)
+also include 0, 4 and 8 seconds. Node reports its heap and external memory before
+each metrics scrape. ArrayBuffers are included in external memory. The pager
+and V8 use memory inside the same process, and the engine is a separate process
+in the same container. These readings overlap. Each scrape allocates memory,
+and the CPU cost of collection between push and clone falls outside both timers.
+
+Use the [container setup](#reproduce-the-comparison) with `12dee74` as the
+baseline and the [runner](../scripts/perf/push-clone.py) from this change.
+
+```sh
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" engine collect collect engine engine collect
+```
+
 ## Embedded engine memory after a push (2026-12-12)
 
 Grove's median container peak during a workerd push fell by 99.45 MiB (18.7%).

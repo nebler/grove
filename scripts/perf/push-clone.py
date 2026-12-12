@@ -52,15 +52,21 @@ def profile_source(source, output):
     if start.count(hook) != 1:
         raise RuntimeError("expected one registry startup")
     output.write_text(start.replace(hook, hook + r"""
+    let collect = process.env.GROVE_PROFILE_GC === "1";
     process.on("SIGUSR2", async () => {
+      const { heapTotal, heapUsed, external, arrayBuffers } = process.memoryUsage();
       const metrics = await (await registry.routes.prometheusMetrics()).text();
       const pager = /^rivet_rivetkit_sqlite_pager_cache_bytes (\S+)$/m.exec(metrics);
       const engine = await (await fetch("http://127.0.0.1:6430/metrics")).text();
       const committed = /^rivet_process_allocator_bytes\{kind="committed"\} (\S+)$/m.exec(engine);
       const block = /^rivet_depot_cold_store_cache_bytes\{cache="block"\} (\S+)$/m.exec(engine);
-      const { heapUsed, external } = process.memoryUsage();
+      if (collect) {
+        collect = false;
+        await global.gc({ type: "major", execution: "async" });
+      }
       console.log("post-push " + JSON.stringify({
-        pager: Number(pager?.[1]), committed: Number(committed?.[1]), block: Number(block?.[1]), heapUsed, external,
+        pager: Number(pager?.[1]), committed: Number(committed?.[1]), block: Number(block?.[1]),
+        heapTotal, heapUsed, external, arrayBuffers,
       }));
     });"""))
 
@@ -175,13 +181,15 @@ def main(profile):
     parser.add_argument("test", choices=["express", "workerd"])
     parser.add_argument("repo", type=Path)
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("modes", nargs="+", choices=["launcher", "direct", "sql", "release", "pager", "engine", "git"])
+    parser.add_argument("modes", nargs="+", choices=["launcher", "direct", "sql", "release", "pager", "engine", "collect", "git"])
     parser.add_argument("--node-image", default="docker.io/library/node:22-bookworm-slim")
     parser.add_argument("--git-image", default="localhost/grove-perf-git")
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     if args.profile and "launcher" in args.modes:
         parser.error("profiling needs a direct server process")
+    if "collect" in args.modes and not args.profile:
+        parser.error("collect requires --profile")
     root = Path(__file__).resolve().parents[2]
     store = root / "packages/store/src"
     env = [
@@ -194,11 +202,12 @@ def main(profile):
         if mode == "git":
             server = ["-p", "127.0.0.1:39781:8080", args.git_image]
         else:
-            mount = ["-v", f"{store}:/w/packages/store/src:ro"] if mode in ("sql", "release", "pager", "engine") else []
-            start = (root if mode == "engine" else args.baseline) / "packages/rivet/src/start.ts"
+            current = mode in ("engine", "collect")
+            mount = ["-v", f"{store}:/w/packages/store/src:ro"] if current or mode in ("sql", "release", "pager") else []
+            start = (root if current else args.baseline) / "packages/rivet/src/start.ts"
             if args.profile:
                 profile_source(start, profile)
-            if args.profile or mode == "engine":
+            if args.profile or current:
                 mount += ["-v", f"{profile if args.profile else start}:/w/packages/rivet/src/start.ts:ro"]
             flags = env.copy()
             if mode == "release":
@@ -206,6 +215,9 @@ def main(profile):
             if mode == "pager":
                 flags.append("RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=49152")
             cmd = ["npx", "tsx"] if mode == "launcher" else ["node", "--require", "tsx/preflight", "--import", "tsx"]
+            if "collect" in args.modes:
+                cmd.append("--expose-gc")
+                flags.append("GROVE_PROFILE_GC=" + ("1" if mode == "collect" else "0"))
             server = ["-p", "127.0.0.1:39781:8787", *[part for value in flags for part in ["-e", value]],
                       "-v", f"{args.baseline.resolve()}:/w", *mount, "-w", "/w/packages/rivet",
                       args.node_image, *cmd, "--max-semi-space-size=4", "src/server.ts"]
