@@ -129,16 +129,19 @@ fn a_blob_across_scratch_boundaries_matches_git_and_obeys_the_same_limit_with_or
             max_object_bytes: 65_537,
             ..NO_LIMITS
         };
-        let read = |limits| stream_all(&pack, &BTreeMap::new(), limits, 8 << 20, 17);
+        let read = |limits, piece| stream_all(&pack, &BTreeMap::new(), limits, 8 << 20, piece);
 
-        assert_eq!(kept_by_ingest(&read(limits).unwrap()), expected);
+        for piece in [17, pack.len()] {
+            assert_eq!(kept_by_ingest(&read(limits, piece).unwrap()), expected);
+        }
+
         let short = Limits {
             max_object_bytes: 65_536,
             ..limits
         };
 
         assert_eq!(
-            read(short).err(),
+            read(short, 17).err(),
             Some(IngestError::Read(ReadError::ObjectTooLarge {
                 offset: 12,
                 size: 65_537,
@@ -165,9 +168,11 @@ fn a_tree_larger_than_one_mib_fed_in_small_pieces_keeps_the_body_and_id_git_repo
     };
 
     assert_eq!(objects[&git.id(&tree)].1.len(), 38 * 32_768);
-    let read = stream_all(&pack, &BTreeMap::new(), limits, 8 << 20, 17).unwrap();
+    for piece in [17, 32 << 10] {
+        let read = stream_all(&pack, &BTreeMap::new(), limits, 8 << 20, piece).unwrap();
 
-    assert_eq!(kept_by_ingest(&read), expected);
+        assert_eq!(kept_by_ingest(&read), expected);
+    }
 }
 
 #[test]

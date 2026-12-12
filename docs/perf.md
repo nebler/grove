@@ -153,12 +153,12 @@ for isolated runs. Include a newline after each row.
 
 We repeated the comparison between the scratch-only prototype and
 `ee8cf67` in twelve paired rounds. Both builds skip unused scratch
-initialization. Adding incremental hashing cost 53.5 ms of Node CPU
-at the median in the first experiment. In this repeat the two medians
-were 23 ms apart. Within pairs, the change ranged from −69 to +79 ms.
-The first experiment's CPU saving came mostly from skipping unused
-scratch space. Neither experiment establishes a consistent cost for
-incremental hashing in Node or explains the difference from Rust.
+initialization. In the first experiment the prototype used 84.5 ms less
+median Node CPU than the original reader. The incremental build used
+31 ms less. The gap between those two builds narrowed from 53.5 ms
+to 23 ms in the repeat. Within pairs, the change ranged from −69 to
++79 ms. The results leave the cost of incremental hashing in Node
+uncertain and do not explain why Rust and Node differed.
 
 All figures are milliseconds. The first two columns give medians and
 ranges. The last two show the median of the twelve within-pair differences
@@ -179,6 +179,19 @@ process in one container. The replay timer starts after loading the pack.
 Process CPU adds user and system time from Bash for the entire command,
 including startup and exit. It puts Rust and Node on the same clock.
 Every sample resolved the same object count with the same reread counts.
+
+The raw row digest preserves trailing zeros in Bash timings. To check
+the same measurements after parsing the file, use the second digest.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json
+from pathlib import Path
+data = json.loads(Path("docs/inflate-replay-2026-12-12.json").read_bytes())
+rows = json.dumps(data["rows"], separators=(",", ":")).encode()
+assert hashlib.sha256(rows).hexdigest() == data["parsedRowsSha256"]
+PYTHON
+```
 
 To repeat, use the `script` in the data with Bash in the directory containing
 `workerd.pack` and `direct.mjs`. Build the scratch-only prototype in `skip/`
@@ -443,6 +456,97 @@ baseline and the [runner](../scripts/perf/push-clone.py) from this change.
 ```sh
 python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" engine collect collect engine engine collect
 ```
+
+## Embedded engine memory on 12 CPUs (2026-12-12)
+
+On a second host the container held 241.6 MiB less anonymous memory
+twelve seconds after a workerd push with two jemalloc arenas and faster
+page release. The engine accounted for most of the difference. Container
+memory fell in all three pairs on workerd and all three on express.
+These are snapshots after the push. We did not measure the push peak here.
+
+### One push and one clone
+
+We used Grove at `12dee74` on Docker Desktop with 12 Linux arm64 CPUs.
+The Git client ran on the same M4 Pro. Both configurations kept the
+32 MiB block cache. At 12 CPUs this version of Grove leaves jemalloc
+at its defaults. The other configuration uses the
+[four-CPU settings](#embedded-engine-memory-after-a-push-2026-12-12).
+We reversed the order between pairs. Values are medians and ranges.
+
+| Three pairs per repository | Default | Two arenas and faster release |
+| --- | ---: | ---: |
+| express, container MiB | 279.3 (260.2–289) | 178.8 (177–182.5) |
+| express, engine MiB | 149.8 (130.4–161.6) | 52.9 (52.7–58.4) |
+| express, Node MiB | 112.7 (110–115.3) | 109.6 (109.2–110.2) |
+| express, push ms | 866 (822–906) | 920 (844–1,194) |
+| express, clone ms | 367 (358–380) | 375 (351–448) |
+| workerd, container MiB | 534.7 (488.8–543.9) | 293.1 (292.4–293.5) |
+| workerd, engine MiB | 329.7 (278.6–340) | 86.3 (81.1–86.5) |
+| workerd, Node MiB | 190.4 (186.1–193.9) | 193 (191.7–197.2) |
+| workerd, push ms | 26,194 (25,903–30,449) | 25,545 (25,375–25,786) |
+| workerd, clone ms | 3,164 (2,784–4,571) | 3,013 (2,941–4,001) |
+
+### Ten express clones at once
+
+In a separate run we tried each possible order of three settings once.
+Every round used a fresh container per setting. We measured anonymous
+memory twelve seconds after the pushed tip check, then again after the
+ten clones. The CPU interval includes the cost of reading the cgroup
+counter. Batch times include starting the Git processes.
+
+| Six batches per setting | Default | Faster release only | Two arenas and faster release |
+| --- | ---: | ---: | ---: |
+| Container before, MiB | 297 (274.3–311.4) | 278.8 (260.8–299.5) | 182.1 (177.7–218.4) |
+| Engine before, MiB | 167.4 (152.7–173.3) | 154.6 (135.4–164.9) | 55.8 (52.8–64.4) |
+| Container after, MiB | 321.7 (286.9–350.5) | 302.5 (286.4–337.5) | 205.7 (195.6–231.9) |
+| Batch wall, ms | 3,789.5 (2,691–4,821) | 3,247 (1,909–11,407) | 3,602 (1,631–8,278) |
+| Container CPU, ms | 3,037.5 (2,039–3,556) | 2,648 (1,715–7,187) | 2,842 (1,618–5,984) |
+| Client p50 / p95, ms | 3,471.5 / 4,782 | 3,158.5 / 11,367 | 3,370.0 / 7,865 |
+
+The client times pool 60 clones per setting. The p95 is the 57th sorted
+time. Ten clients share each batch, so there are only six independent
+starts per setting. Two arenas lowered container memory before and after
+the batch in every round. The batch ran faster three times and slower
+three times. In round four both allocator overrides had a slow batch.
+That one round supplied the upper tail of both groups. We did not record
+allocator lock waits, and the shared host had variable load. These
+measurements support a memory saving but leave contention unresolved.
+Keep the four-CPU cutoff while testing more arena counts.
+
+### Repeat on Docker Desktop
+
+The [data](allocator-12cpu-2026-12-12.json) include the original scripts,
+run orders, image IDs and SHA-256 digests. Use a disposable directory
+`W` with `express.git` and `workerd.git` pointing to the repositories
+at the [recorded tips](#reproduce-the-comparison). Export `W` as an
+absolute path. Build a copy of `12dee74` in `$W/mac` with the release
+addon and frozen install from that section, using Docker in place of
+Podman. Make `node:22-bookworm-slim` available locally and leave loopback
+port 39782 free. The scripts mount the checkout read-only and write a
+temporary copy of the startup module to `$W/host2-start.ts`.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+data = json.loads(Path("docs/allocator-12cpu-2026-12-12.json").read_bytes())
+for name in ("express", "workerd", "ten"):
+    group = data[name]
+    rows = group["rows"]
+    lines = "".join(json.dumps(row) + "\n" for row in rows)
+    assert hashlib.sha256(lines.encode()).hexdigest() == group["rowsSha256"]
+    script = Path(os.environ["W"], name + ".py")
+    script.write_text(group["script"])
+    assert {row["runner"] for row in rows} == {hashlib.sha256(script.read_bytes()).hexdigest()}
+    subprocess.run([sys.executable, script, *[row["mode"] for row in rows]], check=True)
+PYTHON
+```
+
+All 192 clones matched the pushed tip and passed `git fsck --full --strict`
+outside the timers. The three experiments used the same release addon
+as the four-CPU baseline. They ran on a different host with a different
+client and Node version. Compare settings within each experiment only.
 
 ## Embedded engine memory after a push (2026-12-12)
 

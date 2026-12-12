@@ -1,5 +1,5 @@
 {
-  "description": "Workerd pack replay. skip is the prototype that avoids initializing unused scratch space. fresh also hashes retained whole entries incrementally (ee8cf67). Drivers, pack generation and the prototype diff are in inflate-2026-12-12.json. One process per row in the same container. rowsSha256 covers the original JSON lines below without the array indentation or trailing commas. Keep the three decimal places in the shell timings and the newline after every row.",
+  "description": "Workerd pack replay. skip is the prototype that avoids initializing unused scratch space. fresh also hashes retained whole entries incrementally (ee8cf67). Drivers, pack generation and the prototype diff are in inflate-2026-12-12.json. One process per row in the same container. rowsSha256 covers the original JSON lines below without the array indentation or trailing commas. Keep the three decimal places in the shell timings and the newline after every row. parsedRowsSha256 covers the entire parsed rows array in field order using compact Python JSON with no trailing newline.",
   "host": {
     "os": "Linux",
     "arch": "arm64",
@@ -28,6 +28,7 @@
     "systemS": "System CPU seconds for the whole command.",
     "result": "Timed section in the driver. wall is elapsed ms. cpu, where present, is process CPU ms. The pack was already in memory at the start of this section."
   },
+  "parsedRowsSha256": "09cfdb5fde466ff62055da0612eeb76bb90d862c174ee34c873ae0eff80302a1",
   "rowsSha256": "69b58181650627c62b5803601003b21ecb2d4976da6f45851f5e8697d571367f",
   "rows": [
     {"pair":1,"runtime":"rust","build":"skip","elapsedS":3.556,"userS":3.402,"systemS":0.153,"result":{"wall":3507,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452}},
