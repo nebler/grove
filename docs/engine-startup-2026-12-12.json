@@ -1,0 +1,108 @@
+{
+  "checkout": "fd50ad31177fe7c6098e985e5ade5f1a06eb6b86",
+  "description": "M4 Pro, Docker Desktop Linux arm64, CPUs 0-7. The unmodified server runs from the checkout with the release addon. Each row represents a fresh engine, an express push, a clone, a matching tip and git fsck --full --strict. No latency or memory measurements. The flags list contains only the allocator-related inputs passed directly to the server. engineConf is _RJEM_MALLOC_CONF read from the engine process after the push. Null means absent. An empty string is present and empty.",
+  "digests": "SHA-256 of UTF-8. Each runner covers script. rowsSha256 covers json.dumps(row) in field order plus one LF per row. start covers packages/rivet/src/start.ts and addon covers grove-format.node.",
+  "script": "import hashlib\nimport json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport tempfile\nimport time\n\ncheckout = Path(sys.argv[1]).resolve()\nfixture = Path(sys.argv[2]).resolve()\nurl = \"http://127.0.0.1:39782/test/repo.git\"\nopt_in = \"GROVE_LOW_MEMORY=engine\"\nsetting = \"dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2\"\ncases = [\n    ([], None),\n    ([opt_in], setting),\n    ([opt_in, \"_RJEM_MALLOC_CONF=\"], \"\"),\n    ([opt_in, \"_RJEM_MALLOC_CONF=narenas:4\"], \"narenas:4\"),\n    ([opt_in, \"GROVE_ENGINE_DEFAULTS=1\"], None),\n    ([\"GROVE_LOW_MEMORY=1\"], None),\n    ([\"GROVE_LOW_MEMORY=pager\"], None),\n]\ninspect_engine = r\"\"\"\nconst fs = require(\"node:fs\");\nconst text = path => fs.readFileSync(path, \"utf8\");\nconst engines = text(\"/sys/fs/cgroup/cgroup.procs\").trim().split(/\\s+/)\n  .filter(pid => text(\"/proc/\"+pid+\"/comm\").trim()===\"rivet-engine\");\nif (engines.length !== 1) throw Error(\"expected one engine\");\nconst key = \"_RJEM_MALLOC_CONF=\";\nconst flags = text(\"/proc/\"+engines[0]+\"/environ\").split(\"\\0\").filter(s=>s.startsWith(key));\nif (flags.length > 1) throw Error(\"duplicate allocator setting\");\nconsole.log(JSON.stringify({cpus:require(\"node:os\").availableParallelism(),version:process.version,\n  engineConf:flags.length ? flags[0].slice(key.length) : null}));\n\"\"\"\n\ndef run(*args, env=None):\n    return subprocess.check_output(args, text=True, env=env, timeout=180).strip()\n\ndef docker(*args):\n    return run(\"docker\", *args)\n\ndef sha(path):\n    return hashlib.sha256(Path(path).read_bytes()).hexdigest()\n\nimage = docker(\"image\", \"inspect\", \"--format\", \"{{.Id}}\", \"node:22-bookworm-slim\")\ntip = run(\"git\", \"-C\", fixture, \"rev-parse\", \"master\")\nfor flags, expected in cases:\n    server = docker(\"run\", \"-d\", \"--cpuset-cpus=0-7\", \"--memory\", \"3g\", \"-p\", \"127.0.0.1:39782:8787\",\n                    \"-e\", \"GROVE_LISTEN=0.0.0.0\", \"-e\", \"GROVE_PUBLIC_URL=http://127.0.0.1:39782\",\n                    *[arg for flag in flags for arg in (\"-e\", flag)], \"-v\", f\"{checkout}:/w:ro\",\n                    \"-w\", \"/w/packages/rivet\", image, \"node\", \"--require\", \"tsx/preflight\", \"--import\", \"tsx\", \"src/server.ts\")\n    try:\n        for _ in range(90):\n            if \"grove: git on\" in docker(\"logs\", server):\n                break\n            time.sleep(0.5)\n        else:\n            raise RuntimeError(\"no server start\")\n        response = docker(\"exec\", server, \"node\", \"--import\", \"tsx\", \"scripts/api.ts\", \"test\", \"create\", \"repo\")\n        token = json.loads(\"\\n\".join(s for s in response.splitlines() if not s.startswith(\"level=\")))[\"token\"]\n        env = dict(os.environ, GIT_CONFIG_COUNT=\"1\", GIT_CONFIG_KEY_0=\"http.extraHeader\",\n                   GIT_CONFIG_VALUE_0=\"Authorization: Bearer \"+token, GIT_TERMINAL_PROMPT=\"0\")\n        run(\"git\", \"-C\", fixture, \"push\", \"-q\", url, \"master:refs/heads/main\", env=env)\n        result = json.loads(docker(\"exec\", server, \"node\", \"-e\", inspect_engine))\n        assert result[\"cpus\"] == 8 and result[\"engineConf\"] == expected\n        with tempfile.TemporaryDirectory() as target:\n            run(\"git\", \"clone\", \"-q\", url, target, env=env)\n            assert run(\"git\", \"-C\", target, \"rev-parse\", \"HEAD\") == tip\n            run(\"git\", \"-C\", target, \"fsck\", \"--full\", \"--strict\")\n        print(json.dumps(dict(flags=flags, **result, image=image, tip=tip, client=run(\"git\",\"--version\"),\n                              runner=sha(__file__), start=sha(checkout/\"packages/rivet/src/start.ts\"),\n                              addon=sha(checkout/\"crates/format-napi/grove-format.node\"))), flush=True)\n    finally:\n        docker(\"rm\", \"-f\", server)\n",
+  "rowsSha256": "7018ca5c66cd21b2b9e156e17b85b9299834d5589ddd5126c3723356c602acaf",
+  "rows": [
+    {
+      "flags": [],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": null,
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    },
+    {
+      "flags": [
+        "GROVE_LOW_MEMORY=engine"
+      ],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": "dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    },
+    {
+      "flags": [
+        "GROVE_LOW_MEMORY=engine",
+        "_RJEM_MALLOC_CONF="
+      ],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": "",
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    },
+    {
+      "flags": [
+        "GROVE_LOW_MEMORY=engine",
+        "_RJEM_MALLOC_CONF=narenas:4"
+      ],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": "narenas:4",
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    },
+    {
+      "flags": [
+        "GROVE_LOW_MEMORY=engine",
+        "GROVE_ENGINE_DEFAULTS=1"
+      ],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": null,
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    },
+    {
+      "flags": [
+        "GROVE_LOW_MEMORY=1"
+      ],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": null,
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    },
+    {
+      "flags": [
+        "GROVE_LOW_MEMORY=pager"
+      ],
+      "cpus": 8,
+      "version": "v22.24.0",
+      "engineConf": null,
+      "image": "sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+      "tip": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+      "client": "git version 2.50.1 (Apple Git-155)",
+      "runner": "165a2e9777b26cc635da79be504d5590706d5e492ae55c7a206edaad562284d1",
+      "start": "8d93685d18750bd792b012752040e89fc36d9fa2d6ce36f998ac3b6dfc5befe5",
+      "addon": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a"
+    }
+  ]
+}

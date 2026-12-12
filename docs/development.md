@@ -29,6 +29,37 @@ npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list
 npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's reads, in its shapes
 ```
 
+## Memory settings
+
+`GROVE_LOW_MEMORY` takes one value. The modes are mutually exclusive.
+In particular, `1` changes SQLite settings only. On Linux the embedded
+engine automatically uses two allocator arenas when Node sees at most
+four CPUs. On larger Linux hosts, choose `engine` to try the same policy.
+[Check clone latency on your workload](clone-memory.md) before keeping it.
+
+| `GROVE_LOW_MEMORY` | Embedded engine on Linux above four CPUs | SQLite overrides added by `scripts/dev.sh` |
+| --- | --- | --- |
+| Unset or `0` | Keep allocator defaults | None beyond the usual 1,024 VFS pages |
+| `engine` | Two arenas, 500 ms dirty decay, zero muzzy decay | Same as unset |
+| `pager` | Same as unset | 48 MiB process pager budget |
+| `1` | Same as unset | 32 MiB process pager budget, 1 MiB per database, 1 s staging lifetime |
+
+A direct Node start reads `engine`. The two SQLite modes require
+`scripts/dev.sh`, which also handles `engine`. `scripts/bench-server.sh`
+forwards the choice. To combine the 48 MiB pager with two arenas on a
+larger host, set `GROVE_LOW_MEMORY=pager` and pass
+`GROVE_ENV='-e _RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2'`
+to `scripts/dev.sh`.
+
+An existing `_RJEM_MALLOC_CONF` in the server environment wins, even
+when empty. `GROVE_ENGINE_DEFAULTS=1` skips Grove's allocator and block
+cache settings. It leaves operator settings intact. A server connecting
+to an external engine cannot tune it. `GROVE_SQLITE_DEFAULTS=1` removes
+the SQLite overrides from `scripts/dev.sh`, including the VFS setting.
+
+The [seven startup checks](clone-memory.md#verify-the-startup-option)
+record what the engine inherited after a push.
+
 ## Browser demo
 
 The [fork replay](https://nebler.github.io/grove/) is a static copy of one run of the
@@ -149,8 +180,7 @@ can run manually, including the fuzz job in the Rust workflow.
 - **`scripts/perf.sh`:** compares an isolated instance with plain git. See [the method and rerun instructions](perf.md). Its `profile` mode stops `perf record` with an interrupt, which perf re-raises as it exits: exit 130 is a recording that finished (perf 6.1, measured), and any other failure is a failed step though the data file has bytes in it.
 - [Paired pushes and clones](perf.md#paired-git-runs-and-memory-after-a-push-2026-12-12) use `scripts/perf/push-clone.py` to alternate between Grove and plain Git on one machine. Use `--profile` to sample memory for twelve seconds before the first clone.
 - To compare [engine memory](perf.md#embedded-engine-memory-after-a-push-2026-12-12), alternate `sql` and `engine`. Both use the current store. Only `engine` also mounts the current Rivet startup code. On Linux with at most four available CPUs, set `_RJEM_MALLOC_CONF` to an empty string in the server environment to keep jemalloc defaults while retaining the 32 MiB block cache.
-- To reduce [memory after a push](perf.md#embedded-engine-memory-on-12-cpus-2026-12-12) on Linux hosts above four CPUs, set `GROVE_LOW_MEMORY=engine` when starting Grove or running `scripts/dev.sh` or `scripts/bench-server.sh`. This opts the embedded engine into two arenas and faster page release. Check concurrent clone latency on your host. An existing `_RJEM_MALLOC_CONF` in the server environment, even an empty value, takes precedence. `GROVE_ENGINE_DEFAULTS=1` disables both engine overrides.
-- To try the 48 MiB process pager budget with `scripts/dev.sh`, set `GROVE_LOW_MEMORY=pager`. The existing `GROVE_LOW_MEMORY=1` also changes the per-database budget and staging lifetime and uses a 32 MiB process budget. `GROVE_SQLITE_DEFAULTS=1` omits all SQLite overrides.
+- See [memory settings](#memory-settings) for the embedded engine and SQLite choices and [clone measurements](clone-memory.md) for their limits.
 - **`scripts/bench.sh`:** runs perf.sh, `scripts/sessions.sh` and the workerd-sized run against a quickstart or dev.sh grove, with one summary. See [the benchmarks](benchmarks.md).
 - **`scripts/bench-page.sh <results directory>`:** writes the figures of [the benchmarks](benchmarks.md) and the README's measurements from a whole run's `summary.md`, so no figure on the page is copied by hand.
   The benchmark scripts share `scripts/bench-lib.sh` and are clean under `shellcheck`; `scripts/.shellcheckrc` turns off SC2016 and SC2029, because their helpers pass shell text that is meant to expand inside grove's container or here before ssh sends it, and SC2329, because `bench-lib.sh`'s `finish` calls a script's `on_finish` by name.

@@ -459,9 +459,12 @@ python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE"
 
 ## Embedded engine memory on eight CPUs (2026-12-12)
 
-The [follow-up with a warm-up clone and separate CPU sets](clone-memory.md)
-covers twelve rounds each on Docker Desktop and Linux. It reports paired
-changes in peak memory and batch time, with intervals.
+[Follow-up measurements](clone-memory.md) on `fd50ad3` checked the
+setting in the running engine. Across twelve pairs per host the median
+peak saving was 120.9 MiB with the eight-CPU opt-in and 38.4 MiB with
+the four-CPU automatic setting. The eight-CPU server spent 125.5 ms more
+CPU per batch. These runs used a warm-up clone. The earlier trials below
+started the ten clients without a warm-up.
 
 With two arenas and faster page release, median container anonymous
 memory fell from 251.5 to 182.7 MiB before the clones and the sampled
