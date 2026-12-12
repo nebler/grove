@@ -78,6 +78,47 @@ Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=655
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
 
+## Why pack chunks still flush separately (2026-12-12)
+
+Writing pending whole chunks with each batch of index rows increased
+peak anonymous memory during the push in all five pairs, by 8.71 to
+28.97 MiB. The difference between the two medians was 18.31 MiB. Two
+pushes finished sooner and three later. Grove keeps the separate flushes.
+
+| Workerd, median (range) | Separate | Combined |
+| --- | ---: | ---: |
+| Whole push, ms | 12,045 (11,874–12,106) | 12,101 (11,854–12,167) |
+| Storing the pack, ms | 10,135 (9,953–10,271) | 10,151 (10,042–10,234) |
+| Push CPU, ms | 17,107 (16,996–17,325) | 16,995 (16,954–17,785) |
+| Push peak, MiB | 432.09 (430.46–440.86) | 450.40 (449.57–459.43) |
+| Clone peak, MiB | 409.21 (405.42–420.96) | 412.23 (384.27–417.14) |
+| Clone, ms | 6,627 (6,578–6,684) | 6,624 (6,550–6,661) |
+| Clone CPU, ms | 2,531 (2,461–2,655) | 2,440 (2,216–2,688) |
+
+A separate trace counted 18 storage transactions with combined writes,
+down from 24 in the [original traces](#where-a-workerd-push-spends-its-storage-time-2026-12-12).
+They still took 2.69 s together in that one run. A transaction that only
+creates a pack row can cost much less than one that changes thousands of
+index pages. Multiplying the average cost by six overstates what we saved.
+
+Five alternating pairs on the same four-CPU Linux arm64 host. Both modes
+used the tuned engine, a fresh container per push and the default pager.
+The first clone followed the tip check without a twelve-second wait.
+Every clone passed the tip check and `git fsck --full --strict`. The timing
+probe ran only in the extra trace.
+
+Use the [container setup](#reproduce-the-comparison) with a clean baseline
+at `12dee74` and a separate disposable copy of `ba025b7` for the runner.
+The [measurements](chunk-batch-2026-12-12.json) include the exact patch
+and hashes of the two changed files. From the disposable copy, with
+`RESULTS` pointing to that JSON file, run
+
+```sh
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidateDiff"], end="")' "$RESULTS" | git apply -
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" direct engine engine direct direct engine engine direct direct engine
+python3 scripts/perf/push-clone.py --trace-store workerd "$WORKERD_REPO" "$BASELINE" engine
+```
+
 ## Where a workerd push spends its storage time (2026-12-12)
 
 With the default pager, pack storage took 10.03 s of an 11.87 s push.
@@ -91,7 +132,8 @@ Keep the 48 MiB process pager cap optional (`GROVE_LOW_MEMORY=pager` in
 at twelve seconds. At that point one capped run had a much smaller V8 heap
 than the others and the container ranges overlap. The next clone cost 42%
 more server CPU at the median and its median peak was 17.24 MiB higher.
-Every capped run used more clone CPU than every control. The
+One capped clone peaked below every control at 365.79 MiB. The peak ranges
+overlap. Every capped run used more clone CPU than every control. The
 [earlier pager experiment](#what-stayed-resident) also found higher clone CPU.
 
 | Workerd, median (range) | Default pager | 48 MiB pager |
@@ -127,7 +169,10 @@ clones had the expected tip and passed `git fsck --full --strict`.
   `receive.ts` in the benchmark container. It times 14,535 calls to
   `PackStream` per push, including feeding the pack, answering requests
   and finishing. These are elapsed times on the server.
-* The 15 batches in the `push stored` log count groups of index rows.
+* All six pushes flushed index rows before the pack ended. The storage timer
+  stopped before the ref transaction. On a small push that defers writing
+  the pack to that transaction, the timer would include the ref update.
+  The 15 batches in the `push stored` log count groups of index rows.
   The probe counts all 24 calls to `Gate.transaction` during storage.
   Index and chunk writes are **inside** the callbacks. Time outside the
   callback includes starting and ending the transaction and waiting on
