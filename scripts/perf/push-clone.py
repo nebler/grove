@@ -52,9 +52,11 @@ def profile_source(source, output):
     if start.count(hook) != 1:
         raise RuntimeError("expected one registry startup")
     output.write_text(start.replace(hook, hook + r"""
+    const { getHeapStatistics } = await import("node:v8");
     let collect = process.env.GROVE_PROFILE_GC === "1";
     process.on("SIGUSR2", async () => {
       const { heapTotal, heapUsed, external, arrayBuffers } = process.memoryUsage();
+      const { total_physical_size: heapPhysical } = getHeapStatistics();
       const metrics = await (await registry.routes.prometheusMetrics()).text();
       const pager = /^rivet_rivetkit_sqlite_pager_cache_bytes (\S+)$/m.exec(metrics);
       const engine = await (await fetch("http://127.0.0.1:6430/metrics")).text();
@@ -66,7 +68,7 @@ def profile_source(source, output):
       }
       console.log("post-push " + JSON.stringify({
         pager: Number(pager?.[1]), committed: Number(committed?.[1]), block: Number(block?.[1]),
-        heapTotal, heapUsed, external, arrayBuffers,
+        heapTotal, heapUsed, heapPhysical, external, arrayBuffers,
       }));
     });"""))
 
@@ -85,6 +87,32 @@ def usage(container, index):
     raise RuntimeError("missing post-push sample")
 
 
+def mappings(proc):
+    sizes = dict(heap=0, unnamed=0, named=0, file=0)
+    kind = None
+    with (proc / "smaps").open(errors="replace") as stream:
+        for line in stream:
+            if re.match(r"^[0-9a-f]+-[0-9a-f]+ ", line):
+                fields = line.split(maxsplit=5)
+                name = fields[5].strip() if len(fields) == 6 else ""
+                if name == "[heap]":
+                    kind = "heap"
+                elif not name:
+                    kind = "unnamed"
+                elif name.startswith("["):
+                    kind = "named"
+                else:
+                    kind = "file"
+            elif line.startswith("Anonymous:"):
+                if kind is None:
+                    raise RuntimeError("anonymous pages without a mapping")
+                sizes[kind] += int(line.split()[1])
+    sizes["rollup"] = counter(proc, "smaps_rollup", "Anonymous:")
+    if not sum(sizes[k] for k in sizes if k != "rollup"):
+        raise RuntimeError("no anonymous pages in smaps")
+    return {k: round(v / 1024, 2) for k, v in sizes.items()}
+
+
 def resident(group, server_pid):
     result = {"anon": anon(group)}
     for pid in (group / "cgroup.procs").read_text().split():
@@ -92,6 +120,7 @@ def resident(group, server_pid):
         try:
             if pid == server_pid:
                 role = "server"
+                result["mappings"] = mappings(proc)
             elif "rivet-engine" in (proc / "cmdline").read_bytes().decode():
                 role = "engine"
             else:
@@ -142,6 +171,7 @@ def trial(args, mode, container):
         raise RuntimeError("wrong remote tip")
     if args.profile:
         start = time.monotonic()
+        cpu = counter(group, "cpu.stat", "usage_usec")
         result["retained"] = {}
         for index, sec in enumerate((0, 4, 8, 12)):
             time.sleep(max(0, start + sec - time.monotonic()))
@@ -149,6 +179,7 @@ def trial(args, mode, container):
             if not plain:
                 sample.update(usage(container, index))
             result["retained"][str(sec)] = sample
+        result["profileCpuMs"] = round((counter(group, "cpu.stat", "usage_usec") - cpu) / 1000)
     if not plain:
         logs = pod("logs", container).splitlines()
         for what in ("stored", "checked"):
@@ -181,7 +212,7 @@ def main(profile):
     parser.add_argument("test", choices=["express", "workerd"])
     parser.add_argument("repo", type=Path)
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("modes", nargs="+", choices=["launcher", "direct", "sql", "release", "pager", "engine", "collect", "git"])
+    parser.add_argument("modes", nargs="+", choices=["launcher", "direct", "sql", "release", "pager", "engine", "collect", "mmap16", "git"])
     parser.add_argument("--node-image", default="docker.io/library/node:22-bookworm-slim")
     parser.add_argument("--git-image", default="localhost/grove-perf-git")
     parser.add_argument("--profile", action="store_true")
@@ -194,7 +225,7 @@ def main(profile):
     store = root / "packages/store/src"
     env = [
         "GROVE_LISTEN=0.0.0.0", "GROVE_PUBLIC_URL=http://127.0.0.1:39781",
-        "MALLOC_ARENA_MAX=2", "MALLOC_MMAP_THRESHOLD_=65536", "RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024",
+        "MALLOC_ARENA_MAX=2", "RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024",
         "GROVE_TEST_HOOKS=1", "GROVE_TEST_MAX_PUSH_BYTES=134217728", "GROVE_TEST_MAX_OBJECTS=250000",
         "GROVE_TEST_MAX_INFLATED_BYTES=8589934592",
     ]
@@ -202,14 +233,15 @@ def main(profile):
         if mode == "git":
             server = ["-p", "127.0.0.1:39781:8080", args.git_image]
         else:
-            current = mode in ("engine", "collect")
+            current = mode in ("engine", "collect", "mmap16")
             mount = ["-v", f"{store}:/w/packages/store/src:ro"] if current or mode in ("sql", "release", "pager") else []
             start = (root if current else args.baseline) / "packages/rivet/src/start.ts"
             if args.profile:
                 profile_source(start, profile)
             if args.profile or current:
                 mount += ["-v", f"{profile if args.profile else start}:/w/packages/rivet/src/start.ts:ro"]
-            flags = env.copy()
+            threshold = 16384 if mode == "mmap16" else 65536
+            flags = [*env, f"MALLOC_MMAP_THRESHOLD_={threshold}"]
             if mode == "release":
                 flags.append("RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS=5000")
             if mode == "pager":

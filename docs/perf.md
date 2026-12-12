@@ -78,11 +78,73 @@ Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=655
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
 
+## Where the anonymous pages sit after a push (2026-12-12)
+
+Keep the 64 KiB glibc threshold. At 16 KiB the median push peak was
+9.15 MiB lower, but the push took 162 ms longer. A similar peak difference
+appeared in the collection runs even though the collection request came
+*after* the push. Three runs per mode give little confidence in that saving.
+At twelve seconds the two threshold settings differed by only 2.70 MiB of
+container memory at the median, well within the spread of the controls.
+
+Requesting collection made the V8 heap readings more consistent. One control
+already reached 36.64 MiB of used heap on its own and had the lowest Node
+anonymous reading of all nine trials. The other controls were still above
+75 MiB of used heap. The median CPU cost across the observation window was
+346 ms higher with a request. Leave scheduling to V8.
+
+Three rounds on the same four-CPU Linux arm64 host, rotating the order so
+each mode ran first, second and third once. All used the embedded engine
+from `12dee74` and enabled `--expose-gc`. Only `collect` requested a major
+collection, after the first readings. Only `mmap16` changed glibc's
+`MALLOC_MMAP_THRESHOLD_`, from 65536 to 16384 bytes. Each fresh container
+received a workerd push and served one clone. Every clone passed the tip
+check and `git fsck --full --strict`.
+
+| Workerd, median (range) | Control | Requested GC | 16 KiB threshold |
+| --- | ---: | ---: | ---: |
+| V8 heap used, MiB | 75.69 (36.64–75.83) | 36.77 (36.76–36.77) | 73.31 (36.68–73.91) |
+| V8 physical heap, MiB | 85.63 (43.16–86.20) | 44.00 (43.24–44.50) | 83.33 (43.44–83.61) |
+| Node external, MiB | 37.81 (4.04–38.53) | 5.55 (5.53–5.56) | 37.83 (4.04–37.99) |
+| Of which ArrayBuffers, MiB | 28.15 (0.11–28.82) | 1.52 (1.52–1.53) | 28.17 (0.11–28.34) |
+| SQLite pager, MiB | 86.51 (86.51–86.51) | 86.51 (86.51–86.51) | 86.51 (86.51–86.51) |
+| Node anonymous, MiB | 263.77 (205.54–270.85) | 226.00 (221.21–227.12) | 261.19 (258.16–263.48) |
+| Container anonymous, MiB | 366.91 (307.25–371.63) | 326.55 (324.80–331.11) | 364.21 (363.64–365.65) |
+| Linux [heap], MiB | 88.62 (80.64–101.07) | 97.72 (73.82–105.66) | 89.71 (86.13–109.80) |
+| Unnamed mappings, MiB | 160.71 (114.94–188.23) | 127.41 (118.36–145.42) | 171.79 (149.41–175.10) |
+| Linux smaps rollup, MiB | 263.77 (205.54–270.85) | 226.00 (221.21–227.12) | 263.21 (261.19–263.48) |
+| CPU during observation, ms | 768 (679–1,093) | 1,114 (1,110–1,180) | 666 (648–1,106) |
+| Push, ms | 12,050 (11,809–12,129) | 12,050 (11,967–12,085) | 12,212 (12,124–12,409) |
+| Push peak, MiB | 443.79 (438.46–453.90) | 432.35 (428.94–439.05) | 434.64 (429.27–437.81) |
+| Clone peak, MiB | 377.55 (361.70–381.59) | 376.46 (376.09–380.63) | 367.62 (359.41–375.40) |
+| Clone, ms | 6,638 (6,552–6,656) | 6,609 (6,605–6,675) | 6,600 (6,594–6,621) |
+| Clone CPU, ms | 2,481 (2,396–2,507) | 2,510 (2,447–2,554) | 2,614 (2,508–2,640) |
+
+The [nine runs](node-mappings-2026-12-12.json) give the readings at 0, 4,
+8 and 12 seconds after the ref check. The table uses 12 seconds except for
+peaks and timings. Observation CPU covers the whole container across those
+four samples, including the metrics probes. The probes allocate memory.
+
+Linux `[heap]` names the process's traditional heap mapping. V8 and native
+allocators can both use unnamed mappings. The two rows group anonymous pages
+by address range and overlap the application counters. The rollup includes
+other named mappings and private pages in file mappings. Linux reads
+`smaps_rollup` and `RssAnon` separately. They can differ around a collection.
+
+Use the [container setup](#reproduce-the-comparison) with `12dee74` as the
+baseline and the [runner](../scripts/perf/push-clone.py) from this change.
+
+```sh
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" engine collect mmap16 collect mmap16 engine mmap16 engine collect
+```
+
 ## How much Node can release after a push (2026-12-12)
 
-A single major V8 collection lowered median Node anonymous memory by 29.28 MiB
-and container anonymous memory by 29.73 MiB at twelve seconds. The container
-still held 325.31 MiB. The next clone peaked 2.17 MiB higher and took 33 ms
+Twelve seconds after the push, the runs with a requested major collection had
+29.28 MiB less Node anonymous memory and 29.73 MiB less container anonymous
+memory at the median. That includes V8's later work. Its heap continued to
+shrink between eight and twelve seconds, so this is a point in time. The
+container still held 325.31 MiB. The next clone peaked 2.17 MiB higher and took 33 ms
 longer, with overlapping ranges. This experiment diagnoses reclaimable memory.
 It gives no reason to force collection on every push.
 
