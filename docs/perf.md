@@ -78,6 +78,86 @@ Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=655
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
 
+## Waiting for index batches during a push (2026-12-12)
+
+The reader hands each resolved object to the writer. Previously Node made
+a Promise for every entry and waited for it, even when the writer only
+added a row to an array. The writer now returns a Promise only when it
+flushes the batch. The reader waits for that write before handing over
+the next entry. Blobs also skip a lookup used only to offer non-blob
+bodies to the connectivity check.
+
+On macOS arm64 with Node 24.22.0, feeding the same Git pack of Grove's
+12,946 objects to `Repository.receive` created 45,928 Promises before
+and 20,036 after, two fewer per object. Both runs of each version gave
+the same count. This counts Promise initializations. It does not measure live bytes. A Node
+`async_hooks` hook counted `PROMISE` initializations during the call
+against in-memory SQLite. After each call, Git indexed the exported
+pack and ran strict fsck. We ran the Linux timings without this hook.
+
+On the four-CPU Linux host, the median workerd push took 94 ms less
+and the median peak fell by 0.56 MiB. Both ranges overlap. The new
+path finished sooner in two of three rounds and used more server CPU
+at the median. These runs show no reliable gain in speed or peak memory.
+
+| Workerd, median (range) | Before | Batch waits | Batch waits, 8 MiB |
+| --- | ---: | ---: | ---: |
+| Push, ms | 11,942 (11,756–12,082) | 11,848 (11,704–12,116) | 11,822 (11,738–12,001) |
+| Store, ms | 10,127 (9,886–10,274) | 9,978 (9,859–10,281) | 9,979 (9,864–10,077) |
+| Server push CPU, ms | 17,108 (16,950–17,403) | 17,285 (17,280–17,689) | 17,334 (17,311–17,383) |
+| Push peak, MiB | 435.56 (435.48–437.79) | 435.0 (429.75–442.99) | 421.54 (418.84–434.55) |
+| Entry rereads | 6,718 | 6,718 | 7,646 |
+| First clone, ms | 6,452 (6,448–6,488) | 6,451 (6,440–6,505) | 6,465 (6,438–6,510) |
+| Clone peak, MiB | 415.8 (402.39–416.16) | 408.53 (388.04–420.08) | 411.71 (408.9–415.9) |
+
+Keep the 16 MiB delta-base cache. The 8 MiB trial required 7,646 entry
+rereads per push, up from 6,718. A separate local check with a 12 MiB
+inflated-byte budget showed why that matters. Git packed two versions
+of a 5 MiB file differing by one byte. The 16 MiB cache charged
+10,486,359 bytes and accepted the pack. The 8 MiB cache had to rebuild
+the base and refused the same pack. Raising the test budget to 24 MiB
+let it finish with two rereads and a charge of 20,977,656 bytes.
+The 12 MiB budget isolates this effect and is well below the default.
+
+### Repeat the batch comparison
+
+[Measurements and source digests](ingest-2026-12-12.json) cover three
+rounds on four Linux arm64 CPUs. Each setting occupied each position
+once. Each trial used a fresh 3 GiB container. Peak is the server
+container's anonymous memory sampled at 25 ms intervals and at the
+endpoints. Short spikes can fall between samples. The Git client ran
+on the same host. Each clone matched the pushed tip and passed
+`git fsck --full --strict` outside the timers.
+
+Use the [paired Git setup](#reproduce-the-comparison) with a release
+addon and a frozen install at `e9b2db8` in `$BASELINE`. For each trial
+run the following from the source tree for that setting.
+
+```sh
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" engine
+```
+
+All settings include the GC and ref fixes. For `before`, use
+`packages/store/src/receive.ts` and `packages/store/src/format/ingest.ts`
+from `e9b2db8`. For `batch`, use the new reader and writer. For `batch8`,
+also change `BASE_BYTES` in `packages/store/src/limits.ts` from 16 to
+8 MiB. The JSON's `order` labels the raw rows in sequence. Hash each
+row as Python's default `json.dumps(row)` followed by a newline,
+feeding all rows in order to one SHA-256 digest.
+
+For the local count, use the normal debug addon. Make two directories
+named `before` and `after` beside the script stored in `local.script`.
+Give each its store package, tests and installed dependencies, with
+the two source versions above. Save the full revision of `e9b2db8`
+in `tip` and run `git pack-objects --revs --stdout --delta-base-offset --threads=1 <tip >input.pack`
+from Grove. Put both files beside the script. Run it with
+`node --import tsx promises.mjs before` and again with `after`.
+
+For the cache check, copy `after` to `smaller` with the 8 MiB change
+above. Run the JSON's `cacheProbe.script` beside those directories with
+the same loader. Git 2.50.1 produced the local fixtures. Git can choose
+different deltas on another build.
+
 ## Hashing whole objects during inflation (2026-12-12)
 
 Grove now hashes each incoming whole object as it inflates, including

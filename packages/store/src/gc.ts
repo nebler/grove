@@ -324,6 +324,8 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
 
   for (const page of live) await d.transaction((tx) => publish(tx, ids(page), []));
 
+  for (const batch of deleteBatches(plan.deadEntries)) await d.transaction((tx) => deleteEntries(tx, batch));
+
   for (const batch of deleteBatches(deadRows(plan))) {
     const oids = batch.map((r) => r.oid);
 
@@ -331,8 +333,6 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
       for (const forget of ["forgetObjects", "forgetQuarantine", "forgetParents", "forgetSpecial"] as const) await tx.sql.write(forget, oids);
     });
   }
-
-  for (const batch of deleteBatches(plan.deadEntries)) await d.transaction((tx) => deleteEntries(tx, batch));
 
   for (const pack of plan.idlePacks) await deletePack(d, pack);
 

@@ -29,7 +29,9 @@ function watchRecovery(includeRows: boolean) {
       if (!watched && pack && (includeRows || pack.state === "quarantine")) watched = { gate: this, id: pack.id };
 
       if (watched?.gate === this && includeRows) {
-        process.send?.({ gc: rows, packs: packs.map((p) => [p.state, p.rows]) });
+        const hidden = await this.page("gcQuarantineAfter", "");
+
+        process.send?.({ gc: rows, packs: packs.map((p) => [p.state, p.rows]), hidden: hidden.length });
       } else if (watched?.gate === this) {
         const chunks = await this.page("chunkSeqsOfPack", watched.id);
 

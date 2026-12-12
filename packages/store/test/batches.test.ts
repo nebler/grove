@@ -127,6 +127,37 @@ async function withBig(sql: Sql = memorySql()) {
 }
 
 describe("multi-batch steps resume after a failure between any two batches", () => {
+  it("a failed pack deletion leaves an unchecked commit quarantined until gc retries", async () => {
+    const git = new Git();
+
+    try {
+      const main = git.commit("empty");
+
+      git.write("missing", "omitted from pack");
+
+      const tip = git.commit("unchecked");
+      const blob = git.run("rev-parse", "HEAD:missing");
+      const ids = [main, git.run("rev-parse", "HEAD~1^{tree}"), tip, git.run("rev-parse", "HEAD^{tree}")];
+      const pack = git.bytes(Buffer.from(ids.join("\n") + "\n"), "pack-objects", "--stdout");
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const name = "refs/heads/try";
+
+      await repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: main }]);
+      await sql.execute("CREATE TRIGGER stop BEFORE DELETE ON located BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+      await assert.rejects(repo.gc(), /interrupted/);
+      await sql.execute("DROP TRIGGER stop");
+      assert.deepEqual(await repo.updateRefs([{ name, expect: null, to: tip }]), {
+        results: [{ name, ok: false, reason: `missing blob ${blob}` }], moved: [],
+      });
+      await repo.gc();
+      assert.deepEqual([await repo.refs(), await repo.needsGc()], [new Map([["refs/heads/main", main]]), false]);
+      git.verifyPack((await fetchInto(repo, [main])).pack, main);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("gc: deletes a dropped branch whichever of its transactions fails", async () => {
     const failed = await failAtEach(async () => {
       const { sql, arm } = killable();

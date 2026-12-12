@@ -687,8 +687,8 @@ it("a SIGKILL after making a large push's pack live rolls back both refs and wak
   const { refs, objects } = await repo().info();
 
   assert.deepEqual({ refs, objects, packs: await recoveredPacks() }, { refs: {}, objects: 0, packs: [
-    { gc: [{ due: 1 }], packs: [["quarantine", 2003]] },
-    { gc: [{ due: 0 }], packs: [] },
+    { gc: [{ due: 1 }], packs: [["quarantine", 2003]], hidden: 0 },
+    { gc: [{ due: 0 }], packs: [], hidden: 0 },
   ] });
   await git(src, "push", "-q", remote(), ...refsToPush);
   assert.deepEqual({ refs: (await repo().info()).refs, clone: await verifiedClone(remote(), "publish-clone") }, {
@@ -723,15 +723,15 @@ async function interruptedCollection(target: "deleteEntriesAt" | "packsDead", na
 
 it("a SIGKILL while gc deletes dead pack entries leaves the old index intact and wake-time gc reclaims only the discarded branch", { timeout: 120_000 }, async () => {
   assert.deepEqual(await interruptedCollection("deleteEntriesAt", "collect"), [
-    { gc: [{ due: 1 }], packs: [["live", 6]] },
-    { gc: [{ due: 0 }], packs: [["live", 3]] },
+    { gc: [{ due: 1 }], packs: [["live", 6]], hidden: 3 },
+    { gc: [{ due: 0 }], packs: [["live", 3]], hidden: 0 },
   ]);
 });
 
 it("a SIGKILL while repacking rolls back the pack swap and wake-time gc leaves one complete live pack", { timeout: 120_000 }, async () => {
   assert.deepEqual(await interruptedCollection("packsDead", "repack"), [
-    { gc: [{ due: 1 }], packs: [["live", 3], ["quarantine", 3]] },
-    { gc: [{ due: 0 }], packs: [["live", 3]] },
+    { gc: [{ due: 1 }], packs: [["live", 3], ["quarantine", 3]], hidden: 0 },
+    { gc: [{ due: 0 }], packs: [["live", 3]], hidden: 0 },
   ]);
 });
 

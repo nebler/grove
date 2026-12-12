@@ -81,19 +81,21 @@ export async function moveRefs(tx: Tx, moves: RefMove[], options: MoveOptions = 
 }
 
 export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = { make: checks }, readInThisTransaction }: MoveOptions = {}): Promise<Observed[]> {
-  const results = new Map<RefMove, Observed>();
+  const results: Observed[] = [];
   const checked = new Set<string>();
   const unpublished = new Map<string, number>();
   let orphans = false;
 
   await withCheck(check, async (graph) => {
-    for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
+    const indexed = Array.from(moves.entries());
+
+    for (const [index, m] of [...indexed.filter(([, x]) => x.to === null), ...indexed.filter(([, x]) => x.to !== null)]) {
       const known = readInThisTransaction?.get(m.name);
       const current = known === undefined ? await tx.ref(m.name) : known;
       const r = await checkMove(tx, m, current, pushed, graph, unpublished);
 
       if (!r.ok) {
-        results.set(m, { result: { name: m.name, ok: false, reason: r.reason }, current });
+        results[index] = { result: { name: m.name, ok: false, reason: r.reason }, current };
         continue;
       }
 
@@ -106,7 +108,7 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
 
       if (current !== null && current !== m.to && !r.oldReached) orphans = true;
 
-      results.set(m, { result: { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } }, current });
+      results[index] = { result: { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } }, current };
     }
   });
 
@@ -116,7 +118,7 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
 
   await settleClean(tx, orphans, livened);
 
-  return moves.map((m) => results.get(m) ?? { result: { name: m.name, ok: false, reason: "not applied" }, current: null });
+  return results;
 }
 
 export const changesOf = (results: RefResult[]): RefChange[] =>

@@ -17,7 +17,7 @@ export interface Resolved {
 
 export type Lookup = (oid: string) => Promise<Resolved | null>;
 
-export type Sink = (o: NewEntry, data: Buffer | undefined) => Promise<void>;
+export type Sink = (o: NewEntry, data: Buffer | undefined) => Promise<void> | undefined;
 
 export interface PackStore {
   append(bytes: Uint8Array): Promise<void>;
@@ -95,7 +95,9 @@ export function rustIngestPack(binding: Pick<Addon, "PackStream">): IngestPack {
         for (const o of batch.objects) {
           const entry = { oid: o.id, type: o.kind, size: o.size, at: o.at, len: o.len, baseAt: "baseAt" in o ? o.baseAt : null, base: "baseId" in o ? o.baseId : null };
 
-          await sink(entry, o.data ? asBuffer(o.data) : undefined);
+          const pending = sink(entry, o.data ? asBuffer(o.data) : undefined);
+
+          if (pending) await pending;
         }
       };
 

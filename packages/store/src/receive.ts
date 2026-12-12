@@ -49,13 +49,13 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
   };
 
   try {
-    const read = await ingestPack(body, writer, (oid) => d.publishedObject(oid), async (o, data) => {
-      if (!pushed.has(o.oid) && o.type !== "blob" && data !== undefined && graph.offer(o.oid, o.type, data)) d.meter.charge("bytes", data.length);
+    const read = await ingestPack(body, writer, (oid) => d.publishedObject(oid), (o, data) => {
+      if (o.type !== "blob" && data !== undefined && !pushed.has(o.oid) && graph.offer(o.oid, o.type, data)) d.meter.charge("bytes", data.length);
 
       pushed.add(o.oid, o.type, undefined);
       batch.push(o);
 
-      if (batch.length >= (writer.id === undefined ? LOCATED_INSERT_ROWS : LOCATED_TRANSACTION_ROWS)) await flush();
+      return batch.length >= (writer.id === undefined ? LOCATED_INSERT_ROWS : LOCATED_TRANSACTION_ROWS) ? flush() : undefined;
     }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
 
     const last = batch;

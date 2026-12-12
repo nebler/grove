@@ -102,7 +102,9 @@ whole commit whose parent is that refused one: refused too".
 **2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
 none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). A push naming the same destination twice fails as a batch, as in Git 2.53. Its unpacked pack
 becomes dead in the ref transaction (`request-differences.test.ts`, `batches.test.ts`). For other
-pushes and for `updateRefs`, moves succeed or fail individually, with deletions first. `createBranch`, `moveBranch` and `deleteBranch`
+pushes and for `updateRefs`, moves succeed or fail individually, with deletions first.
+Each input position gets its own result, even if a caller reuses the same move object.
+`createBranch`, `moveBranch` and `deleteBranch`
 are one move each, as `updateRefs` makes it, and tell a conflict from another refusal by the tip
 that move's own transaction read (`observedMoves`), never by reading the refs again after it, when
 another call may have moved the branch. *Tests:* "creates, moves and deletes branches by
@@ -154,8 +156,11 @@ transaction that checks it and moves its refs, so a crash or a failure there lea
 push ("a small push whose one transaction fails at any of its statements …", `batches.test.ts`). gc first stores whole, as loose objects, the live
 objects whose delta chain reaches an entry it will delete, and only then deletes anything, so a crash
 at any step leaves every live object readable; it puts all dead objects back into quarantine before
-deleting any. A crash during deletion then leaves no published object whose dependencies GC has
-removed. If the plan contains deletions, GC sets `gcNeeded` before deleting those rows. It deletes
+deleting any. GC removes all dead pack index entries before it deletes loose copies
+and their quarantine markers together. If it stops between those steps, the next GC
+finds any orphaned markers through `gcOrphansAfter`. A crash during deletion then
+leaves no published object whose dependencies GC has removed. If the plan contains
+deletions, GC sets `gcNeeded` before deleting those rows. It deletes
 a pack (one in quarantine, a dead one, or a live one with no index row left) first by putting it in
 quarantine, in a transaction of its own, so from then on nothing reads it and `needsGc` reports it;
 then its index rows, 10,000 a transaction (`LOCATED_TRANSACTION_ROWS`, the bound a push writes
@@ -220,8 +225,8 @@ be cancelled before its first read, while the pack already holds a lock share.
 
 `Repository.gc` accepts a wait and defaults to 15 s. Under a process budget the same wait bounds
 the lock, and the admission wait is also capped by the budget's GC wait. With both defaults the
-full wait is at most 30 s, half the host's 60 s
-action timeout, and the brief one at most 2 s. Rivet starts with a 1 s wait to limit how long readers queue behind an
+full wait is at most 30 s and the brief one at most 2 s. The repository and workspace
+actors have a separate 10 minute action timeout. Rivet starts with a 1 s wait to limit how long readers queue behind an
 attempt that cannot get the lock promptly. On timeout, gc leaves the queue and returns "deferred"
 without writing to the database. After 60 deferrals since the last successful gc, Rivet asks for
 the full 15 s wait. The count lives in durable actor state and survives sleep. A collection error
@@ -803,7 +808,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    a transaction under a `packs` row in quarantine, the row made with the first transaction; a read
    back is answered from the bytes not yet written or from the stored chunks. One `located` row an
    object, as objects resolve: the first 2,000 in a transaction (`LOCATED_INSERT_ROWS`) and, once the
-   pack's row is written, 10,000 a transaction (`LOCATED_TRANSACTION_ROWS`). The pack's end is one transaction: its last
+   pack's row is written, 10,000 a transaction (`LOCATED_TRANSACTION_ROWS`). The reader hands
+   each entry to the writer synchronously and waits whenever the writer flushes a batch
+   before handing it another entry. The pack's end is one transaction: its last
    chunks (32 at most), its length and its last index rows. A push under 8 MiB and 2,000 objects has
    written nothing by then, and the bytes it holds are within what a push is admitted for
    (`PUSH_HELD_BYTES`), so its pack's end, the row included, is the start of the transaction that
@@ -1139,7 +1146,8 @@ pack and its chunks, the next check reports no work, and Git can push the same t
 Three more tests stop the process after a SQLite write and before its transaction commits.
 A push of 2,003 objects dies after marking its pack live. Both refs roll back and wake-time
 gc removes the quarantined pack before a retry. Killing gc during an index deletion leaves
-all six rows in the source pack. Killing a repack after it marks the source dead leaves
+all six rows in the source pack and all three discarded objects in quarantine. The engine
+probe checks both counts before cleanup. Killing a repack after it marks the source dead leaves
 three rows in the live source and three in a quarantined replacement. In both cases the next
 collection leaves one live pack with three rows. Git clones the surviving branch and checks
 it with `fsck --full --strict`. These tests cover the named statements, not every crash point.

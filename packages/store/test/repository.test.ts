@@ -298,6 +298,20 @@ describe("Repository: clear", () => {
 });
 
 describe("Repository: refs", () => {
+  it("a repeated move object reports the creation and the stale retry in input order", async () => {
+    const repo = await newRepo();
+    const { commit } = await repo.commit({ expect: "any", changes: { f: "1" }, message: "one" });
+    const name = "refs/heads/try";
+    const move = { name, expect: null, to: commit };
+    const change = { name, from: null, to: commit };
+
+    assert.deepEqual(await repo.updateRefs([move, move]), {
+      results: [{ name, ok: true, change }, { name, ok: false, reason: "stale info (ref moved)" }],
+      moved: [change],
+    });
+    assert.equal(await repo.resolve("try"), commit);
+  });
+
   it("creates, moves and deletes branches by compare-and-set, all or each", async () => {
     const repo = await newRepo();
     const { commit: a } = await repo.commit({ expect: "any", changes: { f: "1" }, message: "1" });
