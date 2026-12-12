@@ -707,7 +707,10 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   retained anon for this workload, and SlateDB pauses writes while unflushed bytes exceed it. `GROVE_ENGINE_DEFAULTS=1` leaves RivetKit's default
   (`scripts/dev.sh` passes it on to the server, and `bench-server.sh` to `dev.sh` on the server).
 - On Linux with at most four CPUs available to Node, the embedded engine uses two jemalloc
-  arenas. Fewer arenas leave fewer separate pools of free memory after a push. A 500 ms
+  arenas. Grove uses `os.availableParallelism()`. With the CPU set fixed at 0–11 on
+  Docker Desktop (Linux arm64, cgroup v2), Node 22.24.0 and 24.22.3 both reported 12
+  without a quota and 2, 4 and 5 with `--cpus=2`, `--cpus=4` and `--cpus=5` respectively.
+  Fewer arenas leave fewer separate pools of free memory after a push. A 500 ms
   dirty-page decay and zero muzzy-page decay let jemalloc return unused pages sooner.
   Decay controls reclamation over time and gives no deadline or upper bound on memory.
   The [engine measurements](perf.md#embedded-engine-memory-after-a-push-2026-12-12)

@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 from statistics import median
 
@@ -28,6 +29,22 @@ def verified_rows(group):
     return rows
 
 
+def check_order(rounds, modes):
+    orders = [tuple(batch) for batch in rounds]
+    if len(modes) == 2:
+        if any(current != previous[::-1] for previous, current in zip(orders, orders[1:])):
+            raise ValueError("the two settings must reverse order each round")
+        return
+
+    repeats = ROUNDS // len(modes)
+    for position in zip(*orders):
+        if Counter(position) != dict.fromkeys(modes, repeats):
+            raise ValueError("unbalanced setting positions")
+    neighbors = Counter(pair for order in orders for pair in zip(order, order[1:]))
+    if any(neighbors[a, b] != repeats for a in modes for b in modes if a != b):
+        raise ValueError("unbalanced adjacent settings")
+
+
 def batches(group):
     rows = verified_rows(group)
     modes = group["modes"]
@@ -44,6 +61,7 @@ def batches(group):
         if any(len(row["clients"]) != 10 for row in batch):
             raise ValueError(f"missing client at row {i}")
         result.append({row["mode"]: server_readings(row) for row in batch})
+    check_order(result, modes)
     return result
 
 
@@ -95,10 +113,17 @@ def table(group):
         baseline, *alternatives = [[measure(b[mode]) for b in rounds] for mode in modes]
         print(f"| {label} | {median(baseline):.1f} | " + " | ".join(changes(v, baseline) for v in alternatives) + " |")
 
-    for mode in modes[1:]:
+    print()
+    print("| Setting | Longest batch, ms | Slower rounds | Largest paired change, ms |")
+    print("| --- | ---: | ---: | ---: |")
+    for mode in modes:
+        longest = max(b[mode]["ten"] for b in rounds)
+        if mode == "default":
+            print(f"| Default | {longest} | — | — |")
+            continue
         differences = [b[mode]["ten"] - b["default"]["ten"] for b in rounds]
         slower = sum(change > 0 for change in differences)
-        print(f"{mode.title()} arenas ran slower in {slower} of {ROUNDS} rounds. Largest paired change {max(differences):+d} ms.")
+        print(f"| {mode.title()} arenas | {longest} | {slower} of {ROUNDS} | {max(differences):+d} |")
 
 
 if __name__ == "__main__":

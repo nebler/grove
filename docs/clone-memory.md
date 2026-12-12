@@ -7,15 +7,17 @@ on each host. Most of the difference was present before cloning.
 
 - **Eight server CPUs on Docker Desktop.** `GROVE_LOW_MEMORY=engine`
   saved 120.9 MiB at the paired median. The server used 125.5 ms more
-  CPU per batch and nine batches took longer.
+  CPU per batch and nine batches took longer. The largest slowdown
+  within a round was 1,288 ms. The longest batch took 2,977 ms with
+  the opt-in and 2,208 ms with defaults.
 - **Four shared CPUs on Linux.** The automatic setting saved 38.4 MiB at
   the paired median. Memory rose 16.9 MiB more above the lower starting
   point. Four batches took longer.
 
 The batch time intervals include both faster and slower runs. Twelve
 starts per setting give little information about rare stalls. These
-figures describe warm express clones on two hosts. We did not test five
-CPUs or determine an optimal cutoff.
+figures describe warm express clones on two hosts. We did not benchmark
+clones on five CPUs or determine an optimal cutoff.
 
 ## Reading the results
 
@@ -26,7 +28,7 @@ the warm-up checks finished. Across both experiments, all 1,320 clones
 matched the pushed tip and passed `git fsck --full --strict` outside
 the timers. Each server had a 3 GiB memory limit and a 32 MiB block cache.
 
-The first numeric column gives the median with jemalloc defaults.
+In each table of medians, the first numeric column gives the median with jemalloc defaults.
 Each other column gives the **median paired change** for that arena count.
 We subtracted the default in the same round before taking the median.
 Negative values mean fewer MiB or milliseconds. All tuned settings use 500 ms dirty decay and zero muzzy decay.
@@ -37,6 +39,11 @@ the rounds are independent and the differences continuous. Shared host
 load can affect adjacent rounds. We made several comparisons, so the
 coverage applies to a single interval. Each batch contributes one
 observation. Its slowest client is also its nearest-rank p95.
+
+The timing table shows the longest batch for each setting. Those
+batches can fall in different rounds. The largest paired change compares
+each batch with the default in the same round and takes the largest
+of those twelve differences.
 
 Memory is server cgroup anonymous memory. Peak above start subtracts
 each server's pre-clone sample from its sampled peak. Sampling can miss
@@ -73,7 +80,10 @@ gap was 121 ms.
 | Median client, ms | 1363.8 | +84.0 [-65.5, +240.5] |
 | Slowest client, ms | 1479.0 | +58.0 [-56.0, +150.0] |
 
-Two arenas ran slower in 9 of 12 rounds. Largest paired change +1288 ms.
+| Setting | Longest batch, ms | Slower rounds | Largest paired change, ms |
+| --- | ---: | ---: | ---: |
+| Default | 2208 | — | — |
+| Two arenas | 2977 | 9 of 12 | +1288 |
 
 ### Four CPUs with the automatic setting
 
@@ -94,7 +104,10 @@ The longest sampling gap was 47 ms.
 | Median client, ms | 3364.0 | -38.8 [-120.0, +32.0] |
 | Slowest client, ms | 3433.0 | -29.0 [-79.0, +9.0] |
 
-Two arenas ran slower in 4 of 12 rounds. Largest paired change +34 ms.
+| Setting | Longest batch, ms | Slower rounds | Largest paired change, ms |
+| --- | ---: | ---: | ---: |
+| Default | 3676 | — | — |
+| Two arenas | 3588 | 4 of 12 | +34 |
 
 ## Direct allocator comparison
 
@@ -119,9 +132,12 @@ on the desktop. Compare settings within one experiment on one host.
 | Median client, ms | 1600.0 | -44.5 [-618.5, +121.0] | +48.5 [-924.0, +372.0] | -107.0 [-1074.5, +217.0] |
 | Slowest client, ms | 1680.5 | -93.0 [-607.0, +144.0] | +33.0 [-686.0, +374.0] | -128.5 [-1024.0, +179.0] |
 
-Two arenas ran slower in 5 of 12 rounds. Largest paired change +3989 ms.
-Four arenas ran slower in 7 of 12 rounds. Largest paired change +541 ms.
-Eight arenas ran slower in 5 of 12 rounds. Largest paired change +5321 ms.
+| Setting | Longest batch, ms | Slower rounds | Largest paired change, ms |
+| --- | ---: | ---: | ---: |
+| Default | 4264 | — | — |
+| Two arenas | 5575 | 5 of 12 | +3989 |
+| Four arenas | 2424 | 7 of 12 | +541 |
+| Eight arenas | 6907 | 5 of 12 | +5321 |
 
 The server used Linux CPUs 0–7 in a twelve-CPU arm64 VM on an M4 Pro.
 A separate client container used CPUs 8–11 and shared the server's
@@ -147,7 +163,10 @@ within rounds.
 | Median client, ms | 5278.2 | +17.8 [-67.5, +57.5] |
 | Slowest client, ms | 5369.0 | +23.0 [-107.0, +56.0] |
 
-Two arenas ran slower in 9 of 12 rounds. Largest paired change +103 ms.
+| Setting | Longest batch, ms | Slower rounds | Largest paired change, ms |
+| --- | ---: | ---: | ---: |
+| Default | 5488 | — | — |
+| Two arenas | 5474 | 9 of 12 | +103 |
 
 A four-CPU arm64 Linux VM ran Grove `fd50ad3` on CPUs 0–1 with Node
 22.23.5. Git 2.53.0 and the external sampler shared CPUs 2–3. The
@@ -186,8 +205,13 @@ It checks SHA-256 digests of the rows and runners for the
 [startup policy](engine-choice-2026-12-12.json),
 [direct comparison](clone-memory-2026-12-12.json) and
 [seven startup checks](engine-startup-2026-12-12.json). It verifies
-the startup readings, rejects incomplete rounds and prints all four
-tables of paired differences. The desktop probes store anonymous
+the startup readings and rejects incomplete rounds. For two settings
+it checks that each round reverses the order. For four it checks that
+each position and each ordered pair of neighbors occur equally often.
+It prints paired differences and worst batch times for all four runs.
+Run `python3 -B -m unittest discover -s scripts/perf` to test the order checks.
+
+The desktop probes store anonymous
 memory and peak in nested samples. The external Linux sampler
 writes the same measures at the top level.
 
