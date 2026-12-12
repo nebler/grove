@@ -784,8 +784,10 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    as well as what they inflate to; past it the push is refused as over the limit.
 2. `receive` (`receive.ts`) feeds the core's `pack::Stream` (`format/ingest.ts`, through the Rust
    addon) each piece as it comes, 1 MiB at most a call. The stream parses each entry's header,
-   inflates its stream, hashes a whole object as it inflates, and resolves a delta at once when its
-   base is in its cache of resolved objects (16 MiB, below). A base the cache let go is built again
+   then hashes each whole object as it inflates. For a body it keeps, each step hashes only the
+   bytes just appended. For a blob too large to cache, it hashes from a 32 KiB scratch buffer.
+   A delta inflates to instructions. The stream hashes the result after applying them, immediately
+   if the base is in its cache of resolved objects (16 MiB, below). A base the cache let go is built again
    from the bytes already fed: the stream asks for them back (`read`) and checks them against the
    CRC it kept of the entry. A ref-delta, and a delta whose base is one, waits for the end of the
    pack, where the stream finds its base in the pack or asks for it outside (a thin pack's), in pack

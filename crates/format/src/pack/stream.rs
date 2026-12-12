@@ -685,10 +685,11 @@ impl Open {
             },
         };
         let sink = match stored {
-            Stored::Whole(ObjectType::Blob) if !self.cache.keeps(size) => {
-                Sink::Hash(object_digest(ObjectType::Blob, size))
-            }
-            Stored::Whole(_) | Stored::Delta { .. } => Sink::Keep(Vec::new()),
+            Stored::Whole(kind) => Sink::Whole(
+                object_digest(kind, size),
+                (kind != ObjectType::Blob || self.cache.keeps(size)).then(Vec::new),
+            ),
+            Stored::Delta { .. } => Sink::Keep(Vec::new()),
         };
         let index = u32::try_from(self.entries.len())
             .map_err(|_| ReadError::Invariant("more entries than the count"))?;
@@ -790,15 +791,14 @@ impl Open {
         let e = self.entry(index)?;
 
         match (e.stored, sink) {
-            (Stored::Whole(kind), sink) => {
-                let (id, data) = match sink {
-                    Sink::Keep(data) => (hash(kind, &data), Some(data)),
-                    Sink::Hash(sha) => (ObjectId(sha.finalize().into()), None),
-                };
-
+            (Stored::Whole(kind), Sink::Whole(sha, data)) => {
+                let id = ObjectId(sha.finalize().into());
                 self.resolved(index, kind, id, data, out)?;
 
                 Ok(None)
+            }
+            (Stored::Whole(_), Sink::Keep(_)) => {
+                Err(ReadError::Invariant("a whole object inflated without a digest").into())
             }
             (
                 Stored::Delta {
@@ -832,7 +832,7 @@ impl Open {
 
                 Ok(None)
             }
-            (Stored::Delta { .. }, Sink::Hash(_)) => {
+            (Stored::Delta { .. }, Sink::Whole(..)) => {
                 Err(ReadError::Invariant("a delta hashed as it inflated").into())
             }
         }
@@ -1156,4 +1156,48 @@ fn one_more<T>(len: usize) -> usize {
 
 pub(super) fn bytes_of<T>(len: usize) -> Option<usize> {
     len.checked_mul(size_of::<T>())
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "check the partial digest in a test"
+)]
+fn the_digest_of_each_retained_whole_object_includes_the_first_piece_before_the_next_arrives() {
+    for (header, expected) in [
+        (0x14, "bbb0b9b3ba608838c2d8f8a5cd5c0076249f5b5e"),
+        (0x24, "c76fb7b4bd1c68256e0e2efbe10b31e6a4882dbb"),
+        (0x34, "1a6a5d21e300ee64a4a980d2f2240e8ac8af409f"),
+        (0x44, "0f576a8e8edcd99eef26eb5e26c503b7b88c2fb2"),
+    ] {
+        let mut stream = Stream::new(Limits {
+            max_pack_bytes: 64,
+            max_object_bytes: 4,
+            max_objects: 1,
+            max_total_bytes: 4,
+            max_base_bytes: 1024,
+        });
+        stream.feed(b"PACK\0\0\0\x02\0\0\0\x01", 1024).unwrap();
+        stream
+            .feed(&[header, 0x78, 1, 1, 4, 0, 0xfb, 0xff, b'a', b'b'], 1024)
+            .unwrap();
+        stream.feed(&[0; TRAILER], 1024).unwrap();
+        let State::Open(open) = stream.state else {
+            panic!("expected an open stream")
+        };
+        let Part::Payload { inflating, .. } = open.part else {
+            panic!("expected an incomplete payload")
+        };
+        let Sink::Whole(sha, data) = inflating.sink else {
+            panic!("expected a whole object")
+        };
+
+        assert_eq!(
+            (
+                ObjectId(sha.finalize().into()).to_hex().as_str(),
+                data.as_deref()
+            ),
+            (expected, Some(b"ab".as_slice()))
+        );
+    }
 }

@@ -78,6 +78,77 @@ Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=655
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
 
+## Hashing whole objects during inflation (2026-12-12)
+
+Grove now hashes each incoming whole object as it inflates, including
+objects retained as delta bases. The full push results are inconclusive.
+Three pushes finished sooner and two later. The median rose by 137 ms
+and the median peak rose by 3.47 MiB. Both ranges overlap.
+
+| Workerd, median (range) | Before | Incremental hashing and scratch change |
+| --- | ---: | ---: |
+| Whole push, ms | 12,089 (12,047–12,864) | 12,226 (11,972–12,350) |
+| Storing the pack, ms | 10,169 (10,063–10,900) | 10,314 (10,070–10,436) |
+| Push CPU, ms | 17,510 (17,384–18,720) | 17,651 (16,999–18,066) |
+| Push peak, MiB | 430.93 (428.74–440.30) | 434.40 (425.27–452.36) |
+| Clone peak, MiB | 409.90 (384.46–416.70) | 414.70 (385.84–420.67) |
+| Clone, ms | 6,666 (6,568–6,730) | 6,653 (6,579–6,871) |
+| Clone CPU, ms | 2,577 (2,425–2,698) | 2,618 (2,303–2,642) |
+
+The old reader initialized 32 KiB of scratch space on every call to the
+inflater, even when the inflater wrote directly into a vector. It then
+hashed each retained whole object in a second pass. Now it hashes only the
+newly appended bytes after each inflate step. Only blobs that bypass the
+cache need scratch space.
+
+For the isolated runs we gave all three builds one Git-generated workerd pack.
+We ran each build six times, once in each possible order of the three
+builds, with a fresh process for every sample. The Rust and Node drivers each read the pack
+from memory in 64 KiB pieces. Every run resolved 132,563 objects and made
+6,718 rereads.
+
+| Pack replay, median (range) | Before | Skip unused scratch | Also hash during inflation |
+| --- | ---: | ---: | ---: |
+| Rust core, ms | 3,609.50 (3,575–3,632) | 3,529.50 (3,506–3,568) | 3,519.00 (3,497–3,551) |
+| Addon wall, ms | 4,047.50 (4,035–4,132) | 3,959.00 (3,924–3,971) | 4,013.00 (4,000–4,077) |
+| Addon CPU, ms | 4,090.00 (4,082–4,176) | 4,005.50 (3,972–4,015) | 4,059.00 (4,047–4,122) |
+
+The final Rust build finished sooner than the baseline in all six
+rounds, by 74 to 111 ms. In Node the scratch change alone saved 84.5 ms
+of median CPU time. The final build saved 31 ms against the baseline.
+The drivers differ in how they handle the results, so subtracting their
+times would give only a rough estimate of the cost of crossing into JS.
+
+A separate baseline run counted 141,454 calls with a vector and none
+using scratch. The old code asked for 4.32 GiB of zeroing in total,
+32 KiB at a time. That figure describes cumulative work. It says
+nothing about peak memory. The [raw data](inflate-2026-12-12.json) include both
+drivers and the earlier scratch-only experiment under `scratchOnly`.
+Its 11,801 ms median push belongs to that prototype.
+
+For the full runs we alternated five pairs on one four-CPU Linux arm64
+host, client and server together. Each push used a fresh container.
+We checked the tip and cloned immediately, then confirmed the clone's
+HEAD and ran `git fsck --full --strict` outside the timers. Peaks are
+container anonymous memory sampled every 25 ms.
+
+To repeat, use the [container setup](#reproduce-the-comparison) to build
+two copies with release addons, one at `12dee74` and one with this change.
+Run the following once for each copy per pair, reversing the order on
+alternate pairs. The `direct` mode uses each copy's own store and addon.
+
+```sh
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$COPY" direct
+```
+
+For the isolated runs we made `workerd.pack` with
+`echo main | git -C "$WORKERD_REPO" pack-objects --revs --stdout -q --delta-base-offset`
+and checked it with `git index-pack --strict workerd.pack`. The data record
+its SHA-256, the prototype diff and the run order. To verify the row
+hashes, serialize each row in field order using Python's
+`json.dumps(row)` for push runs or `json.dumps(row, separators=(",", ":"))`
+for isolated runs. Include a newline after each row.
+
 ## Why pack chunks still flush separately (2026-12-12)
 
 Writing pending whole chunks with each batch of index rows increased
@@ -103,7 +174,10 @@ index pages. Multiplying the average cost by six overstates what we saved.
 
 Five alternating pairs on the same four-CPU Linux arm64 host. Both modes
 used the tuned engine, a fresh container per push and the default pager.
-The first clone followed the tip check without a twelve-second wait.
+The first clone followed the tip check immediately. Compare its peak only
+within this table. The storage traces below wait twelve seconds before cloning.
+Clone CPU fell by 91 ms at the median, but the ranges overlap too much to
+conclude that combined writes save clone CPU.
 Every clone passed the tip check and `git fsck --full --strict`. The timing
 probe ran only in the extra trace.
 

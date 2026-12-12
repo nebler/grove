@@ -116,6 +116,39 @@ fn locates_each_entry_and_its_base_where_git_says_in_a_pack_of_whole_objects_ofs
 }
 
 #[test]
+fn a_blob_across_scratch_boundaries_matches_git_and_obeys_the_same_limit_with_or_without_caching() {
+    let git = Git::new();
+    let data: Vec<u8> = (0..65_537u32).map(|n| (n % 251) as u8).collect();
+    let id = git.run_with(&data, &["hash-object", "-w", "--stdin"]);
+    let pack = git.pack(&[&id], &[]);
+    let expected = kept_by_git(&pack, &git.objects(), pack.len() - 20);
+
+    for max_base_bytes in [0, 1 << 20] {
+        let limits = Limits {
+            max_base_bytes,
+            max_object_bytes: 65_537,
+            ..NO_LIMITS
+        };
+        let read = |limits| stream_all(&pack, &BTreeMap::new(), limits, 8 << 20, 17);
+
+        assert_eq!(kept_by_ingest(&read(limits).unwrap()), expected);
+        let short = Limits {
+            max_object_bytes: 65_536,
+            ..limits
+        };
+
+        assert_eq!(
+            read(short).err(),
+            Some(IngestError::Read(ReadError::ObjectTooLarge {
+                offset: 12,
+                size: 65_537,
+                max: 65_536,
+            }))
+        );
+    }
+}
+
+#[test]
 fn each_delta_a_pack_holds_names_its_base() {
     let git = history_with_deltas();
     let pack = git.pack(&["main", "v1"], &["--delta-base-offset"]);
