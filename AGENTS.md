@@ -57,6 +57,8 @@ JavaScript can run during a method of a kept value (a setter on `Object.prototyp
 
 ## Tests
 
+During development, `pnpm test:fast` runs everything except the workspace engine and benchmark script suites. Run those with `pnpm test:slow`. Use `pnpm check` for the full check before handing back a change.
+
 - A test's name is a sentence saying what holds. A test is short enough to read in one screen.
 - Every guarantee docs/design.md states has a test that fails if the guarantee is false.
 - A test's expected value is written out or comes from git, never computed by the code under test or by a copy of its logic.

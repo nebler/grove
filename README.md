@@ -115,7 +115,7 @@ scripts/build-addon.sh && scripts/build-addon.sh --counting && pnpm check
 cargo fmt --check && cargo clippy --all-targets && cargo test
 ```
 
-`pnpm check` runs strict TypeScript, Oxlint and the unit tests. The 32-bit build, the fuzzer and the end-to-end script are in [development.md](docs/development.md#checks).
+`pnpm check` runs strict TypeScript, Oxlint and the full test suite. For a shorter loop, `pnpm test:fast` leaves the workspace engine and benchmark script tests to `pnpm test:slow`. Run both together with `pnpm test`. The 32-bit build, the fuzzer and the end-to-end script are in [development.md](docs/development.md#checks).
 
 ## What it does not do
 

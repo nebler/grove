@@ -167,7 +167,7 @@ then its index rows, 10,000 a transaction (`LOCATED_TRANSACTION_ROWS`, the bound
 them under, below), then its chunks, then its row, so a crash between any two leaves a pack in
 quarantine with some of its rows and chunks, which the next gc deletes whole ("a pack of 25,000
 index rows is deleted in six transactions …", "a deletePack killed after its third transaction …",
-`batches.test.ts`). A repack (gc step 7) writes its pack under a `packs` row in quarantine and makes
+`batches-delete.test.ts`). A repack (gc step 7) writes its pack under a `packs` row in quarantine and makes
 it live in the transaction that marks the packs it copied dead: a crash before that leaves a pack
 in quarantine and its sources live, a crash after it leaves dead packs whose objects the live one
 holds, and the next gc deletes either whole, so every live object has a row in a live pack at every
@@ -179,11 +179,11 @@ and is destroyed. A retry starts on a new one (`namespace.ts`, `flows.ts` in gro
 `finishDeletes`: it destroys every tombstone `doomed` names, and `doomed` first makes a tombstone of
 every make whose lease lapsed. *Tests:* "a push killed between its objects and its refs"
 (`gc.test.ts`); "a streamed push whose process dies at each of its transactions leaves no ref moved and
-a pack gc deletes whole, and git's retry lands" (`batches.test.ts`); "whose body stalls/ends after 10 MiB
+a pack gc deletes whole, and git's retry lands" (`batches-retry.test.ts`); "whose body stalls/ends after 10 MiB
 of a pack is refused, its written chunks deleted, and a fresh repository finds nothing of it"
 (`streamed.test.ts`); "whichever of its transactions fails" for gc and a push, "gc of an amended,
-force-pushed history, killed at each of its transactions and run again" and "gc joining 18 packs, one
-mostly dead, killed at each of its transactions and run again" (`batches.test.ts`); random histories
+force-pushed history, killed at each of its transactions and run again" (`batches-delete.test.ts`) and
+"gc joining 18 packs, one mostly dead, killed at each of its transactions and run again" (`batches-repack.test.ts`); random histories
 with gc killed at random transactions, judged after every step against git (`random-gc.test.ts`); "gc
 killed at each of its transactions, with a refused move's objects left in a live pack, never leaves a
 stored copy that sends them" (`clean.test.ts`); "a
@@ -370,7 +370,7 @@ about 40 MiB of 4 KiB pages when each lands on a page of its own (more where a p
 Rivet's 128 MiB limit on a transaction's changed pages. This estimate covers one index.
 The engine counts all changed pages at commit. In the engine test a single 129 MiB write
 rolls back with zero rows visible, then the same rows land in transactions of 64, 64 and
-1 MiB (`engine-limits.ts`, run by `workspace-engine.test.ts`). The first 2,000 rows still go alone, in a
+1 MiB (`engine-limits.ts`, run by `workspace-engine-limits.test.ts`). The first 2,000 rows still go alone, in a
 transaction of their own, while the pack is unwritten (`LOCATED_INSERT_ROWS`): a small push's one
 transaction also writes its chunks, its `quarantine` and `parents` rows and their index pages, so
 its bound stays where it was. A pack's id is `AUTOINCREMENT`, never reused once its row is committed, because a repository keeps
@@ -1075,7 +1075,7 @@ stored twice), and it forgets the mark before its first write, so a gc stopped a
 leaves the next start asking for one; so does a push that stores an object again, which forgets the
 mark in its ref transaction. *Tests:* "gc joining 18 packs, one mostly dead, killed at each of its
 transactions …" and "gc of a push that resent a large blob, killed at each of its transactions …"
-(`batches.test.ts`). grove-rivet schedules a gc 10 minutes after a write or after a gc that left work, 1 s after a wake or a seal,
+(`batches-repack.test.ts`). grove-rivet schedules a gc 10 minutes after a write or after a gc that left work, 1 s after a wake or a seal,
 scheduling any replacement alarm before cancelling the previous one so a scheduling failure never
 leaves the actor without an alarm (`upkeep.ts`). After a push, the repo actor reports `lastPushAt`
 to the namespace actor so `list` never wakes individual repos; the push's answer does not wait for
@@ -1138,7 +1138,7 @@ depend on the order of the changes.
 
 ## After a crash
 
-Two tests in `workspace-engine.test.ts` kill the grove process with `SIGKILL` just after SQLite
+Two tests in `workspace-engine-crash-refs.test.ts` kill the grove process with `SIGKILL` just after SQLite
 writes a ref, before the enclosing transaction commits. One interrupts a new branch's first
 commit. The other interrupts a rewind between saving the old tip and moving the branch.
 On restart with the same storage, only the original branch exists and its file reads as before.
