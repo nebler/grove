@@ -3,6 +3,7 @@ import { hashObject } from "grove-store/testing";
 import { deflateSync } from "node:zlib";
 import { STATEMENTS } from "../../store/src/statements.js";
 import { groupedSql } from "../src/group.js";
+import { runningSeveral } from "./several.js";
 import { FLEET_SCHEMA, FLEET_STATISTICS } from "../src/schema.js";
 import { scopedSql } from "../src/scope.js";
 
@@ -72,7 +73,7 @@ async function migrate(shared: Sql) {
 }
 
 export function fleetNeighbour(plain: Sql): Sql {
-  const shared = groupedSql(plain);
+  const shared = groupedSql(runningSeveral(plain));
   let ready: Promise<void> | undefined;
   const migrated = () => (ready ??= migrate(shared));
 

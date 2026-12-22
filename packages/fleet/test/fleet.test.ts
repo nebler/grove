@@ -11,6 +11,7 @@ import type { MemoryOptions } from "../../store/test/sqlite.js";
 import { killable } from "../../store/test/batch-failures.js";
 import { STATEMENTS } from "../../store/src/statements.js";
 import { Fleet, scopedSql } from "../src/index.js";
+import { runningSeveral } from "./several.js";
 
 setFlagsFromString("--expose-gc");
 
@@ -24,7 +25,7 @@ const SAME_TIME = { author: { name: "a", email: "a@b.c", at: 1_700_000_000, tz: 
 
 async function fleet(opts: MemoryOptions = {}) {
   const sql = memorySql(opts);
-  const made = new Fleet(sql);
+  const made = new Fleet(runningSeveral(sql));
 
   await made.migrate();
 

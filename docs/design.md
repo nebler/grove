@@ -887,6 +887,13 @@ the tables of a repository's own database.
   answered after the shared commit; one that fails is rolled back alone. A group closes at 64 transactions, 8 MiB of parameters or
   25 ms, so a reader waits no longer than that and one commit. If the commit fails, all of them do. A handle refuses statements once
   its transaction has ended, so none lands among a neighbour's. *Tests:* `group.test.ts`.
+- **A transaction's writes go with its next read** (`togetherSql`). One store runs its commits one after another, and each statement is a
+  trip from JavaScript to SQLite's thread and back, about 0.2 ms on Rivet, so a small commit's 14 trips are now about 7. The store's own
+  writes are held and sent before the next read, or with the savepoint's end, as one text with their values written in, since Rivet takes
+  several statements only without parameters. A statement of the host's is never held. A held write that fails undoes its transaction even
+  if the error was caught. Values over 64 KiB, or that a literal cannot hold exactly, stay parameters. A database that runs one statement
+  a call is asked once and then gets one a call. If Rivet comes to keep compiled statements, measure this again: a text with values in it
+  is new each time. *Tests:* `together.test.ts`.
 - **A fork copies rows, not contents**, in one transaction: which objects are held, refs, settings, live packs. It is writable though
   its source is read-only. A source of over 20,000 unpacked objects or 32 MiB of packs is refused, as its copy might pass the 32,768
   pages Rivet takes in one transaction. *Tests:* "a fork" (`fleet.test.ts`).
