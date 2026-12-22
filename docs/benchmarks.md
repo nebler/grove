@@ -189,6 +189,58 @@ pushed and fetched, ls-remote and forks (`scripts/perf.sh` on express).
 What it does not show: a network, or a git host's own server. Plain git here is `git-http-backend`
 under lighttpd, the reference; GitHub's and Cloudflare's servers are not it.
 
+## Many pushes, against plain git and against another commit
+
+The parts above push a repository once. `bench:scale` pushes many times, so it shows a cost that
+grows with every push, and gives the same bytes to each system on one machine:
+
+```sh
+scripts/build-addon.sh --release
+pnpm --filter grove-git bench:scale                      # every kind, grove here and plain git, 3 repeats
+pnpm --filter grove-git bench:scale agent express        # some kinds
+pnpm --filter grove-git bench:scale --against 3650b84    # grove here against that commit, 5 repeats
+pnpm --filter grove-git bench:scale /path/to/repo.git    # any repository's history, in 200 pushes
+```
+
+It prints a table a kind and writes it beside a JSON file with every run and every push. "Here" is
+named by the last commit that changed grove's own source. A kind takes one to two minutes on a
+4-core server.
+`--size 4` makes four times the pushes, `--no-git` leaves plain git out, and `--round-trip 0.3` makes
+each of grove's statements wait 0.3 ms more.
+
+The kinds: `agent` (300 source files, small commits that mostly change the same 12), `bigtext` (one
+3.4 MiB text changed each push), `manyfiles` (30,000 files, one changed), `binaries` (2 MiB files that
+do not compress), `branches` (a branch a push) and `express` (expressjs/express at a pinned commit,
+its first-parent history cut into 240 even pushes; downloaded once).
+
+**How it measures.** The packs are made once with git and kept, so every system gets the same bytes.
+One client sends them over HTTP on loopback as git does (the ref advertisement, then the pack), and
+clones and fetches with git itself. grove answers through `gitHttp` on `node:sqlite`; plain git is
+`git http-backend` on a bare repository with git's own settings, its automatic gc off so that gc runs
+only when asked. It is reached the same way as grove, so a push is timed over the same requests,
+where a local remote would leave the protocol out. Each run is a new process on an empty disk
+directory. The order of the systems turns round every repeat. grove first does a small repository, so
+that the first pushes are not a measurement of V8 compiling. "Cold" is a new `Repository` on a new
+SQLite connection; the kernel's page cache stays warm.
+
+**Waiting in gc.** While gc runs, a push is sent 50 ms after the last one answered, and a read every
+50 ms whether or not the last one has answered; the longest wait of each is reported. gc runs until
+`needsGc` is false, as the host does, then again after a few more pushes: that second figure is what
+a routine gc costs a repository of that size.
+
+**Inside the noise.** `--against` calls a measurement different only if every run of one commit lies
+outside the range of the other's and, for a time or a size, the medians are over 5% apart. With 5
+runs a side, two equal commits pass the first test by chance once in 126. `--against HEAD` measures
+the machine: over all six kinds it listed 2 of 230 measurements on a 4-core server, both about 5%
+and both of one gc, so doubt a lone small change. Fewer than 4 runs a side decide nothing. A hash is timed before
+each run, and the report says how many began with the machine slower than usual.
+
+**What it does not show.** A network, a disk read cold, or Rivet's engine: on Rivet each statement is
+a round trip, so read the statement counts beside the times. Plain git's times hold the start of its
+processes, and its memory is its largest process, where grove's is its whole Node process, the
+server of the benchmark included. grove's file is synced as SQLite's `synchronous = NORMAL` does, and
+git's as its defaults do; neither is made safe against a power cut.
+
 ## Read this before quoting
 
 - **Artifacts is in beta.** The only measurement of it here (below) was made on one day, from one
