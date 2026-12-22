@@ -632,20 +632,20 @@ describe("writes", () => {
     }
   });
 
-  it("a start of a store that holds the migration's mark asks SQLite one question, and a first start runs all 21 steps with the mark's last, so a step added must move the mark", async () => {
+  it("a start of a store that holds the migration's two marks asks SQLite one question, and a first start runs all 22 steps with a mark's last, so a step added must move a mark", async () => {
     const sql = memorySql();
     const run: string[] = [];
     const start = () => new Repository(spied(sql, (q) => void run.push(q))).migrate();
 
     await start();
     assert.deepEqual({ statements: run.length, first: run[0], last: run.at(-1) }, {
-      statements: 21,
-      first: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6",
+      statements: 22,
+      first: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'whole_bases', 'exports', 'pinned', 'captured', 'quarantine_new') ORDER BY name LIMIT 7",
       last: "CREATE TRIGGER IF NOT EXISTS located_thinned AFTER DELETE ON located WHEN (SELECT state FROM packs WHERE id = old.pack) = 'live' BEGIN INSERT OR IGNORE INTO thinned (pack) VALUES (old.pack); END",
     });
     run.length = 0;
     await start();
-    assert.deepEqual(run, ["SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6"]);
+    assert.deepEqual(run, ["SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'whole_bases', 'exports', 'pinned', 'captured', 'quarantine_new') ORDER BY name LIMIT 7"]);
   });
 
   it("a start of a store that holds a table an older version left runs every step of the migration though the newest table is there", async () => {
@@ -657,7 +657,7 @@ describe("writes", () => {
     const run: string[] = [];
 
     await new Repository(spied(sql, (q) => void run.push(q))).migrate();
-    assert.deepEqual({ statements: run.length, tables: await tablesNamed(sql, ["exports", "thinned"]) }, { statements: 21, tables: ["thinned"] });
+    assert.deepEqual({ statements: run.length, tables: await tablesNamed(sql, ["exports", "thinned"]) }, { statements: 22, tables: ["thinned"] });
   });
 
   it("opens an older store and indexes its valid commits even if one published commit has an invalid parent", async () => {

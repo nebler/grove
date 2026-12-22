@@ -1,4 +1,4 @@
-import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES } from "./limits.js";
+import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES, FREE_WHOLE_BASE_BYTES, WHOLE_BASE_ROWS } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
 import type { Row, SqlValue } from "./sql.js";
 
@@ -202,13 +202,14 @@ const SCHEMA = {
     len INTEGER NOT NULL, base_at INTEGER, base BLOB, PRIMARY KEY (pack, at)) WITHOUT ROWID`,
   locatedIndex: "CREATE INDEX IF NOT EXISTS located_oid ON located (oid)",
 
+  wholeBasesTable: "CREATE TABLE IF NOT EXISTS whole_bases (oid TEXT PRIMARY KEY, size INTEGER NOT NULL, z BLOB NOT NULL)",
   objectsTypeIndex: "CREATE INDEX IF NOT EXISTS objects_type ON objects (oid, type)",
 } as const;
 
 // SAFETY: Object.keys of a literal object lists exactly its keys.
 export const SCHEMA_STATEMENTS = Object.keys(SCHEMA) as (keyof typeof SCHEMA)[];
 
-const TABLES = ["objects", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs", "thinned"] as const;
+const TABLES = ["objects", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs", "thinned", "whole_bases"] as const;
 
 const statementsOf = <T extends Record<string, string>>(texts: T) =>
   // SAFETY: one write is made for each key of texts, under that key.
@@ -269,6 +270,10 @@ export const STATEMENTS = {
   looseMetrics: fixed<{ n: number; size: number; stored: number }, []>({
     text: "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects LIMIT 2",
     limit: 2, params: none, most: one, columns: { n: NUMBER, size: NUMBER, stored: NUMBER },
+  }),
+  wholeBaseBytes: fixed<{ bytes: number }, []>({
+    text: "SELECT coalesce(sum(length(z)), 0) AS bytes FROM whole_bases LIMIT 2",
+    limit: 2, params: none, most: one, columns: { bytes: NUMBER },
   }),
   packedMetrics: fixed<{ n: number; size: number }, []>({
     text: "SELECT count(*) AS n, coalesce(sum(l.size), 0) AS size FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' LIMIT 2",
@@ -343,6 +348,18 @@ export const STATEMENTS = {
     text: "INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES {values}",
     values: { tuple: "(?, ?, ?, ?)", widths: [ID, TYPE, NUMBER, Number.POSITIVE_INFINITY], most: GC_DELETE_BATCH_ROWS, count: (rows: [string, ObjectType, number, Uint8Array][]) => rows.length },
     params: (rows) => rows.flat(),
+  }),
+  keepWholeBases: write({
+    text: "INSERT OR IGNORE INTO whole_bases (oid, size, z) SELECT v.column1, v.column2, v.column3 FROM (VALUES {values}) v WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = v.column1)",
+    values: { tuple: "(?, ?, ?)", widths: [ID, NUMBER, Number.POSITIVE_INFINITY], most: WHOLE_BASE_ROWS, count: (rows: [string, number, Uint8Array][]) => rows.length },
+    params: (rows) => rows.flat(),
+  }),
+  forgetWholeBases: write({
+    text: `DELETE FROM whole_bases WHERE NOT EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(whole_bases.oid))
+      OR EXISTS (SELECT 1 FROM objects o WHERE o.oid = whole_bases.oid)
+      OR rowid IN (SELECT n FROM (SELECT rowid AS n, sum(length(z)) OVER (ORDER BY rowid DESC) AS newer FROM whole_bases)
+        WHERE newer > max(${FREE_WHOLE_BASE_BYTES}, (SELECT coalesce(sum(bytes), 0) / 4 FROM packs WHERE state = 'live')))`,
+    params: none,
   }),
   forgetObjects: write({ text: "DELETE FROM objects WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
   forgetQuarantine: write({ text: "DELETE FROM quarantine WHERE oid IN (SELECT value FROM json_each(?))", params: (oids: string[]) => [JSON.stringify(oids)] }),
@@ -430,17 +447,19 @@ export const STATEMENTS = {
   }),
   basesById: charged<BaseRow, [ids: string[]]>({
     text: `SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base,
-        NULL AS pick FROM json_each(?) j JOIN objects o ON o.oid = j.value
+        NULL AS pick FROM json_each(?) j JOIN (SELECT oid, size, z FROM objects UNION ALL SELECT oid, size, z FROM whole_bases) o ON o.oid = j.value
       UNION ALL
       SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, min(l.pack)
         FROM json_each(?) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
-        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value LIMIT ${FIXED_READ_ROWS + 1}`,
+        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) AND NOT EXISTS (SELECT 1 FROM whole_bases w WHERE w.oid = j.value)
+        GROUP BY j.value LIMIT ${FIXED_READ_ROWS + 1}`,
     limit: FIXED_READ_ROWS + 1, params: (ids) => [JSON.stringify(ids), JSON.stringify(ids)], most: (ids) => ids.length,
     columns: { oid: ID, pack: NUMBER, at: NUMBER, len: NUMBER, size: NUMBER, stored: NUMBER, baseAt: NUMBER, base: ID, pick: NUMBER }, sized: {},
     charge: (ids) => ({ bytes: ids.length * CHAIN_ROW_BYTES }),
   }),
   looseBodies: charged<{ oid: string; hex: string }, [oids: string[], bytes: number]>({
-    text: "SELECT oid, hex(z) AS hex FROM objects WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ?",
+    text: `SELECT oid, hex(z) AS hex FROM (SELECT oid, z FROM objects UNION ALL SELECT oid, z FROM whole_bases)
+      WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ?`,
     limit: "?", params: (oids) => [JSON.stringify(oids)], most: (oids) => oids.length,
     columns: { oid: ID }, sized: { hex: HEX_PER_BYTE },
     charge: (_, bytes) => ({ bytes }),
@@ -593,8 +612,8 @@ export const STATEMENTS = {
     used: () => 0,
   }),
   schemaMarks: fixed<{ name: string }, []>({
-    text: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6",
-    limit: 6, params: none, most: () => 5, columns: { name: SCHEMA_NAME },
+    text: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'whole_bases', 'exports', 'pinned', 'captured', 'quarantine_new') ORDER BY name LIMIT 7",
+    limit: 7, params: none, most: () => 6, columns: { name: SCHEMA_NAME },
   }),
   trigger: fixed<{ one: number }, [name: string]>({ text: "SELECT 1 AS one FROM sqlite_master WHERE type = 'trigger' AND name = ? LIMIT 2", limit: 2, params: (name) => [name], most: one, columns: { one: NUMBER } }),
   commitsAfter: page<{ oid: string }, [after: string]>({

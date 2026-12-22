@@ -500,8 +500,8 @@ describe("test-only limits read at start", () => {
   it("reserve more for workerd's larger push and object limits", () => {
     const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
 
-    assert.deepEqual(reserved({}), [284_672_640, 351_781_504, 636_994_176]);
-    assert.deepEqual(reserved(RAISED), [311_872_640, 580_308_096, 865_520_768]);
+    assert.deepEqual(reserved({}), [284_934_784, 352_043_648, 637_256_320]);
+    assert.deepEqual(reserved(RAISED), [312_134_784, 580_570_240, 865_782_912]);
   });
 
   it("reach the repository a request opens", async () => {

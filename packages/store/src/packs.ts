@@ -28,6 +28,17 @@ export interface NewEntry {
   base: string | null;
 }
 
+export interface Chain {
+  steps: number;
+  packs: number;
+  bytes: number;
+}
+
+const WHOLE: Chain = { steps: 0, packs: 0, bytes: 0 };
+const chains = new WeakMap<Buffer, Chain>();
+
+export const chainOf = (data: Buffer): Chain => chains.get(data) ?? WHOLE;
+
 class Lru {
   readonly #room: Allowance;
   readonly #held: KeptMap<string, Buffer>;
@@ -708,6 +719,9 @@ export class PackReader {
 
       if (data.length !== n.size) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} makes ${data.length} bytes, not ${n.size}`);
 
+      const below = chainOf(base.data);
+
+      chains.set(data, { steps: below.steps + 1, packs: below.packs + Number(base.packed.pack !== n.packed.pack), bytes: below.bytes + head.size + n.size });
       n.data = data;
       this.#keep(k, data);
 

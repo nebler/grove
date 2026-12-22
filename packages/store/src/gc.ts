@@ -355,6 +355,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
     if (repacked.more) await markGcNeeded(tx);
     else await deleteMeta(tx, META.gcNeeded);
 
+    await tx.sql.write("forgetWholeBases");
     await markCleanIfSo(tx);
   });
 

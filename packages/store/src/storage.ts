@@ -11,7 +11,7 @@ import type { PushedObjects } from "./connected.js";
 export async function migrate(d: Db) {
   const marks = await d.sql.fixed("schemaMarks");
 
-  if (marks.length === 1 && marks[0]?.name === "located_thinned") return;
+  if (marks.map((m) => m.name).join() === "located_thinned,whole_bases") return;
 
   for (const statement of SCHEMA_STATEMENTS) await d.sql.write(statement);
 
@@ -154,11 +154,12 @@ export async function metricsOf(d: Db): Promise<Metrics> {
   const [n] = await d.sql.fixed("looseMetrics");
   const [packed] = await d.sql.fixed("packedMetrics");
   const [packs] = await d.sql.fixed("packBytes");
+  const [bases] = await d.sql.fixed("wholeBaseBytes");
 
   return {
     objects: (n?.n ?? 0) + (packed?.n ?? 0),
     bytes: (n?.size ?? 0) + (packed?.size ?? 0),
-    storedBytes: (n?.stored ?? 0) + (packs?.bytes ?? 0),
+    storedBytes: (n?.stored ?? 0) + (packs?.bytes ?? 0) + (bases?.bytes ?? 0),
   };
 }
 

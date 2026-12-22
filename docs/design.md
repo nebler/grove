@@ -337,6 +337,7 @@ memory, refused before it is trusted".
 | `located` | pack, at, oid, type, size, len, base_at or base | one row an entry: where it lies in its pack, and, for a delta, the entry it was resolved from (`base_at`) or the id outside the pack it was resolved against (`base`, a thin pack's) |
 | `thinned` | pack (the key) | the live packs whose index rows were deleted, marked by a trigger on `located` (`located_thinned`) in the statement that deletes a live pack's row, whatever code runs it, so an older version's gc, run on a store a newer version migrated, still marks what it deletes; forgotten with the pack's row. A pack not in it has a row for each object its header counts. The migration that makes it marks every pack an older version stored |
 | `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's base dies |
+| `whole_bases` | oid, size, zlib-compressed body | a copy of a packed object that pushes build on and whose delta chain is long, where chains end (Whole bases, below); a cache, not a stored object |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
 | `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query, and a `log` skip its offset |
@@ -384,6 +385,20 @@ the repository remembers of its other packs …", `batches.test.ts`). `pack_chun
 rowids, as it has had since stored packs existed: in a table `WITHOUT ROWID` a row lives in an index
 b-tree, whose overflow pages SQLite walks without its cache, and on this Mac (node:sqlite) a whole
 256 KiB chunk took 611 µs there against 284 µs, a 300-byte `substr` of one 375 µs against 45 µs.
+
+**Whole bases.** A thin push makes a changed file or tree a delta on the version the server has, so
+without a limit a chain grows by one pack a push: pushing godotengine/godot in about 150 pushes made
+chains 400 deltas deep, and a byte read cost 34 bytes made. When a push asks for a base whose chain is
+50 deltas deep (`CHAIN_STEPS`, git's own `pack.depth`), crosses 12 packs (`CHAIN_PACKS`) or made half of
+what a read may (`CHAIN_BYTES`, 32 MiB), `receive` also stores that base whole in `whole_bases`, and a
+chain that names it by id ends there (`basesById`). 12 packs is where the storage it costs and the work
+it saves met on that history: 10% more stored for 8.9 bytes made a byte read, against 3.6% and 12.7 at
+24 and 15% and 6.9 at 8. The table is a cache: the object is still in its pack, no clone sends the
+copy, it does not count as stored twice for `clean`, and a row can go at any time. One push keeps at most
+64 MiB of them (`PUSH_WHOLE_BASE_BYTES`, sizes before compression), written in transactions of 256 KiB or
+one larger base, before its refs move and whether or not they do, since each was published already. gc
+deletes those whose object is gone or loose, then the oldest past the larger of 8 MiB and a quarter of
+the live packs' bytes ("gc keeps the newest whole bases …", `whole-bases.test.ts`).
 
 An object can be stored more than once: loose and packed, or in two packs, when a push resends what
 the store has. Every read takes one row for an id: the loose one, else the oldest live pack's entry,
@@ -1198,8 +1213,8 @@ to them, higher or lower: `GROVE_TEST_MAX_PUSH_BYTES`, `GROVE_TEST_MAX_OBJECTS` 
 it). A blank one counts as unset. Its log then has a line naming each one set with its value, and a
 value that is not a positive whole number in decimal digits stops the start. Nothing gates them to a
 test: a server started with them applies them. A repository the size of cloudflare/workerd needs all
-three ([docs/benchmarks.md](benchmarks.md)); with them a push reserves 311,872,640 bytes of the
-admission budget instead of 284,672,640, an unbundle 580,308,096 instead of 351,781,504.
+three ([docs/benchmarks.md](benchmarks.md)); with them a push reserves 312,134,784 bytes of the
+admission budget instead of 284,934,784, an unbundle 580,570,240 instead of 352,043,648.
 
 The store defines its limits in `packages/store/src/limits.ts`, and grove-git the pkt-line, side-band and
 status-line sizes of its smart HTTP in `packages/git/src/limits.ts`. Each request's meter applies
@@ -1587,12 +1602,9 @@ container. Admission limits active work and cannot guarantee a ceiling on reside
   (7,351 objects) took 3.80 MiB against 4.25 and a clone 11 statements against 44, but a file read
   took 0.48 ms against 0.19 and a log or a diff two to three times as long (this Mac), so gc does not
   pack them.
-- **Delta chains are as deep as the pushes made them.** A thin push makes a changed tree a delta on
-  the version the server has, so after 1,000 small pushes a tree that each one changed has a chain
-  1,000 deep; gc keeps the chains, and a cold read of a file there made 87 statements (15 ms) once
-  the packs were joined. Before they are, each level is in a pack of its own, and the same read made
-  2,055 statements (74 ms, `bench:repack pushes 1000` on this Mac; gc runs once 16 small packs are
-  there).
+- **A chain older than its whole bases is as deep as the pushes made it.** gc drops the oldest whole
+  bases past their budget ("Whole bases", above), so an old version of a file pushed often may read
+  through every push between it and the next one kept.
 - **A pushed file the file API cannot read.** A commit writes no file over 32 MiB, but a host whose
   `maxFileBytes` is larger lets a push store larger ones: they clone and fetch, and `read` returns them
   while the file, its commit and the trees on its path come to at most 64 MiB together, and refuses them
