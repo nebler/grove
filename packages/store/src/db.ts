@@ -57,7 +57,7 @@ export interface StoredCopy {
   lastLoose: number;
 }
 
-export type EntryRow = { at: number; len: number; baseAt: number | null; baseStored: number };
+export type EntryRow = { at: number; len: number; baseAt: number | null; base: string | null; baseStored: number };
 
 export type Sendable = { oid: string; type: ObjectType; size: number; stored: number; packed?: Packed };
 
@@ -176,6 +176,10 @@ export class Db {
 
   publishedObject(oid: string): Promise<GitObject | null> {
     return this.#body(oid, "stored", true);
+  }
+
+  async lookUpPublished(oids: string[]): Promise<Sized[]> {
+    return (await this.#candidates(oids, "stored")).filter((r) => !r.quarantined).map((r) => this.#decodeSized(r));
   }
 
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {

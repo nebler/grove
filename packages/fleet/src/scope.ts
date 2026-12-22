@@ -15,6 +15,7 @@ const VIEWS = {
   packs: `(SELECT id, state, bytes FROM fleet_packs WHERE repo = ${REPO})`,
   located: `(SELECT pack, at, oid, type, size, len, base_at, base FROM fleet_located WHERE repo = ${REPO})`,
   pack_chunks: `(SELECT pack, seq, z FROM fleet_pack_chunks c WHERE ${OWN_PACK("c.pack")})`,
+  whole_bases: `(SELECT n AS rowid, oid, size, z FROM fleet_whole_bases WHERE repo = ${REPO})`,
   thinned: `(SELECT pack FROM fleet_thinned t WHERE ${OWN_PACK("t.pack")})`,
 };
 
@@ -32,7 +33,7 @@ const TABLE = Object.keys(VIEWS).join("|");
 const READ = new RegExp(`\\b(FROM|JOIN)\\s+(${TABLE})\\b(?=(\\s+(?:AS\\s+)?([a-z_]\\w*))?)`, "gi");
 const NOT_AN_ALIAS = /^(where|order|limit|on|join|left|group|union|set|cross|indexed|and|or|when)$/i;
 const DELETE = new RegExp(`^\\s*DELETE FROM (${TABLE})\\b(?:\\s+WHERE\\s+([\\s\\S]*))?$`);
-const UPDATE = /^\s*UPDATE packs SET ([\s\S]*?) WHERE ([\s\S]*)$/;
+const UPDATE = /^\s*UPDATE (packs|located) SET ([\s\S]*)$/;
 const INSERT = new RegExp(`^\\s*(INSERT(?: OR \\w+)?) INTO (${TABLE}) \\(([^)]*)\\)\\s*(SELECT|VALUES)\\b([\\s\\S]*)$`);
 const PUT_OBJECTS = /^\s*INSERT OR IGNORE INTO objects \(oid, type, size, z\)/;
 const ALREADY_PACKED = "column1";
@@ -75,7 +76,7 @@ function deleted(table: string, where: string | undefined): string[] {
 
   if (where === undefined && table === "packs") return [`DELETE FROM fleet_thinned WHERE ${ownPacks}`, `DELETE FROM fleet_packs WHERE repo = ${REPO}`];
 
-  return [`DELETE FROM fleet_${table} WHERE ${packKeyed(table) ? ownPacks : `repo = ${REPO}`}${rest}`];
+  return [`DELETE FROM fleet_${table} AS ${table} WHERE ${packKeyed(table) ? ownPacks : `repo = ${REPO}`}${rest}`];
 }
 
 function inserted(verb: string, table: string, columns: string, kind: string, rest: string): string {
@@ -86,6 +87,18 @@ function inserted(verb: string, table: string, columns: string, kind: string, re
   return `${verb} INTO fleet_${table} (repo, ${columns}) ${kind}${body.replace(/ON CONFLICT\((\w+)\)/, "ON CONFLICT(repo, $1)")}`;
 }
 
+function splitAtWhere(text: string): [string, string] {
+  let depth = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")") depth--;
+    else if (depth === 0 && /^\s+WHERE\s/.test(text.slice(i, i + 20))) return [text.slice(0, i), text.slice(i).replace(/^\s+WHERE\s+/, "")];
+  }
+
+  throw new Error(`an update of every row: ${text.slice(0, 80)}`);
+}
+
 function rewritten(text: string): string[] {
   const del = DELETE.exec(text);
 
@@ -93,7 +106,11 @@ function rewritten(text: string): string[] {
 
   const update = UPDATE.exec(text);
 
-  if (update) return [`UPDATE fleet_packs SET ${update[1]} WHERE repo = ${REPO} AND (${reads(update[2] ?? "")})`];
+  if (update) {
+    const [set, where] = splitAtWhere(update[2] ?? "");
+
+    return [`UPDATE fleet_${update[1]} AS ${update[1]} SET ${reads(set)} WHERE ${update[1]}.repo = ${REPO} AND (${reads(where)})`];
+  }
 
   const insert = INSERT.exec(text);
 
@@ -163,7 +180,7 @@ export function scopedSql(sql: Sql, repo: number, removed: ReadonlySet<number> =
 
       if (SCHEMA_CHANGE.test(text)) return [];
 
-      if (text.includes(SCHEMA_MARKS)) return sql.execute<R>("SELECT 'located_thinned' AS name");
+      if (text.includes(SCHEMA_MARKS)) return sql.execute<R>("SELECT 'located_thinned' AS name UNION ALL SELECT 'whole_bases' ORDER BY name");
 
       if (PUT_OBJECTS.test(text)) {
         await together((tx) => putObjects(tx, repo, text, params));

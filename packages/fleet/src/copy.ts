@@ -10,6 +10,7 @@ const COPIED = {
   quarantine: "oid",
   parents: "oid, parent",
   special: "oid, kind, problem",
+  whole_bases: "oid, size, z",
 };
 
 const PACK_ROWS = [

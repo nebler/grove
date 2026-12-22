@@ -217,15 +217,75 @@ describe("a commit's snapshot, held only under a reservation that covers it", ()
 });
 
 describe("a commit's two tiers of admission", () => {
+  it("11 one-byte files in 11 folders of a root of 25,000 names land, the folders new or there already, reserving for the trees that are there, with the trees git makes", async () => {
+    const sql = memorySql();
+    const git = new Git();
+    const admission = new Watched(1 << 30, { requestWaitMs: 25 });
+    const repo = new Repository(sql, { limits: LIMITS, admission });
+    const outcomes = [];
+
+    try {
+      await wide(sql, 25_000, 10);
+      git.bytes(Buffer.from(Array.from({ length: 25_000 }, (_, i) => `100644 ${hashObject("blob", BLOB)}\t${nameOf(i, 10)}\n`).join("")), "update-index", "--index-info");
+
+      for (const file of ["f", "g"]) {
+        const paths = Array.from({ length: 11 }, (_, i) => `d${i}/${file}`);
+        const { commit } = await repo.commit({ expect: "any", changes: Object.fromEntries(paths.map((path) => [path, "1"])), message: file });
+
+        git.bytes(Buffer.from(paths.map((path) => `100644 ${hashObject("blob", ONE)}\t${path}\n`).join("")), "update-index", "--index-info");
+        outcomes.push([(await repo.readCommit(commit))?.tree, git.run("write-tree", "--missing-ok")]);
+      }
+    } finally {
+      git.remove();
+    }
+
+    assert.deepEqual(outcomes.map(([ours, theirs]) => ours === theirs), [true, true]);
+    assert.deepEqual(admission.asked, [75_548_963, 110_424_611, 75_548_963, 250_557_863]);
+  });
+
+  it("a commit on a root of 25,000 names and two folders of 15,000 names of 200 bytes, whose trees come to over tier one's 4 MiB once the root has filled its edit, lands", async () => {
+    const sql = memorySql();
+    const plain = new Repository(sql, { limits: LIMITS });
+
+    await wide(sql, 25_000, 10);
+
+    for (const dir of ["d", "e"]) await plain.commit({ expect: "any", changes: Object.fromEntries(Array.from({ length: 15_000 }, (_, i) => [`${dir}/${nameOf(i, 200)}`, "b\n"])), message: dir });
+
+    const admission = new Watched(3 * 2 ** 30, { requestWaitMs: 25 });
+    const repo = new Repository(sql, { limits: LIMITS, admission });
+
+    await repo.commit({ expect: "any", changes: { "d/f": ONE, "e/f": ONE }, message: "both" });
+    assert.deepEqual([text(await repo.read("main", "d/f")), text(await repo.read("main", "e/f")), admission.asked.length], ["1", "1", 2]);
+  });
+
+  it("a commit whose branch moves to a wider tree than it reserved for, while it waits for its second admission, is busy and lands nothing", async () => {
+    const sql = memorySql();
+    const wider = Object.fromEntries(Array.from({ length: 15_000 }, (_, i) => [`w${i}`.padEnd(200, "x"), "b\n"]));
+    let moved: string | undefined;
+
+    await wide(sql, 25_000, 10);
+
+    const waiting: (() => void | Promise<void>)[] = [];
+
+    waiting[1] = async () => {
+      moved = (await new Repository(sql, { limits: LIMITS }).commit({ expect: "any", changes: wider, message: "wider" })).commit;
+    };
+
+    const repo = new Repository(sql, { limits: LIMITS, admission: new Gated(3 * 2 ** 30, waiting) });
+
+    await assert.rejects(repo.commit({ expect: "any", changes: { "d/f": ONE }, message: "waits" }), (e) => e instanceof BusyError && /changed while it waited for admission/.test(e.message));
+    assert.equal(await repo.resolve("main"), moved);
+  });
+
   it("a one-file commit on each wide root tree main accepts lands, in tier two, with the tree git makes", async () => {
     const outcomes = [];
 
     for (const [names, nameBytes] of [[19_000, 200], [100_000, 10], [200_000, 10]] as const) outcomes.push(await committedOn(names, nameBytes, 3 * 2 ** 30));
 
     assert.deepEqual(outcomes, [
-      { asked: [75_501_199, 679_480_984], tree: gitTree(19_000, 200) },
-      { asked: [75_501_199, 679_480_984], tree: gitTree(100_000, 10) },
-      { asked: [75_501_199, 679_480_984], tree: gitTree(200_000, 10) },
+      { asked: [75_501_199, 395_601_816], tree: gitTree(19_000, 200) },
+      { asked: [75_501_199, 372_774_040], tree: gitTree(100_000, 10) },
+      { asked: [75_501_199, 471_845_528], tree: gitTree(200_000, 10) },
     ]);
   });
 
@@ -295,7 +355,7 @@ describe("a commit's two tiers of admission", () => {
     const repo = new Repository(sql, { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
     const refused = await repo.commit({ expect: "any", changes: { a: ONE }, message: "one file" }).then(() => "landed", (e: Error) => (e instanceof BusyError ? e.message : `${e.message}`));
 
-    assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the commit's trees and contents need 679480984 bytes of the memory budget: try again", [], true]);
+    assert.deepEqual([refused, writes, Math.max(...results) < 64 << 10], ["the commit's trees and contents need 471845528 bytes of the memory budget: try again", [], true]);
 
     const fresh = new Repository(memorySql(), { limits: LIMITS, admission: new Admission(100 << 20, { requestWaitMs: 25 }) });
 
@@ -310,7 +370,7 @@ describe("a commit's two tiers of admission", () => {
 
     assert.deepEqual(outcomes, [
       { asked: [75_501_199], tree: gitTree(24_673, 10) },
-      { asked: [75_501_199, 679_480_984], tree: gitTree(24_674, 10) },
+      { asked: [75_501_199, 108_978_464], tree: gitTree(24_674, 10) },
     ]);
   });
 });

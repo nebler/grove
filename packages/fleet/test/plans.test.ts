@@ -7,9 +7,9 @@ import { scopedText } from "../src/scope.js";
 
 const WRITTEN_BY_HAND = new Set(["putObjects", "restoreObjects"]);
 const PAST_DATABASE = /^\s*(CREATE|DROP)\b|sqlite_master/;
-const TEMPORARY = /\b(?:FROM|JOIN) (chain|walk|line|page|wanted|tip)(?: ([a-z]))?\b/g;
+const TEMPORARY = /\b(?:FROM|JOIN) (chain|walk|line|page|wanted|tip|near|copies)(?: ([a-z]))?\b/g;
 const SCANNED = /^SCAN (\w+)/;
-const LISTED = new Set(["j", "json_each", "CONSTANT"]);
+const LISTED = new Set(["j", "v", "json_each", "CONSTANT"]);
 
 it("no statement of the store, scoped to one repository, scans a table all repositories share", () => {
   const db = new DatabaseSync(":memory:");

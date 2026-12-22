@@ -10,6 +10,7 @@ import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { PUMPED_BUFFER_BYTES } from "../src/pumped.js";
+import { freePort } from "./engine-port.js";
 
 const START = fileURLToPath(new URL("../src/start.ts", import.meta.url));
 const CLIENT = import.meta.resolve("rivetkit/client");
@@ -20,19 +21,6 @@ const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_N
 
 const run = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, env: { ...process.env, ...GIT_ENV }, encoding: "buffer", maxBuffer: 2 * BLOB_BYTES })).stdout;
-
-async function freePort(): Promise<number> {
-  const server = createServer().listen(0, "127.0.0.1");
-
-  await once(server, "listening");
-
-  // SAFETY: a server listening on a TCP host and port has an AddressInfo address.
-  const { port } = server.address() as AddressInfo;
-
-  server.close();
-
-  return port;
-}
 
 async function slowReader(port: number): Promise<Server> {
   const server = createServer((client) => {

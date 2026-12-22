@@ -248,6 +248,16 @@ describe("exportFiles", () => {
     await assert.rejects(repo.filePaths("main"), refusal);
   });
 
+  it("a diff refuses a changed path that is not UTF-8, rather than answer two of them as one, and passes one that did not change", async () => {
+    const repo = await newRepo();
+    const odd = await pushedTree(repo, [["100644", Buffer.from("a"), "a\n"], ["100644", Buffer.of(0x80), "x\n"], ["100644", Buffer.of(0x81), "y\n"]]);
+    const { commit: beside } = await repo.commit({ expect: odd, changes: { a: "changed\n" }, message: "beside them" });
+    const { commit: plain } = await repo.commit({ expect: null, branch: "plain", changes: { a: "a\n" }, message: "plain" });
+
+    assert.deepEqual(await repo.diff(odd, beside), [{ path: "a", status: "modified" }]);
+    await assert.rejects(repo.diff(plain, odd), (e: Error) => e instanceof InputError && e.message === "a changed path holds a name that is not UTF-8 (hex 80), which no path can name");
+  });
+
   it("charges each file as a read of its own: three files of 30 MiB export together", async () => {
     const repo = new Repository(memorySql(), { limits: LIMITS });
 

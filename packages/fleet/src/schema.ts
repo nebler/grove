@@ -14,6 +14,7 @@ export const FLEET_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS fleet_located (pack INTEGER NOT NULL, at INTEGER NOT NULL, repo INTEGER NOT NULL, oid BLOB NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL,
     len INTEGER NOT NULL, base_at INTEGER, base BLOB, PRIMARY KEY (pack, at)) WITHOUT ROWID`,
   "CREATE INDEX IF NOT EXISTS fleet_located_oid ON fleet_located (repo, oid)",
+  "CREATE TABLE IF NOT EXISTS fleet_whole_bases (n INTEGER PRIMARY KEY, repo INTEGER NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL, UNIQUE (repo, oid))",
   "CREATE TABLE IF NOT EXISTS fleet_thinned (pack INTEGER PRIMARY KEY)",
   `CREATE TRIGGER IF NOT EXISTS fleet_located_thinned AFTER DELETE ON fleet_located WHEN (SELECT state FROM fleet_packs WHERE id = old.pack) = 'live'
     BEGIN INSERT OR IGNORE INTO fleet_thinned (pack) VALUES (old.pack); END`,
@@ -26,6 +27,7 @@ const PLANNED_FOR: [table: string, index: string, rows: string][] = [
   ["fleet_located", "fleet_located_oid", "1000000 10000 1"],
   ["fleet_located", "fleet_located", "1000000 1000 1"],
   ["fleet_packs", "fleet_packs_repo", "10000 10 1"],
+  ["fleet_whole_bases", "sqlite_autoindex_fleet_whole_bases_1", "10000 10 1"],
   ["fleet_quarantine", "fleet_quarantine", "100000 100 1"],
   ["fleet_parents", "fleet_parents", "1000000 1000 1 1"],
 ];

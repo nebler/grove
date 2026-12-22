@@ -3,7 +3,7 @@ import { type Meter, editMeter, tipReadMeter, treeReadMeter } from "./meter.js";
 import { PushedObjects } from "./connected.js";
 import { addon, checksOf, hashObject } from "./format/addon.js";
 import { rustChecks } from "./format/checked.js";
-import type { Tier, TierOne } from "./admission.js";
+import type { Budget, Tier, TierOne, TierTwo } from "./admission.js";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
@@ -13,7 +13,7 @@ import type { Limits } from "./seams.js";
 import type { Lent } from "./sql.js";
 import { ObjectBatch, markGcNeeded } from "./storage.js";
 import { ANY_TIP, type Content, DIRECTORY_BYTES, type FileMode, type Staged, type StagedFile, type StagedTime, directoriesOf, newStateOf } from "./staged.js";
-import { type Made, editTree, objectsMade, writeTree } from "./trees.js";
+import { type Made, type TreesOnPaths, editTree, objectsMade, treesOnPaths, writeTree } from "./trees.js";
 
 export interface Person {
   name: string;
@@ -99,7 +99,11 @@ export function checkWritesDoNotOverlapChanges(files: StagedFile[]): void {
   }
 }
 
-export class OverTierOne extends LimitError {}
+export class OverTierOne extends LimitError {
+  trees: TreesOnPaths | undefined;
+}
+
+export class TreesOverTierOne extends OverTierOne {}
 
 export class FitsTierOne extends LimitError {}
 
@@ -189,17 +193,19 @@ export function checkCommit(c: Staged, limits: Limits): CommitSize {
 
 export type Written = Committed | { refused: string };
 
-export type Attempt = { mode: "write"; tier: Tier } | { mode: "measure"; tier: TierOne };
+export type Attempt = { mode: "write"; tier: Tier; most: TierTwo } | { mode: "measure"; tier: TierOne; most: TierTwo };
 
 const pathsBytes = (files: StagedFile[]) => files.reduce((n, f) => n + EDITED_ENTRY_BYTES + 3 * Buffer.byteLength(f.path), 0);
 
 const commitBytes = (c: Commit) =>
   46 + 48 * c.parents.length + 8 + Buffer.byteLength(c.author) + 11 + Buffer.byteLength(c.committer) + 1 + Buffer.byteLength(c.message);
 
-const refusalOf = (tier: Tier) => (tier.name === "one" ? OverTierOne : LimitError);
+const refusalOf = (budget: Budget, { tier, most }: Attempt) => (tier.name === "two" && tier[budget] >= most[budget] ? LimitError : budget === "treeBytes" ? TreesOverTierOne : OverTierOne);
 
-async function tipTree(tx: Tx, tip: string, tier: Tier): Promise<string> {
-  return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter(tier.tipBytes, refusalOf(tier))), tip)).commit.tree;
+async function tipTree(tx: Tx, tip: string, attempt: Attempt): Promise<string> {
+  const { tipBytes } = attempt.tier;
+
+  return (await tx.commitTreeFromPrefix(tip)) ?? (await commitAt(tx.metered(tipReadMeter(tipBytes, refusalOf("tipBytes", attempt))), tip)).commit.tree;
 }
 
 interface Stored {
@@ -217,10 +223,22 @@ function stagedFor(edit: Meter, made: Made, commit: number): Omit<Stored, "oid">
   return { staged: new PushedObjects(ids, made.encoded + commit), kept };
 }
 
-async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, { mode, tier }: Attempt): Promise<Stored> {
-  const root = current === null ? null : await tipTree(tx, current, tier);
-  const edit = editMeter(tier.edit, refusalOf(tier));
-  const reads = tx.metered(treeReadMeter(tier.treeBytes, refusalOf(tier)));
+async function stored(tx: Tx, current: string | null, c: Staged, max: number, maxObjects: number, attempt: Attempt): Promise<Stored> {
+  const root = current === null ? null : await tipTree(tx, current, attempt);
+
+  try {
+    return await storedOn(tx, root, current, c, max, maxObjects, attempt);
+  } catch (e) {
+    if (e instanceof OverTierOne && attempt.tier.name === "one") e.trees = await treesOnPaths(tx, root, c.files.map(({ path }) => keyOf(path)));
+
+    throw e;
+  }
+}
+
+async function storedOn(tx: Tx, root: string | null, current: string | null, c: Staged, max: number, maxObjects: number, attempt: Attempt): Promise<Stored> {
+  const { mode, tier } = attempt;
+  const edit = editMeter(tier.edit, refusalOf("edit", attempt));
+  const reads = tx.metered(treeReadMeter(tier.treeBytes, refusalOf("treeBytes", attempt)));
 
   edit.charge("bytes", pathsBytes(c.files));
   checkWritesDoNotOverlapChanges(c.files);

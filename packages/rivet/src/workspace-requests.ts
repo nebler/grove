@@ -49,7 +49,7 @@ async function pathsOf(req: Request, admission: Admission): Promise<string[]> {
   }
 }
 
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function utf8(bytes: Uint8Array): string {
   try {

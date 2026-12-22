@@ -1,7 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import { READ_BATCH_IDS, READ_BYTES, SKIP_PAGE_COMMITS } from "./limits.js";
 import { type Db, ROOT_COMMIT_PARENT } from "./db.js";
-import { LimitError, MissingObject, NotFoundError } from "./errors.js";
-import { commitAt, listTree, pathOf, readCommitAt, readCommitObject, resolve } from "./files.js";
+import { InputError, LimitError, MissingObject, NotFoundError } from "./errors.js";
+import { type PathKey, commitAt, listTree, readCommitAt, readCommitObject, resolve } from "./files.js";
 import { type Commit, OID_HEX_BYTES, type TreeEntry, isOid, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
 
@@ -145,11 +146,19 @@ export async function hasFirstParent(d: Db, ref: string, oid: string, limit: num
   return false;
 }
 
+function textPath(key: PathKey): string {
+  const bytes = Buffer.from(key, "latin1");
+
+  if (!isUtf8(bytes)) throw new InputError(`a changed path holds a name that is not UTF-8 (hex ${bytes.subarray(0, 100).toString("hex")}), which no path can name`);
+
+  return bytes.toString("utf8");
+}
+
 export async function diff(d: Db, from: string, to: string): Promise<Change[]> {
   const [a, b] = [await commitAt(d, from), await commitAt(d, to)];
   const changes = await diffTrees(d, a.commit.tree, b.commit.tree);
 
-  return changes.map((c) => ({ path: pathOf(c.path), status: c.status })).toSorted((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+  return changes.map((c) => ({ path: textPath(c.path), status: c.status })).toSorted((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
 }
 
 export async function commitById(d: Db, oid: string): Promise<CommitInfo | null> {

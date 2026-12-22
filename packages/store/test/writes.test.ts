@@ -433,19 +433,39 @@ describe("writes", () => {
     assert.deepEqual(statements, []);
   });
 
-  it("a commit of 50 paths 2,000 directories deep, which main accepts, lands in tier two; under a 3 GiB budget it is busy before a row is written", async () => {
+  it("a commit's folders are walked, not named again from the root at each: 200 files in a folder 2,000 deep take under six times the processor time one does", { timeout: 120_000 }, async () => {
+    const repo = await newRepo();
+    const deep = "a/".repeat(2000);
+    let expect = (await repo.commit({ expect: null, changes: { [`${deep}first`]: "x" }, message: "first" })).commit;
+    const took: number[] = [];
+
+    for (const files of [1, 200]) {
+      const changes = Object.fromEntries(Array.from({ length: files }, (_, i) => [`${deep}${files}-${i}`, "x"]));
+      const before = process.cpuUsage();
+
+      expect = (await repo.commit({ expect, changes, message: `${files}` })).commit;
+
+      const { user, system } = process.cpuUsage(before);
+
+      took.push(user + system);
+    }
+
+    assert.ok((took[1] ?? Infinity) < 6 * (took[0] ?? 0), `${took.map((t) => Math.round(t / 1000)).join(" and ")} ms`);
+  });
+
+  it("a commit of 50 paths 2,000 directories deep, which main accepts, lands in tier two within a 512 MiB budget; under a 256 MiB one it is busy before a row is written", async () => {
     const writes: string[] = [];
     const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
     const deep = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${i}/${"a/".repeat(1999)}f`, "x"]));
     const limits = { maxPushBytes: 64 << 20, maxObjects: 200_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
-    const budgeted = new Repository(sql, { limits, admission: new Admission(3 * 2 ** 30, { requestWaitMs: 25 }) });
+    const budgeted = new Repository(sql, { limits, admission: new Admission(256 << 20, { requestWaitMs: 25 }) });
 
     await budgeted.init({ defaultBranch: "main" });
     writes.length = 0;
     await assert.rejects(budgeted.commit({ expect: "any", changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees and contents need \d+ bytes of the memory budget/.test(e.message));
     assert.deepEqual(writes, []);
 
-    const repo = new Repository(sql, { limits });
+    const repo = new Repository(sql, { limits, admission: new Admission(512 << 20, { requestWaitMs: 25 }) });
     const { commit } = await repo.commit({ expect: "any", changes: deep, message: "deep" });
 
     assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p49/${"a/".repeat(1999)}f`))], [commit, "x"]);
@@ -632,20 +652,20 @@ describe("writes", () => {
     }
   });
 
-  it("a start of a store that holds the migration's mark asks SQLite one question, and a first start runs all 21 steps with the mark's last, so a step added must move the mark", async () => {
+  it("a start of a store that holds the migration's two marks asks SQLite one question, and a first start runs all 22 steps with a mark's last, so a step added must move a mark", async () => {
     const sql = memorySql();
     const run: string[] = [];
     const start = () => new Repository(spied(sql, (q) => void run.push(q))).migrate();
 
     await start();
     assert.deepEqual({ statements: run.length, first: run[0], last: run.at(-1) }, {
-      statements: 21,
-      first: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6",
+      statements: 22,
+      first: "SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'whole_bases', 'exports', 'pinned', 'captured', 'quarantine_new') ORDER BY name LIMIT 7",
       last: "CREATE TRIGGER IF NOT EXISTS located_thinned AFTER DELETE ON located WHEN (SELECT state FROM packs WHERE id = old.pack) = 'live' BEGIN INSERT OR IGNORE INTO thinned (pack) VALUES (old.pack); END",
     });
     run.length = 0;
     await start();
-    assert.deepEqual(run, ["SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'exports', 'pinned', 'captured', 'quarantine_new') LIMIT 6"]);
+    assert.deepEqual(run, ["SELECT name FROM sqlite_master WHERE name IN ('located_thinned', 'whole_bases', 'exports', 'pinned', 'captured', 'quarantine_new') ORDER BY name LIMIT 7"]);
   });
 
   it("a start of a store that holds a table an older version left runs every step of the migration though the newest table is there", async () => {
@@ -657,7 +677,7 @@ describe("writes", () => {
     const run: string[] = [];
 
     await new Repository(spied(sql, (q) => void run.push(q))).migrate();
-    assert.deepEqual({ statements: run.length, tables: await tablesNamed(sql, ["exports", "thinned"]) }, { statements: 21, tables: ["thinned"] });
+    assert.deepEqual({ statements: run.length, tables: await tablesNamed(sql, ["exports", "thinned"]) }, { statements: 22, tables: ["thinned"] });
   });
 
   it("opens an older store and indexes its valid commits even if one published commit has an invalid parent", async () => {

@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import type { Repository } from "grove-store";
 import { ZERO, Git, hashObject, memorySql, push, readsAsGitDoes, fetchInto, text } from "grove-store/testing";
 import type { MemoryOptions } from "../../store/test/sqlite.js";
+import { killable } from "../../store/test/batch-failures.js";
 import { STATEMENTS } from "../../store/src/statements.js";
 import { Fleet, scopedSql } from "../src/index.js";
 
@@ -18,7 +19,7 @@ const collect = runInNewContext("gc") as () => void;
 
 const SECRET = "export const key = 'only-in-a';\n";
 const TEMPLATE = { "package.json": "{}\n", "src/button.tsx": "export const Button = () => null;\n" };
-const TABLES = ["pool", "held", "refs", "meta", "quarantine", "parents", "special", "packs", "pack_chunks", "located", "thinned", "repos"];
+const TABLES = ["pool", "held", "refs", "meta", "quarantine", "parents", "special", "packs", "pack_chunks", "located", "thinned", "whole_bases", "repos"];
 const SAME_TIME = { author: { name: "a", email: "a@b.c", at: 1_700_000_000, tz: "+0000" } };
 
 async function fleet(opts: MemoryOptions = {}) {
@@ -111,6 +112,41 @@ describe("a fleet stores what its repositories share once", () => {
     assert.deepEqual({ packs: await rows(sql, "fleet_packs"), stored: await rows(sql, "fleet_pool"), held: await rows(sql, "fleet_held") }, { packs: 0, stored: 12, held: 24 });
 
     for (const repo of [a, b]) await readsAsGitDoes(repo, git, "f.txt", 4);
+  });
+
+  it("shares a pack that takes several steps to unpack, killed at each transaction and run again, and every version reads as git has it all along", async () => {
+    const git = new Git();
+
+    git.write("many/0.txt", "0\n");
+
+    for (let i = 1; i < 540; i++) writeFileSync(join(git.dir, `many/${i}.txt`), `${i}\n`);
+
+    for (let v = 0; v < 20; v++) {
+      git.write("f.txt", `${Array.from({ length: 40 }, (_, i) => `line ${i} of f.txt${i === v ? " edited" : ""}`).join("\n")}\n`);
+      git.commit(`v${v}`);
+    }
+
+    for (let kill = 1, died = true; died; kill++) {
+      const { sql, arm } = killable();
+      const f = new Fleet(sql);
+
+      await f.migrate();
+      await push(git, await f.create("a"), ["main"]);
+      arm(kill);
+      died = await (await f.repository("a")).gc().then(() => false, () => true);
+      arm(0);
+
+      const again = new Fleet(sql);
+      const a = await again.repository("a");
+
+      await readsAsGitDoes(a, git, "f.txt", 20);
+      assert.ok("deleted" in await a.gc());
+
+      const objects = Number(git.run("rev-list", "--objects", "--all", "--count"));
+
+      assert.deepEqual({ packs: await rows(sql, "fleet_packs"), entries: await rows(sql, "fleet_located"), held: await rows(sql, "fleet_held") }, { packs: 0, entries: 0, held: objects }, `killed at ${kill}`);
+      assert.ok(died || kill > 4, `${kill} transactions`);
+    }
   });
 
   it("collects one repository's garbage without touching a neighbour that holds the same objects", async () => {
@@ -273,6 +309,31 @@ it("gc leaves a pack whose objects would take far more room unpacked", async () 
   await a.gc();
   assert.deepEqual({ packs: await rows(sql, "fleet_packs"), unpacked: await rows(sql, "fleet_pool") }, { packs: 1, unpacked: 0 });
   await readsAsGitDoes(a, git, "big.txt", 20);
+});
+
+it("a file edited in each of 40 pushes reads at every version, in its repository and in a fork of it, and a neighbour's whole copies stay the neighbour's", async () => {
+  const { sql, fleet: f } = await fleet();
+  const git = new Git();
+  const lines = Array.from({ length: 8_000 }, (_, i) => hashObject("blob", Buffer.from(String(i))));
+  const [a, b] = [await f.create("a"), await f.create("b")];
+
+  for (let v = 0; v < 40; v++) {
+    lines[v * 31] = `edited ${v}`;
+    git.write("big.txt", lines.join("\n"));
+
+    const tip = git.commit(`v${v}`);
+    const had = v === 0 ? [] : [`^${git.run("rev-parse", "main~1")}`];
+
+    for (const repo of [a, b]) assert.equal((await repo.receive(git.pack([tip, ...had], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: await repo.resolve("main"), to: tip }])).results[0]?.ok, true);
+  }
+
+  assert.ok(await rows(sql, "fleet_whole_bases WHERE repo = 1") > 0);
+  await sql.execute("UPDATE fleet_whole_bases SET z = ? WHERE repo = 2", deflateSync("not what git has"));
+  await readsAsGitDoes(await new Fleet(sql).repository("a"), git, "big.txt", 40);
+  await f.fork("a", "c");
+  await f.remove("a");
+  assert.equal(await rows(sql, "fleet_whole_bases WHERE repo = 1"), 0);
+  await readsAsGitDoes(await f.repository("c"), git, "big.txt", 40);
 });
 
 it("gc waits for a clone still being sent, though its repository was put away and JavaScript's own collection ran", async () => {

@@ -1,5 +1,7 @@
 type Release = () => void;
 
+export const yielded = () => new Promise<void>((resolve) => setImmediate(resolve));
+
 export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
   let cleanup: Promise<void> | undefined;
 

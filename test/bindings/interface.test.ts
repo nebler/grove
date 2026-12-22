@@ -51,7 +51,7 @@ describe("napi: the interface", () => {
       return [...out].toSorted();
     };
 
-    assert.deepEqual(methodsOf(api.PackStream), ["charged", "close", "constructor", "counts", "feed", "finish", "giveBase", "noBase", "read"]);
+    assert.deepEqual(methodsOf(api.PackStream), ["charged", "close", "constructor", "counts", "feed", "finish", "giveBase", "nextBases", "noBase", "read"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
     assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "offer", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
     assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "page", "plan", "step", "work"]);
@@ -74,7 +74,7 @@ describe("napi: the interface", () => {
     assert.deepEqual(
       [unwrapped(api.PackStream), unwrapped(api.ReachWalk), unwrapped(api.CheckWalk), unwrapped(api.SelectWalk), unwrapped(done.plan(false).constructor)],
       [
-        ["charged", "close", "counts", "finish", "noBase"],
+        ["charged", "close", "counts", "finish", "nextBases", "noBase"],
         ["close", "step", "work"],
         ["checked", "close", "forget", "parentCount", "parents", "refusal", "specials", "step", "work"],
         ["close", "ids", "step", "work"],

@@ -16,12 +16,12 @@ const whole = new Set(texts.filter((t) => !t.includes(VALUES)));
 const listed = texts.filter((t) => t.includes(VALUES)).map((t) => t.slice(0, t.indexOf(VALUES)));
 const isOfTheStore = (text: string) => whole.has(text) || listed.some((head) => text.startsWith(head));
 
-const keyed = (table: string, columns: string[], key: string[]) => {
+const keyed = (table: string, columns: string[], key: string[], numbered = "") => {
   const same = key.map((k) => `${k} IS OLD.${k}`).join(" AND ");
   const fresh = columns.map((c) => `NEW.${c}`).join(", ");
 
   return [
-    `CREATE TEMP VIEW IF NOT EXISTS ${table} AS SELECT ${columns.join(", ")} FROM fleet_${table} WHERE repo = ${TESTED}`,
+    `CREATE TEMP VIEW IF NOT EXISTS ${table} AS SELECT ${numbered}${columns.join(", ")} FROM fleet_${table} WHERE repo = ${TESTED}`,
     `CREATE TEMP TRIGGER IF NOT EXISTS ${table}_i INSTEAD OF INSERT ON ${table} BEGIN INSERT INTO fleet_${table} (repo, ${columns.join(", ")}) VALUES (${TESTED}, ${fresh}); END`,
     `CREATE TEMP TRIGGER IF NOT EXISTS ${table}_d INSTEAD OF DELETE ON ${table} BEGIN DELETE FROM fleet_${table} WHERE repo = ${TESTED} AND ${same}; END`,
     `CREATE TEMP TRIGGER IF NOT EXISTS ${table}_u INSTEAD OF UPDATE ON ${table} BEGIN UPDATE fleet_${table} SET ${columns.map((c) => `${c} = NEW.${c}`).join(", ")} WHERE repo = ${TESTED} AND ${same}; END`,
@@ -34,6 +34,7 @@ const RAW_VIEWS = [
   ...keyed("quarantine", ["oid"], ["oid"]),
   ...keyed("parents", ["oid", "parent"], ["oid", "parent"]),
   ...keyed("special", ["oid", "kind", "problem"], ["oid", "kind"]),
+  ...keyed("whole_bases", ["oid", "size", "z"], ["oid"], "n AS rowid, "),
   ...keyed("packs", ["id", "state", "bytes"], ["id"]),
   ...keyed("located", ["pack", "at", "oid", "type", "size", "len", "base_at", "base"], ["pack", "at"]),
   "CREATE TEMP VIEW IF NOT EXISTS pack_chunks AS SELECT pack, seq, z FROM fleet_pack_chunks",
@@ -60,6 +61,8 @@ async function migrate(shared: Sql) {
 
     for (const file of SAME_FILES) {
       const oid = hashObject("blob", Buffer.from(file));
+
+      await shared.execute("INSERT OR IGNORE INTO fleet_whole_bases (repo, oid, size, z) VALUES (?, ?, 6, ?)", repo, oid, deflateSync("theirs"));
 
       await shared.execute("INSERT OR IGNORE INTO fleet_quarantine VALUES (?, ?)", repo, oid);
       await shared.execute("INSERT OR IGNORE INTO fleet_pool (oid, strong, type, size, z) VALUES (?, x'01', 'blob', ?, ?)", oid, file.length, deflateSync(file));

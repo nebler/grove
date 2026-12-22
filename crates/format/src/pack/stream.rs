@@ -273,6 +273,17 @@ impl Stream {
         self.answer(ReadError::UnaskedBase, Open::no_base)
     }
 
+    pub fn next_bases(&self, most: usize) -> Vec<ObjectId> {
+        match &self.state {
+            State::Open(open) => open
+                .finish
+                .as_ref()
+                .map(|finish| finish.outside_from_here(&open.entries, most))
+                .unwrap_or_default(),
+            State::Ended { .. } => Vec::new(),
+        }
+    }
+
     pub fn counts(&self) -> Counts {
         match &self.state {
             State::Open(open) => open.counts(),

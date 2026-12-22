@@ -1,4 +1,5 @@
 import { ERROR_TEXT_LIMIT, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS } from "./limits.js";
+import { Bases } from "./bases.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
 import type { Db, Tx } from "./db.js";
@@ -33,6 +34,7 @@ const stopsBetweenPackAndRefs = (hooks: Hooks) => hooks.afterObjectBatch !== und
 async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects, graph: Checks): Promise<StorePackEnd | undefined> {
   const t = performance.now();
   const writer = new PackWriter(d);
+  const bases = new Bases(d);
   let batches = 0;
   let batch: NewEntry[] = [];
 
@@ -49,7 +51,7 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
   };
 
   try {
-    const read = await ingestPack(body, writer, (oid) => d.publishedObject(oid), (o, data) => {
+    const read = await ingestPack(body, writer, (oid, upcoming) => bases.read(oid, upcoming), (o, data) => {
       if (o.type !== "blob" && data !== undefined && !pushed.has(o.oid) && graph.offer(o.oid, o.type, data)) d.meter.charge("bytes", data.length);
 
       pushed.add(o.oid, o.type, undefined);
@@ -57,6 +59,8 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
 
       return batch.length >= (writer.id === undefined ? LOCATED_INSERT_ROWS : LOCATED_TRANSACTION_ROWS) ? flush() : undefined;
     }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
+
+    await bases.flush();
 
     const last = batch;
 
@@ -193,8 +197,16 @@ async function received(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, mo
   return { unpack: "ok", results, moved: changesOf(results) };
 }
 
-async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks, storePackEnd: StorePackEnd | undefined): Promise<RefResult[]> {
-  if (storePackEnd === undefined) return d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
+async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks, storePackEnd: StorePackEnd | undefined, accept: (results: RefResult[]) => void = () => undefined): Promise<RefResult[]> {
+  const moved = async (tx: Tx) => {
+    const results = await movedAndClosed(tx, moves, pushed, graph);
+
+    accept(results);
+
+    return results;
+  };
+
+  if (storePackEnd === undefined) return d.transaction(moved);
 
   const forgetting = async <T>(work: Promise<T>): Promise<T> => {
     try {
@@ -209,7 +221,7 @@ async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, gr
   const results = await forgetting(d.transaction((tx) => forgetting((async () => {
     await storePackEnd.write(tx);
 
-    return movedAndClosed(tx, moves, pushed, graph);
+    return moved(tx);
   })())));
 
   storePackEnd.committed();
@@ -245,10 +257,7 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
 }
 
 async function bundleMoved(d: Db, storePackEnd: StorePackEnd | undefined, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefChange[]> {
-  const results = await storedAndMoved(d, moves, pushed, graph, storePackEnd);
-  const refused = results.find((r) => !r.ok);
-
-  if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);
-
-  return changesOf(results);
+  return changesOf(await storedAndMoved(d, moves, pushed, graph, storePackEnd, (results) => {
+    for (const r of results) if (!r.ok) throw new Error(`clone: ${r.name}: ${r.reason}`);
+  }));
 }

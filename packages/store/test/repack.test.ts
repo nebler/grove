@@ -6,7 +6,7 @@ import { LimitError } from "../src/errors.js";
 import { silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { clonedAsGitHas, dropSide, editedVersions, livePacks, newRepo, sideBy, smallPushes, storedPack } from "./repos.js";
+import { clonedAsGitHas, dropSide, editedVersions, growingVersions, livePacks, newRepo, push, sideBy, smallPushes, storedPack } from "./repos.js";
 import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const judged = (git: Git, pack: Buffer) => git.bytes(pack, "index-pack", "--strict", "--fix-thin", "--stdin");
@@ -81,6 +81,33 @@ describe("gc rewrites packs", () => {
     }
   });
 
+  it("a branch moved back one commit: gc stores whole only the version beside the dead one, and each older one stays a delta, in the space git's own pack takes", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      growingVersions(git, "f", 12);
+      await push(git, repo, ["main"]);
+
+      const deltas = (await entries(sql)).filter((e) => e.type === "blob" && e.base !== "").length;
+
+      await repo.moveBranch("main", { expect: git.run("rev-parse", "main"), to: git.run("rev-parse", "main~1") });
+      git.run("reset", "-q", "--hard", "main~1");
+      await repo.gc();
+      await clonedAsGitHas(await newRepo(sql), git);
+
+      const loose = await sql.execute("SELECT oid FROM objects WHERE type = 'blob'");
+      const { storedBytes } = await repo.metrics();
+      const packedByGit = git.pack(["main"], "--delta-base-offset").length;
+
+      assert.deepEqual({ deltas, loose: loose.length, left: (await entries(sql)).filter((e) => e.type === "blob" && e.base !== "").length }, { deltas: 11, loose: 1, left: 10 });
+      assert.ok(storedBytes < 1.1 * packedByGit, `${storedBytes} bytes stored of ${packedByGit} git packs`);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a fork keeps a pack it inherited two thirds dead, which its source rewrites, and rewrites one four fifths dead", async () => {
     const outcomes = [];
 
@@ -110,7 +137,7 @@ describe("gc rewrites packs", () => {
     assert.deepEqual(outcomes, [{ sideBytes: 20_000, source: [2], fork: [1] }, { sideBytes: 40_000, source: [2], fork: [2] }]);
   });
 
-  it("more than 16 live packs under 1 MiB are joined into one git index-pack --strict takes, each delta against the same base and found by its offset, and 16 are left as they are", async () => {
+  it("more than 16 live packs under 1 MiB are joined into one git index-pack --strict takes, each delta against the same base and found by its offset, but by its id where a push kept that base whole, and 16 are left as they are", async () => {
     const outcomes = [];
 
     for (const count of [16, 17]) {
@@ -142,7 +169,7 @@ describe("gc rewrites packs", () => {
 
     assert.deepEqual(outcomes, [
       { count: 16, needed: false, repacked: 0, packs: 16, refDeltas: 13, after: false },
-      { count: 17, needed: true, repacked: 17, packs: 1, refDeltas: 0, after: false },
+      { count: 17, needed: true, repacked: 17, packs: 1, refDeltas: 1, after: false },
     ]);
   });
 
@@ -181,12 +208,12 @@ describe("gc rewrites packs", () => {
     try {
       await smallPushes(git, await newRepo(sql), 17);
 
-      for (const room of [128_000, 132_352]) {
+      for (const room of [128_000, 128_815]) {
         await assert.rejects(collectGarbage(gateOf(watched), silent, undefined, room), LimitError);
         assert.deepEqual(statements, []);
       }
 
-      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 133_168);
+      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 128_816);
 
       assert.equal(repacked, 17);
       await clonedAsGitHas(await newRepo(sql), git);

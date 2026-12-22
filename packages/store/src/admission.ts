@@ -1,5 +1,6 @@
-import { BASE_BYTES, CHECK_BYTES, CONTENT_ALLOWANCE_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, CONTENT_ALLOWANCE_BYTES, STAGED_FILE_BYTES, EDIT_BYTES, EXISTING_TREE_BYTES, DEFAULT_METER_ITEMS, EDITED_ENTRY_BYTES, PUSH_BYTES, READ_HELD_PER_BYTE, TIP_READ_BYTES, TREE_READ_BYTES, deflateBound, fileLimit, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, LEAST_ENTRY_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES, BASES_AHEAD_BYTES, WHOLE_BASE_BATCH_BYTES } from "./limits.js";
 import type { CommitSize } from "./commit.js";
+import type { TreesOnPaths } from "./trees.js";
 import type { Listing } from "./staged.js";
 import type { Limits } from "./seams.js";
 
@@ -48,7 +49,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
   switch (kind) {
     case "push":
       return limits.maxRefBytes + PUSH_HELD_BYTES + limits.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT * limits.maxFileBytes
-        + 2 * Math.max(STEP_BYTES, limits.maxFileBytes) + CHECK_BYTES + RUN_BYTES;
+        + 2 * Math.max(STEP_BYTES, limits.maxFileBytes) + CHECK_BYTES + RUN_BYTES + BASES_AHEAD_BYTES + WHOLE_BASE_BATCH_BYTES;
     case "unbundle":
       return worstCase("push", limits) + bodyBytes(limits.maxPushBytes);
     case "fetch":
@@ -83,6 +84,8 @@ export interface Tiers {
   two: TierTwo;
 }
 
+export type Budget = keyof TierBudget;
+
 const compressing = (bytes: number) => bytes + 2 * deflateBound(bytes);
 
 export function commitTiers(size: CommitSize, limits: Limits): Tiers {
@@ -90,8 +93,20 @@ export function commitTiers(size: CommitSize, limits: Limits): Tiers {
 
   return {
     one: { name: "one", edit: Math.min(EDIT_BYTES, 2 * (size.newState + EXISTING_TREE_BYTES)), treeBytes: TREE_READ_BYTES, tipBytes: TIP_READ_BYTES },
-    two: { name: "two", edit: 2 * (size.newState + DEFAULT_METER_ITEMS * EDITED_ENTRY_BYTES + 4 * trees), treeBytes: trees, tipBytes: limits.maxFileBytes },
+    two: { name: "two", edit: editing(size.newState, DEFAULT_METER_ITEMS, trees), treeBytes: trees, tipBytes: limits.maxFileBytes },
   };
+}
+
+const editing = (newState: number, entries: number, trees: number) => 2 * (newState + entries * EDITED_ENTRY_BYTES + 4 * trees);
+
+export function tierForTrees(size: CommitSize, limits: Limits, seen: TreesOnPaths, treesRefused: boolean): TierTwo {
+  const { one, two } = commitTiers(size, limits);
+  const trees = Math.min(PUSH_BYTES, seen.bytes + seen.below * limits.maxFileBytes);
+  const entries = Math.min(DEFAULT_METER_ITEMS, Math.ceil(trees / LEAST_ENTRY_BYTES));
+  const onlyTheRootRead = !treesRefused && seen.opened + seen.below <= 1;
+  const read = onlyTheRootRead ? one.treeBytes : (seen.opened + seen.below) * limits.maxFileBytes;
+
+  return { name: "two", edit: Math.min(two.edit, Math.max(one.edit, editing(size.newState, entries, trees))), treeBytes: Math.min(two.treeBytes, read), tipBytes: Math.min(two.tipBytes, one.tipBytes) };
 }
 
 export function tierReservation(size: CommitSize, limits: Limits, tier: Tier): number {
