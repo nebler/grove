@@ -40,20 +40,22 @@ starter with shadcn components (69 files) and five commits. The ranges are three
 | | An actor each | An actor each, made with Rivet's fork | One `grove-fleet` |
 |---|---:|---:|---:|
 | Disk an app | 292 KB | 74 KB | **35 KB** |
-| Memory added by opening 290 of 300 apps | 291-296 MB | 185-229 MB | **49-57 MB** |
-| Fix a file that 5 of 500 sleeping apps have | 9.4-9.6 s | | **0.9-1.0 s** |
-| Fix a file that all 500 have | 10.9-11.2 s | | **8.7-9.4 s** |
-| `git push`, median | 58-63 ms | 66-74 ms | 57-61 ms |
-| A small commit, median | **19-21 ms** | **19-20 ms** | 21-24 ms |
-| Make the 300 apps | **13.7-14.0 s** | 15.6-16.2 s | 25.6-25.9 s |
-| Commits a second, 60 apps writing without pause | **274-281** | | 84-94 |
+| Memory added by opening 290 of 300 apps | 289-304 MB | 186-222 MB | **29-57 MB** |
+| Fix a file that 5 of 500 sleeping apps have | 8.8-9.0 s | | **0.8-0.9 s** |
+| Fix a file that all 500 have | 10.7-11.2 s | | **7.3-7.5 s** |
+| `git push`, median | 57-60 ms | 63-65 ms | 54-57 ms |
+| A small commit, median | **18-19 ms** | **18-19 ms** | 20-21 ms |
+| Make the 300 apps | **13.4-13.8 s** | 15.5-16.9 s | 23.1-23.4 s |
+| Commits a second, 60 apps writing without pause | **255-281** | | 99-101 |
 
-So a fleet is smaller, and quick to search and fix, and it commits more slowly when many write at once. Spreading the apps over 4 fleets gave 171-180 commits a second and 8 gave
-186-195. A neighbour that commits 1,000 lines without pause raised another repository's commit from 22 to 36 ms; with an actor each it
-stayed at 19 ms.
+So a fleet is smaller, and quick to search and fix, and it commits more slowly when many write at once. One store runs
+its commits one after another. Spreading the apps over 4 fleets gave 197-203 commits a second and 8 gave 207-228. A neighbour that
+commits 1,000 lines without pause raised another repository's commit from 21 to 33 ms; with an actor each it stayed at 18 ms.
 
 Disk is the database's pages. The fork's figure is the pages that differ from its template, counted with the same store on
-`node:sqlite`, since Rivet does not report it. Memory is the resident size of the host and the engine.
+`node:sqlite`, since Rivet does not report it. Memory is the resident size of the host and the engine;
+the fleet's range takes in an earlier run too. A restarted engine began at 104 or at about 400 MB, by how full its own log was when it
+stopped, and its first clone then took 0.5 or 0.9 s.
 
 [`examples/fleet`](../../examples/fleet) has the programs: `bench.ts`, `busy.ts`, `fix.ts` and `fork-pages.ts`. Each reads its sample app
 from the folder `TEMPLATE_DIR` names.
