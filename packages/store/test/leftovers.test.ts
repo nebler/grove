@@ -134,7 +134,12 @@ describe("a gc of a clean repository collects what is in quarantine and walks no
 
         await clonedAsGitHas(fresh, git);
         await readsAsGitDoes(fresh, git, "f.txt", 12);
-        assert.equal(await fresh.needsGc(), !ended, `killed at ${n}`);
+        const left = await sql.execute("SELECT 1 FROM quarantine");
+
+        const needed = await fresh.needsGc();
+
+        assert.ok(needed || left.length === 0, `killed at ${n}`);
+        assert.ok(!ended || (!needed && left.length === 0));
 
         if (ended) {
           assert.ok(n > 5, `${n - 1} boundaries`);

@@ -110,17 +110,11 @@ export async function deleteMeta(d: Tx, k: MetaKey) {
 }
 
 export async function markGcNeeded(d: Tx) {
-  await setMeta(d, META.gcNeeded, "1");
+  await d.sql.write("askGc");
 }
 
 export async function forgetClean(d: Tx) {
   await deleteMeta(d, META.clean);
-}
-
-export async function markCleanIfSo(d: Tx) {
-  const [found] = await d.sql.fixed("dirty");
-
-  if (found && !found.dirty) await setMeta(d, META.clean, "1");
 }
 
 export const HEADS = "refs/heads/";

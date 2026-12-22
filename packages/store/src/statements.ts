@@ -256,6 +256,12 @@ export const STATEMENTS = {
 
   setMeta: write({ text: "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", widths: [META_VALUE, META_VALUE], params: (k: MetaKey, v: string) => [k, v] }),
   initMeta: write({ text: "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", widths: [META_VALUE, META_VALUE], params: (k: MetaKey, v: string) => [k, v] }),
+  askGc: write({ text: `INSERT INTO meta (k, v) VALUES (${quoted(META.gcNeeded)}, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v + 1 AS TEXT)`, params: none }),
+  gcAnswered: write({ text: `DELETE FROM meta WHERE k = ${quoted(META.gcNeeded)} AND v = ?`, params: (asked: string) => [asked] }),
+  cleanUnlessAskedAgain: write({
+    text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${CLEAN}, '1' WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = ${quoted(META.gcNeeded)} AND v IS NOT ?)`,
+    params: (asked: string | null) => [asked],
+  }),
   deleteMeta: write({ text: "DELETE FROM meta WHERE k = ?", params: (k: MetaKey) => [k] }),
   markCleanIfEmpty: write({
     text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${CLEAN}, '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
@@ -277,16 +283,10 @@ export const STATEMENTS = {
     params: (pack: number) => [pack, pack],
   }),
   askGcIfMostlyDead: write({
-    text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${quoted(META.gcNeeded)}, '1' FROM packs p WHERE p.id = ?
-      AND 2 * (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) <= p.bytes - ${PACK_HEADER_BYTES + PACK_TRAILER_BYTES}`,
+    text: `INSERT INTO meta (k, v) SELECT ${quoted(META.gcNeeded)}, '1' FROM packs p WHERE p.id = ?
+      AND 2 * (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) <= p.bytes - ${PACK_HEADER_BYTES + PACK_TRAILER_BYTES}
+      ON CONFLICT(k) DO UPDATE SET v = CAST(v + 1 AS TEXT)`,
     params: (pack: number) => [pack],
-  }),
-  dirty: fixed<{ dirty: number }, []>({
-    text: `SELECT EXISTS (SELECT 1 FROM quarantine)
-    OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
-    OR EXISTS (SELECT 1 FROM objects o WHERE EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(o.oid)))
-    OR EXISTS (SELECT 1 FROM located a JOIN located b ON b.oid = a.oid AND b.pack > a.pack) AS dirty LIMIT 2`,
-    limit: 2, params: none, most: one, columns: { dirty: NUMBER },
   }),
   looseMetrics: fixed<{ n: number; size: number; stored: number }, []>({
     text: "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects LIMIT 2",
@@ -326,7 +326,11 @@ export const STATEMENTS = {
     columns: { at: NUMBER, oid: ID, type: TYPE, size: NUMBER, len: NUMBER, baseAt: NUMBER, base: ID, basePack: NUMBER, baseEntry: NUMBER },
   }),
   packLive: write({ text: "UPDATE packs SET state = 'live' WHERE id = ?", params: (id: number) => [id] }),
-  packsDead: write({ text: "UPDATE packs SET state = 'dead' WHERE id IN (SELECT value FROM json_each(?))", params: (ids: number[]) => [JSON.stringify(ids)] }),
+  packsGoing: write({ text: "UPDATE packs SET state = 'quarantine' WHERE id IN (SELECT value FROM json_each(?))", params: (ids: number[]) => [JSON.stringify(ids)] }),
+  livePackIdsAfter: page<{ id: number }, [after: number]>({
+    text: `SELECT id FROM packs WHERE state = 'live' AND id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER },
+  }),
   gcObjectsAfter: page<{ k: string; oid: string; size: number; type: ObjectType }, [after: string]>({
     text: `SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { k: ID, oid: ID, size: NUMBER, type: TYPE },

@@ -209,8 +209,11 @@ back once that read settles or the idle limit passes, whichever is first, rather
 read as a generator's `return` would; what the read brings is dropped, and nothing it would have
 written exists, since a stream only reads. An export resolves its commit under its share when it
 opens and returns that commit's id with its files, so a commit that lands before its first read is
-not exported. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
-nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
+not exported. A seal and `clear` take it alone for all of their work. gc takes it alone in turns: it walks
+and plans without it, so requests read, store and move refs meanwhile, and holds it for each transaction
+that points or stores a base, for its last look and everything it deletes, and to swap a repack's
+packs (gc below). The lock serves waiters in arrival order. A second lock lets one gc, seal or `clear`
+run at a time. The order is admission, that lock, the repository's.
 
 Each public method acquires the lock once. If a method holding a share tried to acquire another
 behind a waiting GC, GC and the method would wait for each other. GC can run between HTTP calls
@@ -224,19 +227,24 @@ HTTP cancellation closes both the side-band wrapper and the underlying pack. The
 be cancelled before its first read, while the pack already holds a lock share.
 
 `Repository.gc` accepts a wait and defaults to 15 s. Under a process budget the same wait bounds
-the lock, and the admission wait is also capped by the budget's GC wait. With both defaults the
-full wait is at most 30 s and the brief one at most 2 s. The repository and workspace
+its first turn at the lock and its wait for another gc, and the admission wait is also capped by the
+budget's GC wait. A later turn waits 1 s, then leaves the queue for 1 s so what queued behind it runs,
+up to 60 times, and then waits 15 s once (`GC_TURN_WAIT_MS`, `GC_TURN_PAUSE_MS`, `GC_TURNS`). The repository and workspace
 actors have a separate 10 minute action timeout. Rivet starts with a 1 s wait to limit how long readers queue behind an
-attempt that cannot get the lock promptly. On timeout, gc leaves the queue and returns "deferred"
-without writing to the database. After 60 deferrals since the last successful gc, Rivet asks for
+attempt that cannot get the lock promptly. On timeout, gc leaves the queue and returns "deferred". Before
+its first turn it has written nothing; a gc that gives up at a later turn has stored some bases whole or
+left an unfinished repack in quarantine, as a crash there would, and the next gc finishes. After 60 deferrals since the last successful gc, Rivet asks for
 the full 15 s wait. The count lives in durable actor state and survives sleep. A collection error
 preserves the count. Rivet retries after 60 s. On wake it brings any needed gc forward to recover
 quarantined objects promptly. At the regular retry interval, a steady stream of 2 to 10 s clones
 can put off collection for about an hour where the full wait would have collected on the first
 try. A reader queued behind a waiting gc spends up to 1 s there in the brief phase and up to 15 s
-in the full phase. Once gc acquires the lock, the reader waits for collection to finish.
+in the full phase. Once gc has a turn, the reader waits for that turn to end, not for the walk. The last
+turn is as long as what there is to delete and what arrived since the walk began.
 
-*Tests:* "gc defers at the requested wait and releases a queued read without changing the database"
+*Tests:* `gc-meanwhile.test.ts`: "a gc of a deleted branch while other requests run" (eight kinds of
+request, each begun before one after another of the gc's statements; git judges what landed, and what the
+next gc leaves) and "pushes land while it walks, however long that takes". "gc defers at the requested wait and releases a queued read without changing the database"
 and "gc waits the full 15 seconds by default" (`gc.test.ts`).
 "gc gets the full wait after 60 deferrals across wakes 45 seconds apart" (`upkeep.test.ts`).
 "a fetch planned before its branch is deleted still sends its whole pack; the gc waiting for it
@@ -1032,16 +1040,29 @@ pack of everything they reach, made by `send`) and `unbundle`s it as a push (`re
 seals. A source over the clone cap fails with INVALID_INPUT and nothing is left under the name. A
 clone whose request fails starts over once, on a new incarnation.
 
-**gc** (`gc.ts`), holding the lock alone. While `clean` is set, every object out of quarantine is
+**gc** (`gc.ts`). While `clean` is set, every object out of quarantine is
 reached by a ref and stored once, so what is in quarantine is the garbage, all of it. Such a gc walks
-nothing (`planLeftovers`): it plans from the quarantine table, the live packs that hold an id of it and
+nothing (`planLeftovers`) and does all but step 7's copying in one turn at the lock: it plans from the quarantine table, the live packs that hold an id of it and
 the packs no push published, does steps 2 and 5 to 8 below, and never forgets the mark. Its cost follows
 what was refused since the last gc and what step 7 rewrites, not the repository, and its result counts no
 reachable objects (`reachable` is null). A crash leaves quarantine rows until the rows they name are gone,
 so the stored copy refuses and the next gc is asked for. *Tests:* `leftovers.test.ts`: "runs as many
 statements for 60 commits of history as for 5", "stores whole the deltas that lean on what dies, and those
 further down their chains stay deltas" and "killed at each of its transactions, it leaves every clone and
-read as git has them, and says gc is needed until one ends". Without the mark gc walks:
+read as git has them, and says gc is needed until one ends". Without the mark gc walks, steps 1 and 2
+beside other requests.
+
+What lands meanwhile can make a dead object live (a branch put back, a blob resent) or lean on one (a
+push's delta whose base is dying). A walk of everything goes on from new tips once it is done
+(`Marking.more`, `walk::Reach`), asking only for what it has not seen. So gc's last turn first walks on
+from the refs as they are, plans the live packs it has not seen (`planArrivals`), and plans again
+every pack with an entry the walk now reaches (`replanRevived`), storing or pointing what those need. Only
+then does it delete, and nothing can land before it ends. An object stored after the plan is in no
+plan, so it is not deleted; if nothing reaches it, the move that left it asked for a gc. `gcNeeded`
+counts how often gc was asked for: gc reads it before it walks and clears it, or sets `clean`, only
+if it has not changed. If the walk meets an absent object, which a repack or a gc by an older
+version may have moved under it, gc starts over in one turn. *Tests:* `gc-meanwhile.test.ts`, and
+"over_everything_a_finished_walk_goes_on_from_new_tips_and_asks_for_nothing_twice" (`walk_crafted.rs`).
 
 1. Mark: walk from every ref; every other object and packed entry is dead
    (`format/marked.ts`, driving the Rust core's `walk::Reach` over everything and its `mark`). A

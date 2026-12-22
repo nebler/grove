@@ -265,7 +265,7 @@ Every core error carries `blame` (`CodedError`):
 
 ### gc's marking (`format/marked.ts`)
 
-`mark` drives `ReachWalk` (`Scope::Everything`) unmetered while gc holds the repository lock alone:
+`mark` drives `ReachWalk` (`Scope::Everything`) unmetered while other requests run (design.md, gc), and walks on from the refs of the moment (`more`) once gc holds the repository lock:
 
 1. Hands refs in pages of 2,000, steps 400 ids at a time (`lookUp`), answers blobs without reading them (`b`), inflates commits/trees/tags into `Answers` (up to `RUN_BYTES`), and marks absent ids missing.
 2. Pages stored objects, loose and each live pack's index rows (with `type`, asked via `walk.mark`), the outside bases packed deltas name, and quarantine (asked via `walk.reached`).

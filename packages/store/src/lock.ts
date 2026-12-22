@@ -1,5 +1,9 @@
 type Release = () => void;
 
+export type Hold = <T>(work: () => Promise<T>) => Promise<T>;
+
+export const alreadyHeld: Hold = (work) => work();
+
 interface Waiter {
   alone: boolean;
   grant: (release: Release) => void;
@@ -12,6 +16,14 @@ export class Lock {
 
   share(): Promise<Release> {
     return new Promise((grant) => this.#enqueue({ alone: false, grant }));
+  }
+
+  aloneNow(): Release | null {
+    if (this.#alone || this.#shares > 0 || this.#queue.length > 0) return null;
+
+    this.#alone = true;
+
+    return this.#releaser(true);
   }
 
   alone(ms = Infinity): Promise<Release | null> {

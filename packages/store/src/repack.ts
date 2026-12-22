@@ -2,6 +2,7 @@ import { GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, REPACK_BYTES, REPACK_PACKS
 import { createHash } from "node:crypto";
 import { type Db, runs } from "./db.js";
 import type { ObjectType } from "./format/objects.js";
+import type { Hold } from "./lock.js";
 import { PACK_HEADER_BYTES, PACK_TRAILER_BYTES } from "./format/pack.js";
 import { packHeader } from "./format/pack-write.js";
 import { type NewEntry, PackWriter, deletePack, putLocated, withBaseId, withDistance } from "./packs.js";
@@ -164,7 +165,7 @@ async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<nu
   if (own.length !== pack.rows) throw new Error(`pack ${pack.id} holds ${own.length} entries, not the ${pack.rows} gc counted`);
 }
 
-export async function repack(d: Db, forkedAt: number): Promise<Repacked> {
+export async function repack(d: Db, forkedAt: number, hold: Hold): Promise<Repacked> {
   const { sources, more } = await chosen(d, forkedAt);
 
   if (!sources.length) return { packs: 0, more };
@@ -189,10 +190,10 @@ export async function repack(d: Db, forkedAt: number): Promise<Repacked> {
 
   if (id === undefined) throw new Error("a repack wrote no pack");
 
-  await d.transaction(async (tx) => {
+  await hold(() => d.transaction(async (tx) => {
     await tx.sql.write("packLive", id);
-    await tx.sql.write("packsDead", sources.map((p) => p.id));
-  });
+    await tx.sql.write("packsGoing", sources.map((p) => p.id));
+  }));
 
   for (const p of sources) await deletePack(d, p.id);
 
