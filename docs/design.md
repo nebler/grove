@@ -215,7 +215,9 @@ that points or stores a base, for its last look and everything it deletes, and t
 packs (gc below). The lock serves waiters in arrival order. A second lock lets one gc, seal or `clear`
 run at a time. A database in the host's own process may answer every statement at once, so gc also lets
 the event loop turn before a statement once 10 ms have passed (`GC_YIELD_MS`), or the host could not
-take a request to give the lock to ("the host's event loop turns while it walks …",
+take a request to give the lock to. While a request holds a share it also waits up to 20 ms more
+(`GC_ASIDE_MS`), so a push of many statements does not wait for a piece of gc between each two, and gc
+under steady traffic still does a third of its pace ("the host's event loop turns while it walks …",
 `gc-meanwhile.test.ts`). The order is admission, that lock, the repository's.
 
 Each public method acquires the lock once. If a method holding a share tried to acquire another

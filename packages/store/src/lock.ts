@@ -18,6 +18,10 @@ export class Lock {
     return new Promise((grant) => this.#enqueue({ alone: false, grant }));
   }
 
+  get shared(): boolean {
+    return this.#shares > 0;
+  }
+
   aloneNow(): Release | null {
     if (this.#alone || this.#shares > 0 || this.#queue.length > 0) return null;
 

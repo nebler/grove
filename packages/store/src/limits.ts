@@ -27,6 +27,7 @@ export const GC_TURN_WAIT_MS = 1_000;
 export const GC_TURN_PAUSE_MS = 1_000;
 export const GC_TURNS = 60;
 export const GC_YIELD_MS = 10;
+export const GC_ASIDE_MS = 20;
 export const DRAIN_DEADLINE_MS = 5_000;
 export const FETCH_BODY_TIMEOUT_MS = 10_000;
 export const PUSH_BODY_TIMEOUT_MS = 8 * 60_000;
