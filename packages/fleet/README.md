@@ -39,18 +39,18 @@ starter with shadcn components (69 files) and five commits. The ranges are three
 
 | | An actor each | An actor each, made with Rivet's fork | One `grove-fleet` |
 |---|---:|---:|---:|
-| Disk an app | 284 KB | 74 KB | **35 KB** |
-| Memory added by opening 290 of 300 apps | 280-291 MB | 191-220 MB | **44-60 MB** |
-| Fix a file that 5 of 500 sleeping apps have | 8.9-9.4 s | | **0.9-1.1 s** |
-| Fix a file that all 500 have | 10.5-11.0 s | | **8.4-8.7 s** |
-| `git push`, median | 58-70 ms | 62-68 ms | 64-74 ms |
-| A small commit, median | **18-20 ms** | **17-19 ms** | 23-26 ms |
-| Make the 300 apps | **13.7-14.0 s** | 15.8-16.7 s | 24.8-27.7 s |
-| Commits a second, 60 apps writing without pause | **258-271** | | 84-91 |
+| Disk an app | 292 KB | 74 KB | **35 KB** |
+| Memory added by opening 290 of 300 apps | 291-296 MB | 185-229 MB | **49-57 MB** |
+| Fix a file that 5 of 500 sleeping apps have | 9.4-9.6 s | | **0.9-1.0 s** |
+| Fix a file that all 500 have | 10.9-11.2 s | | **8.7-9.4 s** |
+| `git push`, median | 58-63 ms | 66-74 ms | 57-61 ms |
+| A small commit, median | **19-21 ms** | **19-20 ms** | 21-24 ms |
+| Make the 300 apps | **13.7-14.0 s** | 15.6-16.2 s | 25.6-25.9 s |
+| Commits a second, 60 apps writing without pause | **274-281** | | 84-94 |
 
-So a fleet is smaller, and quick to search and fix, and it writes more slowly. Spreading the apps over 4 fleets gave 169-175 commits a second and 8 gave
-180-191. A neighbour that commits 1,000 lines without pause raised another repository's commit from 22 to 37 ms; with an actor each it
-stayed at 18 ms.
+So a fleet is smaller, and quick to search and fix, and it commits more slowly when many write at once. Spreading the apps over 4 fleets gave 171-180 commits a second and 8 gave
+186-195. A neighbour that commits 1,000 lines without pause raised another repository's commit from 22 to 36 ms; with an actor each it
+stayed at 19 ms.
 
 Disk is the database's pages. The fork's figure is the pages that differ from its template, counted with the same store on
 `node:sqlite`, since Rivet does not report it. Memory is the resident size of the host and the engine.
