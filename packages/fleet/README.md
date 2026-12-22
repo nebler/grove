@@ -21,6 +21,8 @@ await fleet.replaceEverywhere({ oid, content: fixed, message: "Security fix" });
 `create`, `fork` and `repository` return an ordinary [`Repository`](../store/README.md): files, history, `git clone` and `git push`
 work as they do for a repository with a database of its own.
 
+[`demo/fix-everywhere`](../../demo/fix-everywhere) shows that last call on 500 small websites.
+
 | Call | What it does |
 |---|---|
 | `migrate()` | Makes the tables. Call it in Rivet's `onMigrate`. |
@@ -29,7 +31,7 @@ work as they do for a repository with a database of its own.
 | `repository(name)` | The repository of that name, or `NotFoundError`. |
 | `remove(name)` | Deletes it. What others hold stays. If it is cut short, call it again. |
 | `everHeld(oid)` | The names of the repositories that hold a file, in any version, by its git id. |
-| `replaceEverywhere({ oid, content, message, author? })` | Commits a new content for that file to the default branch of each repository whose newest commit has it. Returns `{ replaced, failed }`. Safe to run again. |
+| `replaceEverywhere({ oid, content, message, author? }, { onReplaced? })` | Commits a new content for that file to the default branch of each repository whose newest commit has it. Returns `{ replaced, failed }`, and calls `onReplaced` as each commit lands. Safe to run again. |
 | `metrics()` | Repositories, objects held and stored, and the database's size. |
 
 ## Measured

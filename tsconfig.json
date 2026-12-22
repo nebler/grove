@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["packages/*/src", "packages/*/test", "packages/*/scripts", "examples/workspace", "examples/fleet", "demo/workspace", "crates/*/test", "crates/*/scripts", "test", "scripts"]
+  "include": ["packages/*/src", "packages/*/test", "packages/*/scripts", "examples/workspace", "examples/fleet", "demo/fix-everywhere", "demo/workspace", "crates/*/test", "crates/*/scripts", "test", "scripts"]
 }

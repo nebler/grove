@@ -1,7 +1,7 @@
 import { type Admission, InputError, type Limits, NotFoundError, Repository, type Row, type Sql } from "grove-store";
 import { copyRepository } from "./copy.js";
 import { removeObjects } from "./remove.js";
-import { type ReplaceResult, type Replacement, replaceEverywhere } from "./replace.js";
+import { type ReplaceOptions, type ReplaceResult, type Replacement, replaceEverywhere } from "./replace.js";
 import { FLEET_SCHEMA, FLEET_STATISTICS, HAS_STATISTICS } from "./schema.js";
 import { groupedSql } from "./group.js";
 import { scopedSql } from "./scope.js";
@@ -164,8 +164,8 @@ export class Fleet {
     return rows.map((r) => r.name);
   }
 
-  async replaceEverywhere(replacement: Replacement): Promise<ReplaceResult> {
-    return replaceEverywhere(await this.everHeld(replacement.oid), (name) => this.repository(name), replacement);
+  async replaceEverywhere(replacement: Replacement, options: ReplaceOptions = {}): Promise<ReplaceResult> {
+    return replaceEverywhere(await this.everHeld(replacement.oid), (name) => this.repository(name), replacement, options);
   }
 
   async metrics(): Promise<FleetMetrics> {

@@ -94,6 +94,9 @@ jobs:
           RIVET_RUN_SERVICES: "0"
         run: pnpm --dir demo/workspace test
 
+      - name: Fix-everywhere demo on a real engine
+        run: pnpm --dir demo/fix-everywhere test
+
   rivetkit-native-http:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

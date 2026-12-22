@@ -5,3 +5,4 @@ data/
 target/
 *.node
 *.tsbuildinfo
+demo/fix-everywhere/replay.html

@@ -908,7 +908,8 @@ the tables of a repository's own database.
 - **`replaceEverywhere` commits a file's replacement to the default branch of each repository whose tip has it**, 64 at a time, each
   with `expect`, so a commit that lands meanwhile is kept. Equal folders are read once for all repositories. A repository it cannot
   change is listed with the reason and does not stop the others: over 1,000 paths, a path over 4,096 bytes, folders 256 deep or over
-  4 MiB of them. Links and submodules are left alone. Run again, it does what is left. *Tests:* `replace.test.ts`.
+  4 MiB of them. Links and submodules are left alone. Run again, it does what is left.
+  `onReplaced` hears of each commit once it can be read, and what it throws is ignored, since the commit has landed. *Tests:* `replace.test.ts`.
 
 The planner is told each table's shape by fixed rows in `sqlite_stat1` (`FLEET_STATISTICS`), so that a lookup by id starts from the ids
 asked for. Without them SQLite read all a repository holds.

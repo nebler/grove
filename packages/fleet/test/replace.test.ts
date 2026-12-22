@@ -72,6 +72,24 @@ it("a repository that cannot be changed is reported, and the others are changed"
   assert.deepEqual({ replaced: replaced.map((r) => r.name), failed }, { replaced: ["a"], failed: [{ name: "closed", reason: "repository is read-only" }] });
 });
 
+it("each replacement is reported once its commit can be read, and a report that throws changes nothing", async () => {
+  const f = await fleet();
+  const told: string[] = [];
+
+  for (const name of ["a", "b"]) await appOf(f, name, { "v.ts": BAD });
+
+  const { replaced, failed } = await f.replaceEverywhere(FIX, {
+    onReplaced: ({ name, commit }) => {
+      told.push(`${name} ${commit}`);
+      throw new Error("the listener is gone");
+    },
+  });
+
+  const tips = await Promise.all(["a", "b"].map(async (name) => `${name} ${await (await f.repository(name)).resolve("main")}`));
+
+  assert.deepEqual({ told: told.toSorted(), replaced: replaced.length, failed }, { told: tips, replaced: 2, failed: [] });
+});
+
 it("a commit that lands while the file is being replaced is kept, and the file is replaced on top of it", async () => {
   const f = await fleet();
   const apps = await Promise.all(Array.from({ length: 40 }, (_, i) => appOf(f, `r${String(i).padStart(2, "0")}`, { "v.ts": BAD, "n.ts": `${i}\n` })));

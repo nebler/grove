@@ -72,6 +72,9 @@ there and compare `git log --oneline` with the three fork commits and the shared
 GitHub Pages serves the root of `gh-pages`. To publish a reviewed revision from the repository root,
 use `git subtree push --prefix=demo/replay origin gh-pages`. Only the replay directory goes on that branch.
 
+`demo/replay/fix-everywhere/index.html` is a recording of the [fix-everywhere demo](../demo/fix-everywhere/README.md#a-recording). Record it again when that
+demo's `page.html` changes.
+
 ## The Rust format layer in the store
 
 grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack ingestion, and graph walks live in the Rust crate `crates/format` (the core), called through its Node addon `crates/format-napi`.

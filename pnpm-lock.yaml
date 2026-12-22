@@ -29,6 +29,24 @@ importers:
 
   crates/format-napi: {}
 
+  demo/fix-everywhere:
+    dependencies:
+      grove-fleet:
+        specifier: workspace:*
+        version: link:../../packages/fleet
+      grove-git:
+        specifier: workspace:*
+        version: link:../../packages/git
+      grove-store:
+        specifier: workspace:*
+        version: link:../../packages/store
+      rivetkit:
+        specifier: 3.1.1
+        version: 3.1.1
+      tsx:
+        specifier: 4.19.2
+        version: 4.19.2
+
   demo/workspace:
     dependencies:
       grove-rivet:

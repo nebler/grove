@@ -35,6 +35,10 @@ export interface ReplaceResult {
   failed: Failed[];
 }
 
+export interface ReplaceOptions {
+  onReplaced?: (replaced: Replaced) => void;
+}
+
 interface Place {
   path: string;
   mode: FileChange["mode"];
@@ -178,7 +182,15 @@ const replacedIn = (first: Found, places: Places, { content, message, author }: 
   return { name, commit, paths: found.places.map((p) => p.path) };
 });
 
-export async function replaceEverywhere(names: string[], open: (name: string) => Promise<Repository>, replacement: Replacement): Promise<ReplaceResult> {
+function tell(onReplaced: ReplaceOptions["onReplaced"], replaced: Replaced): void {
+  try {
+    onReplaced?.(replaced);
+  } catch {
+    return;
+  }
+}
+
+export async function replaceEverywhere(names: string[], open: (name: string) => Promise<Repository>, replacement: Replacement, { onReplaced }: ReplaceOptions = {}): Promise<ReplaceResult> {
   const places = new Places(replacement.oid);
   const result: ReplaceResult = { replaced: [], failed: [] };
 
@@ -197,7 +209,13 @@ export async function replaceEverywhere(names: string[], open: (name: string) =>
   for (let start = 0; start < names.length; start += AT_ONCE) {
     const found = await each(names.slice(start, start + AT_ONCE), (name) => name, async (name) => foundIn(await open(name), name, places));
 
-    result.replaced.push(...await each(found, (f) => f.name, (f) => replacedIn(f, places, replacement)));
+    result.replaced.push(...await each(found, (f) => f.name, async (f) => {
+      const replaced = await replacedIn(f, places, replacement);
+
+      if (replaced) tell(onReplaced, replaced);
+
+      return replaced;
+    }));
   }
 
   return result;

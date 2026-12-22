@@ -1,6 +1,7 @@
 packages:
   - packages/*
   - crates/format-napi
+  - demo/fix-everywhere
   - demo/workspace
   - examples/fleet
 

@@ -6,4 +6,4 @@ export { scopedSql } from "./scope.js";
 
 export { replaceEverywhere } from "./replace.js";
 
-export type { ReplaceResult, Replaced, Replacement } from "./replace.js";
+export type { ReplaceOptions, ReplaceResult, Replaced, Replacement } from "./replace.js";
