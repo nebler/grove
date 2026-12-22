@@ -1,4 +1,4 @@
-import { GC_DELETE_BATCH_BYTES, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, GC_PLAN_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { GC_DELETE_BATCH_BYTES, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, GC_PLAN_BYTES, READ_BATCH_IDS, UNPACK_FREE_BYTES, UNPACK_GROWTH } from "./limits.js";
 import { publish } from "./connected.js";
 import { Db, type Sized, type Tx } from "./db.js";
 import { withHandle } from "./format/addon.js";
@@ -147,7 +147,14 @@ function ids(packed: Buffer): string[] {
   return out;
 }
 
-async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
+function unpacksSmall(rows: Entry[]): boolean {
+  const size = rows.reduce((n, r) => n + r.size, 0);
+  const packed = rows.reduce((n, r) => n + r.len, 0);
+
+  return size <= UNPACK_FREE_BYTES + UNPACK_GROWTH * packed;
+}
+
+async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number, unpackRows: number) {
   const rows = plan.kept<Entry>();
   const dead = new Set<number>();
   const copy = new Set<number>();
@@ -201,13 +208,15 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
 
   for (const r of rows) if (kept(r)) fateOf(r);
 
+  const unpack = rows.length <= unpackRows && unpacksSmall(rows.all().filter(kept));
+
   plan.reachable += rows.length - dead.size - copy.size;
   plan.entries("dead", rows.all().filter((r) => dead.has(r.at)));
   plan.entries("copies", rows.all().filter((r) => copy.has(r.at)));
-  plan.entries("doomed", rows.all().filter((r) => kept(r) && lost.get(r.at) === true));
+  plan.entries("doomed", rows.all().filter((r) => kept(r) && (unpack || lost.get(r.at) === true)));
 }
 
-async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
+async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number, unpackRows: number): Promise<GcPlan> {
   const marking: Marking = await chosen(d);
   const plan = new GcPlan(maxPlanBytes);
 
@@ -230,7 +239,7 @@ async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promis
           liveRows += rows;
           largestPack = Math.max(largestPack, rows);
           plan.spend(PLANNED_ENTRY_BYTES);
-          await planPack(d, marking, plan, id);
+          await planPack(d, marking, plan, id, unpackRows);
         } else {
           plan.idlePacks.push(id, PLANNED_ENTRY_BYTES);
           plan.deleted += rows;
@@ -314,10 +323,10 @@ async function rematerialize(d: Db, doomed: readonly Entry[]) {
 
 const emptyPacks = (d: Db) => d.sql.page("emptyLivePacks");
 
-export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
+export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES, unpackRows = 0): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  const plan = await planCollection(d, chosen, maxPlanBytes);
+  const plan = await planCollection(d, chosen, maxPlanBytes, unpackRows);
   const { reachable, deleted, dead, live } = plan;
 
   if ((await d.meta(META.clean)) !== null) await d.transaction(forgetClean);

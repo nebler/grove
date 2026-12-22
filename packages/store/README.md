@@ -63,7 +63,7 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 | upkeep | `init({ defaultBranch, readOnly? })`, `migrate()` | Create the tables and settings (safe to call again); bring an older database's tables up to date. |
 | upkeep | `settings()`, `seal({ readOnly, defaultBranchOnly })` | Read the settings; make the repository read-only, drop every ref but the default branch, or both. |
 | upkeep | `needsGc()`, `gc(waitMs?)` | Whether a ref that moved or was deleted, or a write that failed, may have left objects to collect; collect them. |
-| upkeep | `metrics()`, `clear()` | Count objects and bytes; empty the repository for good. |
+| upkeep | `metrics()`, `clear(first?)` | Count objects and bytes; empty the repository for good, after `first`, if given, has run with nobody else in the repository. |
 | upkeep | `Admission`, `minBudget`, `worstCase` | A class and two functions: a memory budget shared by the repositories of one process. |
 
 Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved), `InputError` (a bad argument), `LimitError` and `BusyError` (over a limit, or the budget is full), `NotFoundError` (no commit at a ref `diff` or `exportFiles` was given, or at a `log` cursor), `ReadOnlyError`.

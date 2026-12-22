@@ -1,0 +1,18 @@
+{
+  "name": "grove-fleet-example",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A thousand Git repositories in one Rivet actor, beside one actor a repository",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "tsx --test --test-force-exit fleet.test.ts"
+  },
+  "dependencies": {
+    "grove-fleet": "workspace:*",
+    "grove-git": "workspace:*",
+    "grove-store": "workspace:*",
+    "rivetkit": "3.1.1",
+    "tsx": "4.19.2"
+  }
+}

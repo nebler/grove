@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
+import { fleetNeighbour } from "../../fleet/test/neighbour.js";
 
 export interface MemoryOptions {
   from?: string;
@@ -55,6 +56,10 @@ function statementsOf(db: DatabaseSync): Statements {
 }
 
 export function memorySql(opts: MemoryOptions = {}): Sql {
+  return process.env.GROVE_FLEET === "1" ? fleetNeighbour(plainSql(opts)) : plainSql(opts);
+}
+
+function plainSql(opts: MemoryOptions): Sql {
   const db = new DatabaseSync(":memory:");
 
   if (opts.from !== undefined) {

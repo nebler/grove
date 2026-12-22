@@ -34,6 +34,8 @@ export interface RepositoryOptions {
   limits?: Limits;
   admission?: Admission;
   streamIdleMs?: number;
+  unpackRows?: number;
+  cacheOf?: Repository;
 }
 
 async function checkNotDeleted(d: Db) {
@@ -126,13 +128,16 @@ export class Repository {
   readonly limits: Limits;
   readonly admission: Admission | undefined;
   readonly #lock = new Lock();
-  readonly #cache = new PackCache();
+  readonly #cache: PackCache;
   readonly #idleMs: number;
+  readonly #unpackRows: number;
 
   constructor(sql: Parameters<typeof gateOf>[0], opts: RepositoryOptions = {}) {
     this.#sql = gateOf(sql);
     this.#log = opts.log ?? silent;
     this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
+    this.#unpackRows = opts.unpackRows ?? 0;
+    this.#cache = opts.cacheOf ? opts.cacheOf.#cache : new PackCache();
     this.#hooks = opts.hooks ?? {};
     this.limits = opts.limits ?? defaultLimits;
 
@@ -607,7 +612,7 @@ export class Repository {
       if (release === null) return { deferred: "requests under way" };
 
       try {
-        return await collectGarbage(this.#sql, this.#log);
+        return await collectGarbage(this.#sql, this.#log, undefined, undefined, this.#unpackRows);
       } finally {
         release();
       }
@@ -616,8 +621,11 @@ export class Repository {
     }
   }
 
-  clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1")));
+  clear(first: () => Promise<void> = () => Promise.resolve()): Promise<void> {
+    return this.#alone(async () => {
+      await first();
+      await clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1"));
+    });
   }
 
   metrics(): Promise<Metrics> {

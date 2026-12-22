@@ -785,6 +785,55 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
   so a fetch, a clone and an ls-remote each reach the repository actor once less. Any other
   advertisement, and that one without read access (the actor's 401), goes to the actor.
 
+## Many repositories in one database (`grove-fleet`)
+
+[`packages/fleet`](../packages/fleet) keeps many repositories in one SQLite database, on Rivet in one actor, and stores an object they
+share once. Each is an ordinary `Repository`: `scopedSql` hands it a database in which it is alone, by rewriting each statement of
+`statements.ts` to one repository's rows. A statement it has no scoped form for is refused, not run as it is. The store's own tests
+run against it with `GROVE_FLEET=1`, beside two neighbours whose rows mislead whoever reads them; the 13 that fail set up or inspect
+the tables of a repository's own database.
+
+- **A repository reads and changes its own rows alone.** `fleet_held` says which repository holds which object, and a read joins it.
+  An object another repository holds is, to this one, an object nobody has: by id, in a fetch, as a branch's tip, or named in a push
+  that does not send it. What still tells is time: a write of bytes a neighbour stores writes fewer pages. Put repositories whose
+  owners must not learn even that in stores of their own.
+  *Tests:* "by id, by a fetch, by a branch, or by a push that names them without sending them" (`fleet.test.ts`), and "no statement of
+  the store, scoped to one repository, scans a table all repositories share" (`plans.test.ts`).
+- **Two objects are one only if their SHA-256 is.** An object's git id is a SHA-1, and the core's hash does not detect collisions, so
+  `fleet_pool` is unique on the id and the SHA-256 of type, size and body, taken from the bytes stored. A planted collision stays its
+  planter's. *Test:* "a planted object with a colliding SHA-1 id is not read by a neighbour that stores the real one".
+- **An object goes with its last holder**, in the transaction that takes it from that holder.
+  *Test:* "keeps one copy of a template, and drops an object with its last holder".
+- **gc unpacks small packs** (`unpackRows`), since only an object stored alone can be shared. It leaves a pack whose objects take
+  more than 64 KiB and 8 times the pack's bytes, or a push of 100 versions of a 4 MB file would grow from 4 MiB to 386 MiB.
+  *Test:* "gc leaves a pack whose objects would take far more room unpacked".
+- **Transactions that arrive together share a commit** (`groupedSql`). Rivet answers a commit once it is durable, about 7.6 of the
+  11 ms a small commit took, and an actor waits for one at a time. Each transaction runs in a savepoint of the shared one and is
+  answered after the shared commit; one that fails is rolled back alone. A group closes at 64 transactions, 8 MiB of parameters or
+  25 ms, so a reader waits no longer than that and one commit. If the commit fails, all of them do. A handle refuses statements once
+  its transaction has ended, so none lands among a neighbour's. *Tests:* `group.test.ts`.
+- **A fork copies rows, not contents**, in one transaction: which objects are held, refs, settings, live packs. It is writable though
+  its source is read-only. A source of over 20,000 unpacked objects or 32 MiB of packs is refused, as its copy might pass the 32,768
+  pages Rivet takes in one transaction. *Tests:* "a fork" (`fleet.test.ts`).
+- **A removal can stop anywhere and be repeated.** It marks the repository `emptied`, which refuses every write, then deletes 500
+  objects a transaction, then the rest and the name. The objects of one repository lie all over the shared table, so in one
+  transaction 60,000 of them touched 34,837 pages. Whoever still holds the `Repository` is refused from then on.
+  *Tests:* "a removed repository" (`fleet.test.ts`).
+- **One name is one `Repository`** while anything uses it, a clone still being sent included: its lock is what keeps gc from a pack
+  being read. The fleet keeps the 64 used last and finds others through a weak reference to their `Sql`, which a stream holds. All
+  share one pack cache; pack ids are never reused. *Tests:* "a repository in use is the same one …" and "gc waits for a clone still
+  being sent …".
+- **`replaceEverywhere` commits a file's replacement to the default branch of each repository whose tip has it**, 64 at a time, each
+  with `expect`, so a commit that lands meanwhile is kept. Equal folders are read once for all repositories. A repository it cannot
+  change is listed with the reason and does not stop the others: over 1,000 paths, a path over 4,096 bytes, folders 256 deep or over
+  4 MiB of them. Links and submodules are left alone. Run again, it does what is left. *Tests:* `replace.test.ts`.
+
+The planner is told each table's shape by fixed rows in `sqlite_stat1` (`FLEET_STATISTICS`), so that a lookup by id starts from the ids
+asked for. Without them SQLite read all a repository holds.
+
+**Limits.** One actor runs one transaction at a time, so repositories that write much at once belong in several stores. A repository
+with a long history of large files gains nothing here and is better in a database of its own.
+
 ## The paths
 
 **Push** (`git push`)
