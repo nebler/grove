@@ -969,8 +969,11 @@ its chains are as deep as the pushers made them, which git's index-pack takes.
 When the mark changes, all in the transaction of the change, so a crash never leaves a stale mark:
 - An empty repository is clean (`initSettings`). A repository made before the mark is not until gc.
 - Every ref transaction (`moveRefs`: pushes, file-API commits, `updateRefs`, a seal's drops, a
-  clone's bundle) forgets the mark if a move left history no ref reaches (a deletion, a force-push:
-  the moves that set `gcNeeded`). A push or a file-API commit that leaves objects in quarantine
+  clone's bundle) forgets the mark if a move may have left history no ref reaches (a deletion, a
+  force-push: the moves that set `gcNeeded`). It has not if every tip it left is still a ref's, or is an
+  ancestor of the default branch or of a branch the same transaction moved, found within 4,096 commits
+  of the parent index (`tipsStillReached`): a merged branch deleted, or a branch fast-forwarded to
+  commits pushed before, needs no gc (`merged-branches.test.ts`). A push or a file-API commit that leaves objects in quarantine
   (a move refused) keeps the mark but makes the stored copy refuse until gc, by the `quarantine` test
   of the snapshot. A push stopped before its refs leaves a pack in quarantine, which no snapshot reads.
 - A pack that a ref transaction makes live may hold objects already stored (git resends an object that

@@ -85,6 +85,7 @@ export const PARENT_ROW_BYTES = 150;
 export const DELTA_BASE_BATCH_IDS = 4096;
 export const FIXED_READ_ROWS = DELTA_BASE_BATCH_IDS;
 export const ANCESTOR_PAGE_IDS = 4096;
+export const LEFT_TIP_COMMITS = 4096;
 export const REACH_AHEAD_IDS = 32;
 export const REACH_AHEAD_BYTES = 1 << 20;
 export const REACH_AHEAD_TRIES = 2;

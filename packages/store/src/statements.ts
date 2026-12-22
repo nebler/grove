@@ -1,4 +1,4 @@
-import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES, FREE_WHOLE_BASE_BYTES, WHOLE_BASE_ROWS } from "./limits.js";
+import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LEFT_TIP_COMMITS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES, FREE_WHOLE_BASE_BYTES, WHOLE_BASE_ROWS } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
 import { PACK_HEADER_BYTES, PACK_TRAILER_BYTES } from "./format/pack.js";
 import type { Row, SqlValue } from "./sql.js";
@@ -630,6 +630,13 @@ export const STATEMENTS = {
     columns: { oid: ID }, sized: {},
     charge: (_, fit) => ({ bytes: fit * PARENT_INDEX_ID_COST_BYTES }),
     used: (rows) => rows.length * PARENT_INDEX_ID_COST_BYTES,
+  }),
+  tipsStillReached: fixed<{ oid: string }, [oids: string[], movedTo: string[]]>({
+    text: `WITH RECURSIVE near(oid) AS (
+        SELECT oid FROM refs WHERE name IN (SELECT value FROM json_each(?) UNION SELECT CASE WHEN substr(v, 1, 5) = 'refs/' THEN v ELSE 'refs/heads/' || v END FROM meta WHERE k = ${quoted(META.defaultBranch)})
+        UNION SELECT p.parent FROM parents p JOIN near n ON p.oid = n.oid WHERE p.parent <> '' LIMIT ${LEFT_TIP_COMMITS})
+      SELECT value AS oid FROM json_each(?) WHERE value IN (SELECT oid FROM near) OR value IN (SELECT oid FROM refs) LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (oids, movedTo) => [JSON.stringify(movedTo), ids(oids)], most: (oids) => oids.length, columns: { oid: ID },
   }),
   nearestAncestors: charged<{ oid: string }, [oids: string[], most: number]>({
     text: `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
