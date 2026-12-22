@@ -173,7 +173,7 @@ describe("rivet process admission", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);
 
     assert.equal(DEFAULT_REQUEST_MEMORY_MIB, 3072);
-    assert.equal(minMiB, 880);
+    assert.equal(minMiB, 884);
     assert.equal(requestMemoryBytes(undefined), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes("   "), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes(String(minMiB)), minMiB * 2 ** 20);
@@ -190,9 +190,9 @@ describe("rivet process admission", () => {
   it("holds the app actor's limits too: a budget below the app minimum is refused even when the repo needs less", () => {
     const lowered = { ...limitsFrom({ GROVE_TEST_MAX_PUSH_BYTES: "1", GROVE_TEST_MAX_OBJECTS: "1" }), maxFileBytes: 10 << 20 };
 
-    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 700);
-    assert.throws(() => requestMemoryBytes("769", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 770 MiB (clone plus incoming bundle), got "769"'));
-    assert.equal(requestMemoryBytes("770", lowered), 770 * 2 ** 20);
+    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 704);
+    assert.throws(() => requestMemoryBytes("773", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 774 MiB (clone plus incoming bundle), got "773"'));
+    assert.equal(requestMemoryBytes("774", lowered), 774 * 2 ** 20);
   });
 
   it("does not fail on import with a bad setting, and fails server start with one clear line", () => {
@@ -500,8 +500,8 @@ describe("test-only limits read at start", () => {
   it("reserve more for workerd's larger push and object limits", () => {
     const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
 
-    assert.deepEqual(reserved({}), [284_934_784, 352_043_648, 637_256_320]);
-    assert.deepEqual(reserved(RAISED), [312_134_784, 580_570_240, 865_782_912]);
+    assert.deepEqual(reserved({}), [289_129_088, 356_237_952, 641_450_624]);
+    assert.deepEqual(reserved(RAISED), [316_329_088, 584_764_544, 869_977_216]);
   });
 
   it("reach the repository a request opens", async () => {

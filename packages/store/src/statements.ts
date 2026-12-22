@@ -1,5 +1,6 @@
-import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES, FREE_WHOLE_BASE_BYTES, WHOLE_BASE_ROWS } from "./limits.js";
+import { MAX_REF_NAME_BYTES, FIXED_READ_ROWS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, TIP_PREFIX_BYTES, CHAIN_ROW_BYTES, CHUNK_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, READ_BACK_ROWS, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, JOIN_PACKS, LEFT_TIP_COMMITS, LOCATED_PAGE_ROWS, LOCATED_TRANSACTION_ROWS, SMALL_PACK_BYTES, FREE_WHOLE_BASE_BYTES, WHOLE_BASE_ROWS } from "./limits.js";
 import type { ObjectType } from "./format/objects.js";
+import { PACK_HEADER_BYTES, PACK_TRAILER_BYTES } from "./format/pack.js";
 import type { Row, SqlValue } from "./sql.js";
 
 type Columns<R> = { readonly [K in keyof R]: number };
@@ -230,6 +231,13 @@ export type MetaKey = (typeof META)[keyof typeof META];
 const quoted = (k: MetaKey) => `'${k}'`;
 const CLEAN = quoted(META.clean);
 
+const REPACKABLE = `state = 'live' AND id > ? AND (bytes < ${SMALL_PACK_BYTES} OR EXISTS (SELECT 1 FROM thinned t WHERE t.pack = p.id))`;
+
+const HIDDEN = "(lower(hex(a.oid)) IN (SELECT oid FROM quarantine))";
+
+const STORED_ELSEWHERE = `(EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(a.oid)))
+      OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = a.oid AND b.pack <> a.pack))`;
+
 export const STATEMENTS = {
   ...statementsOf(SCHEMA),
   // SAFETY: one text is made for each table, under its clear_ name.
@@ -248,24 +256,37 @@ export const STATEMENTS = {
 
   setMeta: write({ text: "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", widths: [META_VALUE, META_VALUE], params: (k: MetaKey, v: string) => [k, v] }),
   initMeta: write({ text: "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", widths: [META_VALUE, META_VALUE], params: (k: MetaKey, v: string) => [k, v] }),
+  askGc: write({ text: `INSERT INTO meta (k, v) VALUES (${quoted(META.gcNeeded)}, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v + 1 AS TEXT)`, params: none }),
+  gcAnswered: write({ text: `DELETE FROM meta WHERE k = ${quoted(META.gcNeeded)} AND v = ?`, params: (asked: string) => [asked] }),
+  cleanUnlessAskedAgain: write({
+    text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${CLEAN}, '1' WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = ${quoted(META.gcNeeded)} AND v IS NOT ?)`,
+    params: (asked: string | null) => [asked],
+  }),
   deleteMeta: write({ text: "DELETE FROM meta WHERE k = ?", params: (k: MetaKey) => [k] }),
   markCleanIfEmpty: write({
     text: `INSERT OR IGNORE INTO meta (k, v) SELECT ${CLEAN}, '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
     AND NOT EXISTS (SELECT 1 FROM packs) AND NOT EXISTS (SELECT 1 FROM quarantine)`,
     params: none,
   }),
-  settleClean: write({
-    text: `DELETE FROM meta WHERE k = ${CLEAN} AND (?
-    OR EXISTS (SELECT 1 FROM json_each(?) j JOIN located a ON a.pack = j.value WHERE EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(a.oid)))
-      OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = a.oid AND b.pack <> a.pack)))`,
-    params: (orphaned: boolean, livened: number[]) => [Number(orphaned), JSON.stringify(livened)],
+  holdsCopies: fixed<{ published: number; hidden: number }, [pack: number]>({
+    text: `WITH copies AS (SELECT ${HIDDEN} AS hidden FROM located a WHERE a.pack = ? AND ${STORED_ELSEWHERE})
+      SELECT coalesce(max(NOT hidden), 0) AS published, coalesce(max(hidden), 0) AS hidden FROM copies LIMIT 2`,
+    limit: 2, params: (pack) => [pack], most: one, columns: { published: NUMBER, hidden: NUMBER },
   }),
-  dirty: fixed<{ dirty: number }, []>({
-    text: `SELECT EXISTS (SELECT 1 FROM quarantine)
-    OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
-    OR EXISTS (SELECT 1 FROM objects o WHERE EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(o.oid)))
-    OR EXISTS (SELECT 1 FROM located a JOIN located b ON b.oid = a.oid AND b.pack > a.pack) AS dirty LIMIT 2`,
-    limit: 2, params: none, most: one, columns: { dirty: NUMBER },
+  leanOnCopiesById: write({
+    text: `UPDATE located SET base = (SELECT b.oid FROM located b WHERE b.pack = located.pack AND b.at = located.base_at), base_at = NULL
+      WHERE pack = ? AND base_at IN (SELECT a.at FROM located a WHERE a.pack = ? AND ${STORED_ELSEWHERE} AND NOT ${HIDDEN})`,
+    params: (pack: number) => [pack, pack],
+  }),
+  dropCopies: write({
+    text: `DELETE FROM located WHERE pack = ? AND at IN (SELECT a.at FROM located a WHERE a.pack = ? AND ${STORED_ELSEWHERE} AND NOT ${HIDDEN})`,
+    params: (pack: number) => [pack, pack],
+  }),
+  askGcIfMostlyDead: write({
+    text: `INSERT INTO meta (k, v) SELECT ${quoted(META.gcNeeded)}, '1' FROM packs p WHERE p.id = ?
+      AND 2 * (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) <= p.bytes - ${PACK_HEADER_BYTES + PACK_TRAILER_BYTES}
+      ON CONFLICT(k) DO UPDATE SET v = CAST(v + 1 AS TEXT)`,
+    params: (pack: number) => [pack],
   }),
   looseMetrics: fixed<{ n: number; size: number; stored: number }, []>({
     text: "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects LIMIT 2",
@@ -286,22 +307,31 @@ export const STATEMENTS = {
 
   forkedAt: write({ text: `INSERT INTO meta (k, v) SELECT ${quoted(META.forkedAt)}, coalesce(max(id), 0) FROM packs WHERE true ON CONFLICT(k) DO UPDATE SET v = excluded.v`, params: none }),
 
-  livePacksAfter: page<{ id: number; bytes: number; rows: number; live: number }, [after: number]>({
+  repackableRowsAfter: page<{ id: number; rows: number }, [after: number]>({
+    text: `SELECT id, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows FROM packs p WHERE ${REPACKABLE} ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER, rows: NUMBER },
+  }),
+  repackableAfter: page<{ id: number; bytes: number; rows: number; live: number }, [after: number]>({
     text: `SELECT id, bytes, (SELECT count(*) FROM located l WHERE l.pack = p.id) AS rows,
         (SELECT coalesce(sum(len), 0) FROM located l WHERE l.pack = p.id) AS live
-      FROM packs p WHERE state = 'live' AND id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+      FROM packs p WHERE ${REPACKABLE} ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER, bytes: NUMBER, rows: NUMBER, live: NUMBER },
   }),
-  repackRowsAfter: page<{ at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; basePack: number | null; baseEntry: number | null }, [pack: number, after: number]>({
+  repackRowsAfter: page<{ at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; basePack: number | null; baseEntry: number | null; whole: string | null }, [pack: number, after: number]>({
     text: `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
         (SELECT b.pack FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS basePack,
-        (SELECT b.at FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS baseEntry
+        (SELECT b.at FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS baseEntry,
+        (SELECT w.oid FROM whole_bases w WHERE w.oid = lower(hex(coalesce(l.base, (SELECT b.oid FROM located b WHERE b.pack = l.pack AND b.at = l.base_at))))) AS whole
       FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ${LOCATED_PAGE_ROWS}`,
     limit: LOCATED_PAGE_ROWS, params: (pack, after) => [pack, after], most: () => LOCATED_PAGE_ROWS,
-    columns: { at: NUMBER, oid: ID, type: TYPE, size: NUMBER, len: NUMBER, baseAt: NUMBER, base: ID, basePack: NUMBER, baseEntry: NUMBER },
+    columns: { at: NUMBER, oid: ID, type: TYPE, size: NUMBER, len: NUMBER, baseAt: NUMBER, base: ID, basePack: NUMBER, baseEntry: NUMBER, whole: ID },
   }),
   packLive: write({ text: "UPDATE packs SET state = 'live' WHERE id = ?", params: (id: number) => [id] }),
-  packsDead: write({ text: "UPDATE packs SET state = 'dead' WHERE id IN (SELECT value FROM json_each(?))", params: (ids: number[]) => [JSON.stringify(ids)] }),
+  packsGoing: write({ text: "UPDATE packs SET state = 'quarantine' WHERE id IN (SELECT value FROM json_each(?))", params: (ids: number[]) => [JSON.stringify(ids)] }),
+  livePackIdsAfter: page<{ id: number }, [after: number]>({
+    text: `SELECT id FROM packs WHERE state = 'live' AND id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER },
+  }),
   gcObjectsAfter: page<{ k: string; oid: string; size: number; type: ObjectType }, [after: string]>({
     text: `SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { k: ID, oid: ID, size: NUMBER, type: TYPE },
@@ -327,6 +357,31 @@ export const STATEMENTS = {
   gcPacksAfter: page<{ id: number; state: string; rows: number }, [after: number]>({
     text: `SELECT id, state, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs WHERE id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER, state: STATE, rows: NUMBER },
+  }),
+  verdictsOfNoObject: page<{ oid: string }, []>({
+    text: `SELECT DISTINCT oid FROM special s WHERE NOT EXISTS (SELECT 1 FROM objects WHERE objects.oid = s.oid)
+      AND NOT EXISTS (SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(s.oid)) ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: none, most: () => GC_PAGE_ROWS, columns: { oid: ID },
+  }),
+  quarantinedLooseAfter: page<{ k: string; oid: string; size: number }, [after: string]>({
+    text: `SELECT o.oid AS k, o.oid, o.size FROM quarantine q JOIN objects o ON o.oid = q.oid WHERE q.oid > ? ORDER BY q.oid LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { k: ID, oid: ID, size: NUMBER },
+  }),
+  quarantinedPacksAfter: page<{ id: number }, [after: number]>({
+    text: `SELECT id FROM packs WHERE state = 'live' AND id > ? AND id IN (SELECT l.pack FROM quarantine q JOIN located l ON l.oid = unhex(q.oid)) ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER },
+  }),
+  idlePacksAfter: page<{ id: number; rows: number }, [after: number]>({
+    text: `SELECT id, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs WHERE state <> 'live' AND id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER, rows: NUMBER },
+  }),
+  quarantinedAmong: page<{ oid: string }, [oids: string[]]>({
+    text: `SELECT oid FROM quarantine WHERE oid IN (SELECT value FROM json_each(?)) LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: (oids) => [ids(oids)], most: (oids) => oids.length, columns: { oid: ID },
+  }),
+  leanById: write({
+    text: `UPDATE located SET base = unhex(j.value ->> 1), base_at = NULL FROM json_each(?) j WHERE located.pack = ? AND located.at = j.value ->> 0`,
+    params: (pack: number, onto: [at: number, base: string][]) => [JSON.stringify(onto), pack],
   }),
   emptyLivePacks: page<{ id: number }, []>({
     text: `SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
@@ -540,12 +595,12 @@ export const STATEMENTS = {
   looseCount: fixed<{ n: number; last: number }, []>({
     text: "SELECT count(*) AS n, coalesce(max(rowid), 0) AS last FROM objects LIMIT 2", limit: 2, params: none, most: one, columns: { n: NUMBER, last: NUMBER },
   }),
-  entriesToSplice: page<{ at: number; len: number; baseAt: number | null; baseStored: number }, [pack: number, after: number]>({
-    text: `SELECT at, len, base_at AS baseAt,
+  entriesToSplice: page<{ at: number; len: number; baseAt: number | null; base: string | null; baseStored: number }, [pack: number, after: number]>({
+    text: `SELECT at, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
           base_at IS NULL OR EXISTS (SELECT 1 FROM located b WHERE b.pack = l.pack AND b.at = l.base_at) AS baseStored
         FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ${LOCATED_PAGE_ROWS}`,
     limit: LOCATED_PAGE_ROWS, params: (pack, after) => [pack, after], most: () => LOCATED_PAGE_ROWS,
-    columns: { at: NUMBER, len: NUMBER, baseAt: NUMBER, baseStored: NUMBER },
+    columns: { at: NUMBER, len: NUMBER, baseAt: NUMBER, base: ID, baseStored: NUMBER },
   }),
   looseAfter: page<{ n: number; oid: string; size: number; stored: number }, [after: number, last: number]>({
     text: `SELECT rowid AS n, oid, size, length(z) AS stored FROM objects WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ${READ_BATCH_IDS}`,
@@ -585,6 +640,13 @@ export const STATEMENTS = {
     columns: { oid: ID }, sized: {},
     charge: (_, fit) => ({ bytes: fit * PARENT_INDEX_ID_COST_BYTES }),
     used: (rows) => rows.length * PARENT_INDEX_ID_COST_BYTES,
+  }),
+  tipsStillReached: fixed<{ oid: string }, [oids: string[], movedTo: string[]]>({
+    text: `WITH RECURSIVE near(oid) AS (
+        SELECT oid FROM refs WHERE name IN (SELECT value FROM json_each(?) UNION SELECT CASE WHEN substr(v, 1, 5) = 'refs/' THEN v ELSE 'refs/heads/' || v END FROM meta WHERE k = ${quoted(META.defaultBranch)})
+        UNION SELECT p.parent FROM parents p JOIN near n ON p.oid = n.oid WHERE p.parent <> '' LIMIT ${LEFT_TIP_COMMITS})
+      SELECT value AS oid FROM json_each(?) WHERE value IN (SELECT oid FROM near) OR value IN (SELECT oid FROM refs) LIMIT ${READ_BATCH_IDS + 1}`,
+    limit: READ_BATCH_IDS + 1, params: (oids, movedTo) => [JSON.stringify(movedTo), ids(oids)], most: (oids) => oids.length, columns: { oid: ID },
   }),
   nearestAncestors: charged<{ oid: string }, [oids: string[], most: number]>({
     text: `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)

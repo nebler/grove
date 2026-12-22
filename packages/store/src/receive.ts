@@ -1,14 +1,14 @@
-import { CHAIN_BYTES, CHAIN_PACKS, CHAIN_STEPS, ERROR_TEXT_LIMIT, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS, PUSH_WHOLE_BASE_BYTES, WHOLE_BASE_BATCH_BYTES, WHOLE_BASE_ROWS } from "./limits.js";
+import { ERROR_TEXT_LIMIT, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS } from "./limits.js";
+import { Bases } from "./bases.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
-import type { Db, GitObject, Tx } from "./db.js";
+import type { Db, Tx } from "./db.js";
 import { InputError, LimitError, TooLargeError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { parseBundle } from "./format/bundle.js";
 import { type Checks, checks } from "./format/checked.js";
 import { ingestPack } from "./format/ingest.js";
-import { compress } from "./format/zlib.js";
-import { type Chain, type NewEntry, PackWriter, chainOf, putLocated } from "./packs.js";
+import { type NewEntry, PackWriter, putLocated } from "./packs.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 
@@ -31,53 +31,10 @@ interface StorePackEnd {
 
 const stopsBetweenPackAndRefs = (hooks: Hooks) => hooks.afterObjectBatch !== undefined || hooks.beforeRefUpdate !== undefined;
 
-const isDeep = ({ steps, packs, bytes }: Chain) => steps >= CHAIN_STEPS || packs >= CHAIN_PACKS || bytes >= CHAIN_BYTES;
-
-class WholeBases {
-  readonly #d: Db;
-  readonly #kept = new Set<string>();
-  #rows: [string, number, Uint8Array][] = [];
-  #held = 0;
-  #left = PUSH_WHOLE_BASE_BYTES;
-
-  constructor(d: Db) {
-    this.#d = d;
-  }
-
-  async read(oid: string): Promise<GitObject | null> {
-    const base = await this.#d.publishedObject(oid);
-
-    if (base && isDeep(chainOf(base.data)) && base.data.length <= this.#left && !this.#kept.has(oid)) await this.#keep(oid, base.data);
-
-    return base;
-  }
-
-  async #keep(oid: string, data: Buffer): Promise<void> {
-    const z = compress(data);
-
-    this.#kept.add(oid);
-    this.#left -= data.length;
-    this.#rows.push([oid, data.length, z]);
-    this.#held += z.length;
-
-    if (this.#held >= WHOLE_BASE_BATCH_BYTES || this.#rows.length === WHOLE_BASE_ROWS) await this.flush();
-  }
-
-  async flush(): Promise<void> {
-    if (!this.#rows.length) return;
-
-    const rows = this.#rows;
-
-    this.#rows = [];
-    this.#held = 0;
-    await this.#d.transaction((tx) => tx.sql.write("keepWholeBases", rows));
-  }
-}
-
 async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects, graph: Checks): Promise<StorePackEnd | undefined> {
   const t = performance.now();
   const writer = new PackWriter(d);
-  const bases = new WholeBases(d);
+  const bases = new Bases(d);
   let batches = 0;
   let batch: NewEntry[] = [];
 
@@ -94,7 +51,7 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
   };
 
   try {
-    const read = await ingestPack(body, writer, (oid) => bases.read(oid), (o, data) => {
+    const read = await ingestPack(body, writer, (oid, upcoming) => bases.read(oid, upcoming), (o, data) => {
       if (o.type !== "blob" && data !== undefined && !pushed.has(o.oid) && graph.offer(o.oid, o.type, data)) d.meter.charge("bytes", data.length);
 
       pushed.add(o.oid, o.type, undefined);
@@ -240,8 +197,16 @@ async function received(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, mo
   return { unpack: "ok", results, moved: changesOf(results) };
 }
 
-async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks, storePackEnd: StorePackEnd | undefined): Promise<RefResult[]> {
-  if (storePackEnd === undefined) return d.transaction((tx) => movedAndClosed(tx, moves, pushed, graph));
+async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, graph: Checks, storePackEnd: StorePackEnd | undefined, accept: (results: RefResult[]) => void = () => undefined): Promise<RefResult[]> {
+  const moved = async (tx: Tx) => {
+    const results = await movedAndClosed(tx, moves, pushed, graph);
+
+    accept(results);
+
+    return results;
+  };
+
+  if (storePackEnd === undefined) return d.transaction(moved);
 
   const forgetting = async <T>(work: Promise<T>): Promise<T> => {
     try {
@@ -256,7 +221,7 @@ async function storedAndMoved(d: Db, moves: RefMove[], pushed: PushedObjects, gr
   const results = await forgetting(d.transaction((tx) => forgetting((async () => {
     await storePackEnd.write(tx);
 
-    return movedAndClosed(tx, moves, pushed, graph);
+    return moved(tx);
   })())));
 
   storePackEnd.committed();
@@ -292,10 +257,7 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
 }
 
 async function bundleMoved(d: Db, storePackEnd: StorePackEnd | undefined, moves: RefMove[], pushed: PushedObjects, graph: Checks): Promise<RefChange[]> {
-  const results = await storedAndMoved(d, moves, pushed, graph, storePackEnd);
-  const refused = results.find((r) => !r.ok);
-
-  if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);
-
-  return changesOf(results);
+  return changesOf(await storedAndMoved(d, moves, pushed, graph, storePackEnd, (results) => {
+    for (const r of results) if (!r.ok) throw new Error(`clone: ${r.name}: ${r.reason}`);
+  }));
 }

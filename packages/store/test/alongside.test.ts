@@ -121,6 +121,75 @@ describe("a commit inside the host's transaction", () => {
     assert.deepEqual({ events, rows: await notes(sql) }, { events: ["released", "statement", "committed"], rows: [[second.commit, "unawaited"]] });
   });
 
+  it("whose host's part started a statement that failed leaves every table as it was, whether the part awaited it, awaited it and caught its error, or did neither", async () => {
+    const { sql, repo, first } = await hosted();
+    const before = await everyRow(sql);
+    const failing = (tx: Handle) => tx.execute("INSERT INTO host_notes (missing) VALUES (1)");
+
+    const parts = {
+      awaited: async (tx: Handle) => void (await failing(tx)),
+      caught: async (tx: Handle, done: Committed) => {
+        await failing(tx).catch(() => undefined);
+        await note("after the failure")(tx, done);
+      },
+      unawaited: async (tx: Handle, done: Committed) => {
+        void failing(tx);
+        await note("beside the failure")(tx, done);
+      },
+    };
+
+    for (const [name, alongside] of Object.entries(parts)) {
+      await assert.rejects(repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside }), /no column named missing/, name);
+      assert.deepEqual(await everyRow(sql), before, name);
+    }
+  });
+
+  it("refuses at once a call the host's part makes on the repository, where the call would wait for the commit and the commit for the call, and takes calls again after", { timeout: 60_000 }, async () => {
+    const { sql, repo, first } = await hosted();
+    const before = await everyRow(sql);
+
+    const calls = {
+      read: async () => void (await repo.read("main", "a.txt")),
+      commit: async () => void (await repo.commit({ expect: first.commit, changes: { "c.txt": "c\n" }, message: "nested" })),
+      exportFiles: async () => void (await repo.exportFiles("main")),
+    };
+
+    for (const [name, call] of Object.entries(calls)) {
+      await assert.rejects(repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside: call }), /from inside a commit's alongside/, name);
+      assert.deepEqual(await everyRow(sql), before, name);
+    }
+
+    const later: Promise<string | null>[] = [];
+    const outside = Promise.withResolvers<void>();
+    const inside = Promise.withResolvers<void>();
+
+    const committing = repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside: async () => {
+      later.push(outside.promise.then(() => repo.resolve("main")));
+      inside.resolve();
+      await new Promise((r) => setImmediate(r));
+    } });
+
+    await inside.promise;
+
+    const beside = repo.resolve("main");
+    const second = await committing;
+
+    outside.resolve();
+    assert.deepEqual([await beside, ...(await Promise.all(later))], [second.commit, second.commit]);
+  });
+
+  it("refuses a clear and a seal the host's part asks for, and a gc still runs after", { timeout: 60_000 }, async () => {
+    const { repo, first } = await hosted();
+    const calls = [() => repo.clear(), async () => void (await repo.seal({ readOnly: true, defaultBranchOnly: false }))];
+
+    for (const call of calls) {
+      await assert.rejects(repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside: call }), /from inside a commit's alongside/);
+      assert.ok("deleted" in await repo.gc(1_000));
+    }
+
+    assert.equal(await repo.resolve("main"), first.commit);
+  });
+
   it("holds the repository's lock while the host's part runs: a gc then defers, and runs once the commit is done", async () => {
     const { repo, first } = await hosted();
     const inside = Promise.withResolvers<void>();

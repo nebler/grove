@@ -1,9 +1,17 @@
-import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
+import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES, READ_REBUILD_HELD_BYTES, REBUILD_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
-export type Counter = "bytes" | "items" | "reach";
+type Granted = "bytes" | "items" | "reach";
 
-export type Allowance = Record<Counter, number>;
+type Rebuilding = "rebuilt" | "held";
+
+export type Counter = Granted | Rebuilding;
+
+export type Allowance = Record<Granted, number> & Partial<Record<Rebuilding, number>>;
+
+type Counts = Record<Counter, number>;
+
+const countsOf = (a: Allowance): Counts => ({ ...a, rebuilt: a.rebuilt ?? Math.max(a.bytes, REBUILD_BYTES), held: a.held ?? 0 });
 
 const mib = (n: number) => `${n / 2 ** 20} MiB`;
 
@@ -11,6 +19,8 @@ const SAY: Record<Counter, (limit: number) => string> = {
   bytes: (l) => `the request inflates to over ${mib(l)}`,
   items: (l) => `over ${l} pkt-lines, refs, tree entries or commits`,
   reach: (l) => `over ${mib(l)} of commits and tags to look through`,
+  rebuilt: (l) => `the stored versions it is rebuilt from come to over ${mib(l)}`,
+  held: (l) => `the request holds over ${mib(l)} of stored versions at once`,
 };
 
 export interface Reservation {
@@ -18,15 +28,16 @@ export interface Reservation {
 }
 
 export class Meter {
-  readonly #limit: Allowance;
-  readonly #left: Allowance;
+  readonly #limit: Counts;
+  readonly #left: Counts;
+  #heldOfBytes = 0;
   readonly #say: Record<Counter, (limit: number) => string>;
 
   readonly #refusal: new (message: string) => LimitError;
 
   constructor(allowance: Allowance, say: Partial<Record<Counter, (limit: number) => string>> = {}, refusal: new (message: string) => LimitError = LimitError) {
-    this.#limit = { ...allowance };
-    this.#left = { ...allowance };
+    this.#limit = countsOf(allowance);
+    this.#left = countsOf(allowance);
     this.#say = { ...SAY, ...say };
     this.#refusal = refusal;
   }
@@ -40,7 +51,9 @@ export class Meter {
   }
 
   refusal(c: Counter): LimitError {
-    return new this.#refusal(this.#say[c](this.#limit[c]));
+    const Refused = c === "bytes" ? this.#refusal : LimitError;
+
+    return new Refused(this.#say[c](this.#limit[c]));
   }
 
   take(c: Counter, n: number): boolean {
@@ -74,12 +87,32 @@ export class Meter {
     this.#left[c] += n;
   }
 
+  hold(n: number): void {
+    const apart = Math.min(n, this.#left.held);
+
+    this.charge("bytes", n - apart);
+    this.#left.held -= apart;
+    this.#heldOfBytes += n - apart;
+  }
+
+  letGo(n: number): void {
+    const ofBytes = Math.min(n, this.#heldOfBytes);
+
+    this.giveBack("held", n - ofBytes);
+    this.giveBack("bytes", ofBytes);
+    this.#heldOfBytes -= ofBytes;
+  }
+
   left(c: Counter): number {
     return this.#left[c];
   }
 
   scratch(): Meter {
-    return new Meter({ bytes: this.#left.bytes, items: this.#left.items, reach: 0 });
+    const copy = new Meter({ ...this.#left, reach: 0 }, this.#say, this.#refusal);
+
+    Object.assign(copy.#limit, this.#limit);
+
+    return copy;
   }
 
   exhausted(c: Counter, cause: Error): LimitError {
@@ -101,6 +134,6 @@ export const tipReadMeter = (bytes: number, refusal: Refusal) => new Meter({ byt
 
 export const treeReadMeter = (bytes: number, refusal: Refusal) => new Meter({ bytes, items: DEFAULT_METER_ITEMS, reach: 0 }, { bytes: (l) => `the trees on the commit's paths come to over ${mib(l)}` }, refusal);
 
-export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
+export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0, held: READ_REBUILD_HELD_BYTES });
 
 export const unmetered = () => new Meter({ bytes: Infinity, items: Infinity, reach: Infinity });

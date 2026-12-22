@@ -82,6 +82,17 @@ export function editedVersions(git: Git, file: string, count: number) {
   }
 }
 
+export function growingVersions(git: Git, file: string, count: number) {
+  const lines = Array.from({ length: 2000 }, () => randomBytes(32).toString("hex"));
+
+  for (let i = 0; i < count; i++) {
+    lines[i * 97] = `edited in version ${i}`;
+    lines.push(randomBytes(32).toString("hex"));
+    git.write(file, `${lines.join("\n")}\n`);
+    git.commit(`c${i}`);
+  }
+}
+
 export async function readsAsGitDoes(repo: Repository, git: Git, file: string, commits: number) {
   for (let k = 0; k < commits; k++) {
     const commit = git.run("rev-parse", `main~${k}`);

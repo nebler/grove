@@ -287,6 +287,16 @@ it("a body sent to /read-many that is not UTF-8 paths each ended by NUL is refus
   });
 });
 
+it("a path that starts with U+FEFF names its own file in readMany, as it does in read, and not the file named without it", async () => {
+  const { client } = await workspace();
+  const paths = ["\ufeffnote", "note"];
+  const { commit } = await client.commit({ expect: null, message: "both", changes: { "\ufeffnote": "marked", note: "plain" }, bytes: {} });
+  const one = await Promise.all(paths.map((path) => client.read(commit, path)));
+  const many = await client.readMany(commit, paths);
+
+  assert.deepEqual([one, many].map((files) => files.map((b) => b && Buffer.from(b).toString())), [["marked", "plain"], ["marked", "plain"]]);
+});
+
 it("the paths of /read-many are read under the workspace's admission, 496 MiB held while they arrive, and within its fetch body deadline: busy with no room, a limit when the body stalls, and the room given back", async () => {
   const admission = new Admission(2 ** 30, { requestWaitMs: 10, fetchBodyMs: 100 });
   const { ctx, onRequest } = await workspace(admission);

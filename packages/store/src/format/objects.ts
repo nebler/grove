@@ -10,7 +10,7 @@ const NON_OID_DIGIT = /[^0-9a-f]/;
 
 export const isOid = (id: string) => id.length === OID_HEX_BYTES && !NON_OID_DIGIT.test(id);
 
-const dec = new TextDecoder();
+const dec = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export interface TreeEntry {
   mode: string;

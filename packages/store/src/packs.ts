@@ -1,13 +1,14 @@
-import { FIXED_READ_ROWS, PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_CACHE_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
+import { FIXED_READ_ROWS, PUSH_HELD_BYTES, HELD_BLOCKS, UNSTORED_BLOCKS, READ_BACK_ROWS, REBUILD_TURN_BYTES, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_CACHE_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import { ofsBytes } from "./format/pack-write.js";
 import type { ObjectType } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
-import type { Db, Tx } from "./db.js";
+import { type Db, type Tx, runs } from "./db.js";
 import { Meter } from "./meter.js";
 import { Allowance, KeptMap } from "./kept.js";
 import { type Gate, chunks } from "./sql.js";
+import { yielded } from "./stream.js";
 import type { BaseRow, ChainRow } from "./statements.js";
 
 export interface Packed {
@@ -66,7 +67,7 @@ class Lru {
     for (let old = this.#held.oldest(); !this.#held.tryAdd(key, z) && old !== undefined; old = this.#held.oldest()) this.#held.evict(old);
   }
 
-  forget(prefix: string) {
+  forget(prefix = "") {
     for (const key of this.#held.keys()) if (key.startsWith(prefix)) this.#held.evict(key);
   }
 }
@@ -85,6 +86,12 @@ export class PackCache {
     this.streamed.forget(prefix);
 
     for (const key of this.streaming.keys()) if (key.startsWith(prefix)) this.streaming.delete(key);
+  }
+
+  empty() {
+    this.chunks.forget();
+    this.objects.forget();
+    this.streamed.forget();
   }
 }
 
@@ -359,26 +366,63 @@ export const isDelta = (code: number) => code === OFS_DELTA || code === REF_DELT
 
 const KIND_BITS = 0x70;
 
-export function withDistance(entry: Buffer, distance: number): Buffer {
+function headOf(entry: Buffer, code: number): Buffer {
   let sizeEnd = 1;
 
   while ((entry[sizeEnd - 1] ?? 0) & MORE) sizeEnd++;
 
   const head = Buffer.from(entry.subarray(0, sizeEnd));
 
-  head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (OFS_DELTA << 4);
+  head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (code << 4);
 
-  return Buffer.concat([head, ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+  return head;
+}
+
+export function withDistance(entry: Buffer, distance: number): Buffer {
+  return Buffer.concat([headOf(entry, OFS_DELTA), ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+}
+
+export function withBaseId(entry: Buffer, base: string | null): Buffer {
+  const { code, payload } = entryHead(entry);
+
+  if (code !== OFS_DELTA) return entry;
+
+  if (base === null) throw new Error("a delta stored by offset has no base to name");
+
+  return Buffer.concat([headOf(entry, REF_DELTA), Buffer.from(base, "hex"), entry.subarray(payload)]);
 }
 
 interface Node {
   packed: Packed;
   size: number;
-  entry?: Buffer | undefined;
   base?: string;
   data?: Buffer | undefined;
   waiting: number;
   kept: boolean;
+  held?: number;
+}
+
+class Holding {
+  readonly #meter: Meter;
+  #bytes = 0;
+
+  constructor(meter: Meter) {
+    this.#meter = meter;
+  }
+
+  hold(n: number) {
+    this.#meter.hold(n);
+    this.#bytes += n;
+  }
+
+  letGo(n: number) {
+    this.#meter.letGo(n);
+    this.#bytes -= n;
+  }
+
+  end() {
+    this.letGo(this.#bytes);
+  }
 }
 
 const keyOf = (pack: number, at: number) => `${pack}:${at}`;
@@ -395,7 +439,7 @@ export class PackReader {
     this.#cache = cache;
   }
 
-  async entries(list: Packed[], wholeChunks = false): Promise<Buffer[]> {
+  async entries(list: Packed[], wholeChunks = false, meter = this.#meter): Promise<Buffer[]> {
     const out: Buffer[] = Array.from({ length: list.length });
     const order = list.map((_, i) => i).sort((a, b) => (list[a]?.pack ?? 0) - (list[b]?.pack ?? 0) || (list[a]?.at ?? 0) - (list[b]?.at ?? 0));
     let group: number[] = [];
@@ -421,14 +465,14 @@ export class PackReader {
       const [first, last] = seqsOf(e);
 
       if (last - first + 1 > DIRECT_READ_CHUNKS) {
-        out[i] = await this.#direct(e, first, last);
+        out[i] = await this.#direct(e, first, last, meter);
         continue;
       }
 
       const fresh = range(first, last).map((seq) => keyOf(e.pack, seq)).filter((k) => !needed.has(k));
 
       if (needed.size + fresh.length > CHUNK_GROUP) {
-        await this.#readGroup(list, group, out, demand);
+        await this.#readGroup(list, group, out, demand, meter);
         group = [];
         needed.clear();
       }
@@ -438,12 +482,12 @@ export class PackReader {
       for (const k of fresh) needed.add(k);
     }
 
-    await this.#readGroup(list, group, out, demand);
+    await this.#readGroup(list, group, out, demand, meter);
 
     return out;
   }
 
-  async #readGroup(list: Packed[], group: number[], out: Buffer[], demand: Map<string, Demand>) {
+  async #readGroup(list: Packed[], group: number[], out: Buffer[], demand: Map<string, Demand>, meter: Meter) {
     if (!group.length) return;
 
     const wanted = new Map<string, Piece[]>();
@@ -478,7 +522,7 @@ export class PackReader {
     }
 
     for (const [pack, seqs] of whole) {
-      const rows = await this.#sql.charged(this.#meter, "chunksBySeq", pack, seqs);
+      const rows = await this.#sql.charged(meter, "chunksBySeq", pack, seqs);
 
       for (const r of rows) {
         const z = Buffer.from(r.hex, "hex");
@@ -489,7 +533,7 @@ export class PackReader {
     }
 
     if (sparse.length) {
-      const rows = await this.#sql.charged(this.#meter, "chunkSlices", sparse.map((p): [number, number, number, number] => [p.pack, p.seq, p.from + 1, p.to - p.from]));
+      const rows = await this.#sql.charged(meter, "chunkSlices", sparse.map((p): [number, number, number, number] => [p.pack, p.seq, p.from + 1, p.to - p.from]));
 
       for (const r of rows) {
         const p = sparse[r.i];
@@ -507,13 +551,13 @@ export class PackReader {
     }
   }
 
-  async #direct(e: Packed, first: number, last: number): Promise<Buffer> {
+  async #direct(e: Packed, first: number, last: number, meter: Meter): Promise<Buffer> {
     const parts: Buffer[] = [];
 
     for (let from = first; from <= last; from += CHUNK_GROUP) {
       const to = Math.min(last, from + CHUNK_GROUP - 1);
 
-      const rows = await this.#sql.charged(this.#meter, "chunksBetween", e.pack, from, to);
+      const rows = await this.#sql.charged(meter, "chunksBetween", e.pack, from, to);
 
       if (rows.length !== to - from + 1) lost(e);
 
@@ -584,6 +628,16 @@ export class PackReader {
   }
 
   async resolve(targets: { packed: Packed; size: number }[]): Promise<Buffer[]> {
+    const holding = new Holding(this.#meter);
+
+    try {
+      return await this.#resolved(targets, holding);
+    } finally {
+      holding.end();
+    }
+  }
+
+  async #resolved(targets: { packed: Packed; size: number }[], holding: Holding): Promise<Buffer[]> {
     const nodes = new Map<string, Node>();
 
     const add = (k: string, packed: Packed, size: number, kept: boolean) => {
@@ -598,9 +652,12 @@ export class PackReader {
       if (!nodes.has(k)) add(k, t.packed, t.size, true);
     }
 
+    const wanted = [...nodes.keys()];
+
+    for (const n of nodes.values()) if (n.data) this.#meter.charge("bytes", returnedCost(n));
+
     const scheduled = new Set<string>();
-    const toRead: Node[] = [];
-    let walk = [...nodes.keys()];
+    let walk = wanted;
     let deeper: { k: string; pack: number; at: number }[] = [];
 
     while (walk.length || deeper.length) {
@@ -620,7 +677,7 @@ export class PackReader {
       for (const start of walk) {
         for (let k = start, n = nodes.get(k); n && !n.data && !scheduled.has(k); n = nodes.get(k)) {
           scheduled.add(k);
-          toRead.push(n);
+          this.#meter.charge("rebuilt", n.packed.len + n.size);
 
           if (n.packed.baseAt === null) {
             if (n.packed.base !== null) byId.push(n);
@@ -641,7 +698,7 @@ export class PackReader {
       walk = [];
 
       const bases = await this.#basesById([...new Set(byId.map((n) => n.packed.base ?? ""))]);
-      const loose = await this.#looseBodies([...bases.values()].filter((r) => r.pack === null && !nodes.has(`loose:${r.oid}`)));
+      const loose = await this.#looseBodies(holding, [...bases.values()].filter((r) => r.pack === null && !nodes.has(`loose:${r.oid}`)));
 
       for (const node of byId) {
         const base = node.packed.base ?? "";
@@ -654,7 +711,7 @@ export class PackReader {
 
           const data = loose.get(base);
 
-          if (data) nodes.set(node.base, { packed: node.packed, size: row.size, data, waiting: 0, kept: true });
+          if (data) nodes.set(node.base, { packed: node.packed, size: row.size, data, waiting: 0, kept: false, held: row.size });
 
           continue;
         }
@@ -667,72 +724,85 @@ export class PackReader {
       }
     }
 
-    const read = await this.entries(toRead.map((n) => n.packed));
-
-    for (const [i, n] of toRead.entries()) n.entry = read[i];
-
     for (const n of nodes.values()) {
       const base = n.base === undefined ? undefined : nodes.get(n.base);
 
       if (base) base.waiting++;
     }
 
-    return targets.map((t) => this.#dataOf(nodes, keyOf(t.packed.pack, t.packed.at)));
-  }
+    let worked = 0;
 
-  #dataOf(nodes: Map<string, Node>, key: string): Buffer {
-    const stack = [key];
-    const open = new Set<string>();
+    for (const run of runs(basesFirst(nodes, wanted), (n) => n.packed.len)) {
+      const entries = await this.entries(run.map((n) => n.packed), false, this.#meter.scratch());
 
-    for (let k = stack.at(-1); k !== undefined; k = stack.at(-1)) {
-      const n = nodes.get(k) ?? missingNode(k);
+      holding.hold(run.reduce((sum, n) => sum + n.packed.len, 0));
 
-      if (n.data) {
-        stack.pop();
-        open.delete(k);
-        continue;
+      for (const [i, n] of run.entries()) {
+        this.#build(nodes, n, entries[i] ?? lost(n.packed), holding);
+        entries[i] = NO_BYTES;
+        worked += n.size;
+
+        if (worked < REBUILD_TURN_BYTES) continue;
+
+        worked = 0;
+        await yielded();
       }
-
-      const entry = n.entry ?? lost(n.packed);
-      const head = entryHead(entry);
-
-      if (!isDelta(head.code)) {
-        this.#meter.charge("bytes", n.size);
-        n.data = decompress(entry.subarray(head.payload), n.size);
-        this.#keep(k, n.data);
-        continue;
-      }
-
-      const base = nodes.get(n.base ?? "") ?? missingNode(n.base ?? "");
-
-      if (!base.data) {
-        if (open.has(k)) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} is its own base down its chain`);
-
-        open.add(k);
-        stack.push(n.base ?? "");
-        continue;
-      }
-
-      this.#meter.charge("bytes", head.size + n.size);
-
-      const data = applyDelta(base.data, decompress(entry.subarray(head.payload), head.size), n.size);
-
-      if (data.length !== n.size) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} makes ${data.length} bytes, not ${n.size}`);
-
-      const below = chainOf(base.data);
-
-      chains.set(data, { steps: below.steps + 1, packs: below.packs + Number(base.packed.pack !== n.packed.pack), bytes: below.bytes + head.size + n.size });
-      n.data = data;
-      this.#keep(k, data);
-
-      if (--base.waiting === 0 && !base.kept) base.data = undefined;
     }
 
-    return nodes.get(key)?.data ?? missingNode(key);
+    return targets.map((t) => nodes.get(keyOf(t.packed.pack, t.packed.at))?.data ?? lost(t.packed));
+  }
+
+  #build(nodes: Map<string, Node>, n: Node, entry: Buffer, holding: Holding) {
+    const head = entryHead(entry);
+    const stream = entry.subarray(head.payload);
+
+    const admit = () => {
+      holding.letGo(n.packed.len);
+
+      if (n.kept) return this.#meter.charge("bytes", returnedCost(n));
+
+      holding.hold(n.size);
+      n.held = n.size;
+    };
+
+    if (!isDelta(head.code)) {
+      admit();
+      n.data = decompress(stream, n.size);
+
+      return this.#keep(keyOf(n.packed.pack, n.packed.at), n.data);
+    }
+
+    const base = nodes.get(n.base ?? "");
+
+    if (!base?.data) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} lacks its base's bytes`);
+
+    this.#meter.charge("rebuilt", head.size);
+    holding.hold(head.size);
+
+    const delta = decompress(stream, head.size);
+
+    admit();
+
+    const data = applyDelta(base.data, delta, n.size);
+
+    holding.letGo(head.size);
+
+    if (data.length !== n.size) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} makes ${data.length} bytes, not ${n.size}`);
+
+    const below = chainOf(base.data);
+
+    chains.set(data, { steps: below.steps + 1, packs: below.packs + Number(base.packed.pack !== n.packed.pack), bytes: below.bytes + head.size + n.size });
+    n.data = data;
+    this.#keep(keyOf(n.packed.pack, n.packed.at), data);
+
+    if (--base.waiting > 0 || base.kept) return;
+
+    base.data = undefined;
+    holding.letGo(base.held ?? 0);
   }
 
   #keep(k: string, data: Buffer) {
-    if (data.length <= CACHED_OBJECT_BYTES && !k.startsWith("loose:")) this.#cache.objects.put(k, data);
+    if (data.length <= CACHED_OBJECT_BYTES) this.#cache.objects.put(k, data);
   }
 
   async #chains(from: { pack: number; at: number }[]): Promise<ChainRow[]> {
@@ -755,7 +825,7 @@ export class PackReader {
     return out;
   }
 
-  async #looseBodies(rows: BaseRow[]): Promise<Map<string, Buffer>> {
+  async #looseBodies(holding: Holding, rows: BaseRow[]): Promise<Map<string, Buffer>> {
     const out = new Map<string, Buffer>();
     let run: BaseRow[] = [];
     let bytes = 0;
@@ -763,7 +833,12 @@ export class PackReader {
     const read = async () => {
       if (!run.length) return;
 
-      const bodies = await this.#sql.charged(this.#meter, "looseBodies", run.map((r) => r.oid), bytes);
+      this.#meter.charge("rebuilt", bytes);
+
+      const bodies = await this.#sql.charged(this.#meter.scratch(), "looseBodies", run.map((r) => r.oid), bytes);
+
+      holding.hold(run.reduce((sum, r) => sum + r.size, 0));
+
       const sizes = new Map(run.map((r) => [r.oid, r.size]));
 
       for (const b of bodies) out.set(b.oid, decompress(Buffer.from(b.hex, "hex"), sizes.get(b.oid) ?? 0));
@@ -785,6 +860,32 @@ export class PackReader {
 
     return out;
   }
+}
+
+const NO_BYTES = Buffer.alloc(0);
+
+const returnedCost = (n: Node) => Math.max(n.packed.len, n.size);
+
+function basesFirst(nodes: Map<string, Node>, keys: string[]): Node[] {
+  const order: Node[] = [];
+  const placed = new Set<Node>();
+
+  for (const key of keys) {
+    const path = new Set<Node>();
+
+    for (let n = nodes.get(key); n && !n.data && !placed.has(n); n = nodes.get(n.base ?? "")) {
+      if (path.has(n)) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} is its own base down its chain`);
+
+      path.add(n);
+    }
+
+    for (const n of [...path].reverse()) {
+      placed.add(n);
+      order.push(n);
+    }
+  }
+
+  return order;
 }
 
 const packedOf = (r: ChainRow | BaseRow): Packed => ({ pack: r.pack ?? 0, at: r.at ?? 0, len: r.len ?? 0, baseAt: r.baseAt, base: r.base });
@@ -836,8 +937,4 @@ const lostPiece = (k: string): never => {
 
 const noBase = (at: { pack: number; at: number }): never => {
   throw new Error(`a delta's base entry, at ${at.at} of pack ${at.pack}, is not stored`);
-};
-
-const missingNode = (k: string): never => {
-  throw new Error(`the stored entry ${k} was not read`);
 };

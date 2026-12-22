@@ -433,19 +433,39 @@ describe("writes", () => {
     assert.deepEqual(statements, []);
   });
 
-  it("a commit of 50 paths 2,000 directories deep, which main accepts, lands in tier two; under a 3 GiB budget it is busy before a row is written", async () => {
+  it("a commit's folders are walked, not named again from the root at each: 200 files in a folder 2,000 deep take under six times the processor time one does", { timeout: 120_000 }, async () => {
+    const repo = await newRepo();
+    const deep = "a/".repeat(2000);
+    let expect = (await repo.commit({ expect: null, changes: { [`${deep}first`]: "x" }, message: "first" })).commit;
+    const took: number[] = [];
+
+    for (const files of [1, 200]) {
+      const changes = Object.fromEntries(Array.from({ length: files }, (_, i) => [`${deep}${files}-${i}`, "x"]));
+      const before = process.cpuUsage();
+
+      expect = (await repo.commit({ expect, changes, message: `${files}` })).commit;
+
+      const { user, system } = process.cpuUsage(before);
+
+      took.push(user + system);
+    }
+
+    assert.ok((took[1] ?? Infinity) < 6 * (took[0] ?? 0), `${took.map((t) => Math.round(t / 1000)).join(" and ")} ms`);
+  });
+
+  it("a commit of 50 paths 2,000 directories deep, which main accepts, lands in tier two within a 512 MiB budget; under a 256 MiB one it is busy before a row is written", async () => {
     const writes: string[] = [];
     const sql = spied(memorySql(), (q) => void (/^(INSERT|UPDATE|DELETE)/.test(q) && writes.push(q)));
     const deep = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${i}/${"a/".repeat(1999)}f`, "x"]));
     const limits = { maxPushBytes: 64 << 20, maxObjects: 200_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
-    const budgeted = new Repository(sql, { limits, admission: new Admission(3 * 2 ** 30, { requestWaitMs: 25 }) });
+    const budgeted = new Repository(sql, { limits, admission: new Admission(256 << 20, { requestWaitMs: 25 }) });
 
     await budgeted.init({ defaultBranch: "main" });
     writes.length = 0;
     await assert.rejects(budgeted.commit({ expect: "any", changes: deep, message: "deep" }), (e: Error) => e instanceof BusyError && /trees and contents need \d+ bytes of the memory budget/.test(e.message));
     assert.deepEqual(writes, []);
 
-    const repo = new Repository(sql, { limits });
+    const repo = new Repository(sql, { limits, admission: new Admission(512 << 20, { requestWaitMs: 25 }) });
     const { commit } = await repo.commit({ expect: "any", changes: deep, message: "deep" });
 
     assert.deepEqual([await repo.resolve("main"), text(await repo.read("main", `p49/${"a/".repeat(1999)}f`))], [commit, "x"]);

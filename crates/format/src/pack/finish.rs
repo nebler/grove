@@ -131,6 +131,38 @@ impl Finish {
         Ok(None)
     }
 
+    pub(super) fn outside_from_here(&self, entries: &[Entry], most: usize) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+
+        for &entry in self.order.get(self.cursor..).unwrap_or_default() {
+            if out.len() >= most {
+                break;
+            }
+
+            if let Some(Entry {
+                stored:
+                    Stored::Delta {
+                        base: Base::Id(id),
+                        resolved: None,
+                    },
+                ..
+            }) = usize::try_from(entry).ok().and_then(|at| entries.get(at))
+                && self
+                    .waiting_on(Key::Id(*id))
+                    .first()
+                    .is_some_and(|w| !w.lacked && w.entry == entry)
+            {
+                if out.try_reserve(1).is_err() {
+                    break;
+                }
+
+                out.push(*id);
+            }
+        }
+
+        out
+    }
+
     fn mark_lacked(&mut self, id: ObjectId) {
         let start = self.waiters.partition_point(|w| w.key < Key::Id(id));
 
