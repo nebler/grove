@@ -74,6 +74,35 @@ describe("bases a push keeps whole", () => {
     await readsAsGitDoes(repo, git, "big", 40);
   }));
 
+  it("a file of 2 MiB edited in each of 40 pushes still reads at every version once gc has joined their packs, and again after the joined pack is joined", () => withGit(async (git) => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    commitVersions(git, bigVersions(40, "line"));
+    await pushEach(git, repo);
+
+    for (let joined = 0; joined < 2; joined++) {
+      const gc = await repo.gc();
+
+      assert.ok("repacked" in gc && gc.repacked > 0, JSON.stringify(gc));
+      await readsAsGitDoes(new Repository(sql), git, "big", 40 + 17 * joined);
+      await clonedAsGitHas(new Repository(sql), git);
+
+      git.run("symbolic-ref", "HEAD", "refs/heads/main");
+      git.run("reset", "-q", "--hard");
+
+      for (let i = 0; i < 17; i++) {
+        const had = git.run("rev-parse", "main");
+
+        git.write("small", `${joined} ${i}\n`);
+
+        const to = git.commit("small");
+
+        await repo.receive(git.pack([to, `^${had}`], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: had, to }]);
+      }
+    }
+  }));
+
   it("gc keeps the newest whole bases within the larger of 8 MiB and a quarter of the packs, and a clone sends each object once", () => withGit(async (git) => {
     const sql = memorySql();
     const repo = await newRepo(sql);

@@ -406,7 +406,8 @@ copy, it does not count as stored twice for `clean`, and a row can go at any tim
 64 MiB of them (`PUSH_WHOLE_BASE_BYTES`, sizes before compression), written in transactions of 256 KiB or
 one larger base, before its refs move and whether or not they do, since each was published already. gc
 deletes those whose object is gone or loose, then the oldest past the larger of 8 MiB and a quarter of
-the live packs' bytes ("gc keeps the newest whole bases …", `whole-bases.test.ts`).
+the live packs' bytes ("gc keeps the newest whole bases …" and "a file of 2 MiB edited in each of 40
+pushes still reads at every version once gc has joined their packs …", `whole-bases.test.ts`).
 
 An object can be stored more than once: loose and packed, or in two packs, when a push resends what
 the store has. Every read takes one row for an id: the loose one, else the oldest live pack's entry,
@@ -1093,7 +1094,8 @@ version may have moved under it, gc starts over in one turn. *Tests:* `gc-meanwh
    quarantine: a header, each entry as it is stored, the SHA-1, and its `located` rows 2,000 a
    transaction. An ofs-delta's distance is rewritten to where its base now is; a ref-delta whose base
    entry was copied before it becomes an ofs-delta to that entry, its delta as it was; a ref-delta
-   whose base is elsewhere stays one. Each entry's base comes along or is live elsewhere, since step 2
+   whose base is elsewhere stays one. A delta whose base has a whole copy ("Whole bases") names it by id
+   in the new pack, whichever way it did before, since a chain ends at the whole copy only when it asks by id. Each entry's base comes along or is live elsewhere, since step 2
    stored whole the entries whose base dies. One transaction makes the new pack live and the copied
    ones dead, which are then deleted as in step 6. Step 1 reserves the repack's share of the
    256 MiB plan before the first write. The live pack and entry counts can only fall before

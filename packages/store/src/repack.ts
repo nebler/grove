@@ -71,7 +71,7 @@ async function chosen(d: Db, forkedAt: number): Promise<{ sources: LivePack[]; m
   return { sources, more: sources.length < candidates.length };
 }
 
-type Row = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; basePack: number | null; baseEntry: number | null };
+type Row = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; basePack: number | null; baseEntry: number | null; whole: string | null };
 
 async function* rowsOf(d: Db, pack: number): AsyncGenerator<Row[]> {
   for (let after = -1; ;) {
@@ -123,6 +123,8 @@ class Offsets {
 }
 
 function copiedBase(r: Row, pack: number, offsets: Map<number, Offsets>): number | null {
+  if (r.whole !== null) return null;
+
   if (r.baseAt !== null) return offsets.get(pack)?.of(r.baseAt) ?? null;
 
   if (r.basePack === null || r.baseEntry === null || (r.basePack === pack && r.baseEntry > r.at)) return null;
@@ -149,13 +151,14 @@ async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<nu
 
         const at = writer.length;
         const baseAt = copiedBase(r, pack.id, offsets);
-        const bytes = baseAt === null ? withBaseId(entry, r.base) : withDistance(entry, at - baseAt);
+        const base = baseAt === null ? r.whole ?? r.base : null;
+        const bytes = baseAt === null ? withBaseId(entry, base) : withDistance(entry, at - baseAt);
 
-        if (r.baseAt !== null && baseAt === null) throw new Error(`the base of the entry at ${r.at} of pack ${pack.id} was not copied`);
+        if (r.baseAt !== null && baseAt === null && base === null) throw new Error(`the base of the entry at ${r.at} of pack ${pack.id} was not copied`);
 
         await append(bytes);
         own.add(r.at, at);
-        located.push({ oid: r.oid, type: r.type, size: r.size, at, len: bytes.length, baseAt, base: baseAt === null ? r.base : null });
+        located.push({ oid: r.oid, type: r.type, size: r.size, at, len: bytes.length, baseAt, base });
       }
     }
 
