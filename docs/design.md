@@ -213,7 +213,10 @@ not exported. A seal and `clear` take it alone for all of their work. gc takes i
 and plans without it, so requests read, store and move refs meanwhile, and holds it for each transaction
 that points or stores a base, for its last look and everything it deletes, and to swap a repack's
 packs (gc below). The lock serves waiters in arrival order. A second lock lets one gc, seal or `clear`
-run at a time. The order is admission, that lock, the repository's.
+run at a time. A database in the host's own process may answer every statement at once, so gc also lets
+the event loop turn before a statement once 10 ms have passed (`GC_YIELD_MS`), or the host could not
+take a request to give the lock to ("the host's event loop turns while it walks …",
+`gc-meanwhile.test.ts`). The order is admission, that lock, the repository's.
 
 Each public method acquires the lock once. If a method holding a share tried to acquire another
 behind a waiting GC, GC and the method would wait for each other. GC can run between HTTP calls

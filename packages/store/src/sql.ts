@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type { Counter, Meter } from "./meter.js";
 import { type Declared, STATEMENTS, type Values, fits, width } from "./statements.js";
 
@@ -107,6 +108,30 @@ async function lentFor(sql: Sql, part: (lent: LentSql) => Promise<void>): Promis
     open = false;
     await Promise.allSettled(started);
   }
+}
+
+export function yielding(sql: Sql, everyMs: number): Sql {
+  let since = performance.now();
+
+  const turn = async () => {
+    if (performance.now() - since < everyMs) return;
+
+    await setImmediate();
+    since = performance.now();
+  };
+
+  return {
+    execute: async (text, ...params) => {
+      await turn();
+
+      return sql.execute(text, ...params);
+    },
+    transaction: async (fn) => {
+      await turn();
+
+      return sql.transaction(fn);
+    },
+  };
 }
 
 export const gateOf = (sql: Sql) => new Gate(sql);

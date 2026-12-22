@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { clonedAsGitHas, fetchInto, newRepo } from "./repos.js";
+import { clonedAsGitHas, fetchInto, newRepo, smallPushes } from "./repos.js";
 import { forkSql, memorySql } from "./sqlite.js";
 
 const MAIN = "refs/heads/main";
@@ -240,6 +240,40 @@ describe("a gc of a deleted branch while other requests run", { concurrency: 4 }
       }
     });
   }
+
+  it("the host's event loop turns while it walks, though a database in the same process answers every statement at once", async () => {
+    const git = new Git();
+
+    try {
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+
+      await smallPushes(git, repo, 200);
+      await sql.execute("DELETE FROM meta WHERE k = 'clean'");
+
+      let turns = 0;
+      let going = true;
+
+      const turn = () => {
+        turns++;
+
+        if (going) setImmediate(turn);
+      };
+
+      setImmediate(turn);
+
+      const gc = await repo.gc();
+
+      going = false;
+      assert.ok("ms" in gc);
+
+      const { ms } = gc;
+
+      assert.ok(turns >= ms / 50, `${turns} turns in ${ms} ms`);
+    } finally {
+      git.remove();
+    }
+  });
 
   it("pushes land while it walks, however long that takes", async () => {
     const b = await built();

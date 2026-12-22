@@ -1,5 +1,5 @@
 import { setTimeout } from "node:timers/promises";
-import { EXPORT_PIECE_BYTES, GC_TURNS, GC_TURN_PAUSE_MS, GC_TURN_WAIT_MS, GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
+import { EXPORT_PIECE_BYTES, GC_TURNS, GC_TURN_PAUSE_MS, GC_TURN_WAIT_MS, GC_WAIT_MS, GC_YIELD_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
 import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
 import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
@@ -21,7 +21,7 @@ import { type Hooks, type Limits, type Log, defaultLimits, silent } from "./seam
 import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
-import { type Gate, gateOf } from "./sql.js";
+import { type Gate, gateOf, yielding } from "./sql.js";
 import { META } from "./statements.js";
 import {
   HEADS, type Metrics, type Settings, clearAll, fullRef, headOf, initSettings, metricsOf, migrate, readSettings, readWritable, setMeta,
@@ -124,6 +124,7 @@ class NoTurn extends Error {}
 
 export class Repository {
   readonly #sql: Gate;
+  readonly #collectingSql: Gate;
   readonly #log: Log;
   readonly #hooks: Hooks;
   readonly limits: Limits;
@@ -135,6 +136,7 @@ export class Repository {
 
   constructor(sql: Parameters<typeof gateOf>[0], opts: RepositoryOptions = {}) {
     this.#sql = gateOf(sql);
+    this.#collectingSql = gateOf(yielding(sql, GC_YIELD_MS));
     this.#log = opts.log ?? silent;
     this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
     this.#hooks = opts.hooks ?? {};
@@ -613,7 +615,7 @@ export class Repository {
       if (collecting === null) return { deferred: "another gc" };
 
       try {
-        return await collectGarbage(this.#sql, this.#log, undefined, undefined, this.#turns(waitMs));
+        return await collectGarbage(this.#collectingSql, this.#log, undefined, undefined, this.#turns(waitMs));
       } catch (e) {
         if (e instanceof NoTurn) return { deferred: "requests under way" };
 
