@@ -8,10 +8,10 @@ import { compress } from "./format/zlib.js";
 import { Allowance, KeptList } from "./kept.js";
 import { unmetered } from "./meter.js";
 import { deletePack } from "./packs.js";
-import { repack, repackPlanBytes } from "./repack.js";
+import { moveDeltas, repack, repackPlanBytes } from "./repack.js";
 import type { Log } from "./seams.js";
 import { type Gate, chunks } from "./sql.js";
-import { META } from "./statements.js";
+import { LOOSE_COPY, META } from "./statements.js";
 import { deleteMeta, forgetClean, markCleanIfSo, markGcNeeded } from "./storage.js";
 
 export interface GcResult {
@@ -83,12 +83,17 @@ interface Entry {
   base: string | null;
 }
 
+interface Leaning extends Entry {
+  baseOid: string;
+}
+
 class GcPlan {
   readonly #budget: Allowance;
   readonly dead: KeptList<DeadPage>;
   readonly live: KeptList<Buffer>;
   readonly deadEntries: KeptList<Entry>;
   readonly doomed: KeptList<Entry>;
+  readonly leaning: KeptList<Leaning>;
   readonly copies: KeptList<Entry>;
   readonly idlePacks: KeptList<number>;
   reachable = 0;
@@ -96,7 +101,7 @@ class GcPlan {
 
   constructor(maxBytes: number) {
     this.#budget = new Allowance(maxBytes, `gc's pending changes are over ${maxBytes / 2 ** 20} MiB`);
-    [this.dead, this.live, this.deadEntries, this.doomed, this.copies, this.idlePacks] = [this.kept(), this.kept(), this.kept(), this.kept(), this.kept(), this.kept()];
+    [this.dead, this.live, this.deadEntries, this.doomed, this.leaning, this.copies, this.idlePacks] = [this.kept(), this.kept(), this.kept(), this.kept(), this.kept(), this.kept(), this.kept()];
   }
 
   kept<T>(): KeptList<T> {
@@ -151,6 +156,7 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
   const rows = plan.kept<Entry>();
   const dead = new Set<number>();
   const copy = new Set<number>();
+  const loose = new Set<number>();
   const deadBase = new Set<number>();
 
   for await (const page of entryPages(d, pack)) {
@@ -163,6 +169,8 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
 
       if (verdicts[i] === "dead") dead.add(r.at);
       else if (elsewhere) copy.add(r.at);
+
+      if (elsewhere === LOOSE_COPY) loose.add(r.at);
     }
 
     for (const [i, r] of outside.entries()) if (baseVerdicts[i] === "dead") deadBase.add(r.at);
@@ -204,7 +212,15 @@ async function planPack(d: Db, marking: Marking, plan: GcPlan, pack: number) {
   plan.reachable += rows.length - dead.size - copy.size;
   plan.entries("dead", rows.all().filter((r) => dead.has(r.at)));
   plan.entries("copies", rows.all().filter((r) => copy.has(r.at)));
-  plan.entries("doomed", rows.all().filter((r) => kept(r) && lost.get(r.at) === true));
+
+  for (const r of rows) {
+    if (!kept(r) || !lost.get(r.at)) continue;
+
+    const base = r.baseAt === null ? undefined : byAt.get(r.baseAt);
+
+    if (base && (kept(base) || (copy.has(base.at) && loose.has(base.at)))) plan.leaning.push({ ...r, baseOid: base.oid }, PLANNED_ENTRY_BYTES);
+    else plan.entries("doomed", [r]);
+  }
 }
 
 async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
@@ -250,7 +266,7 @@ async function planCollection(d: Db, chosen: Mark, maxPlanBytes: number): Promis
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
 
-    plan.spend(repackPlanBytes(livePacks, liveRows, largestPack));
+    plan.spend(repackPlanBytes(livePacks + Math.min(1, plan.leaning.length), liveRows, Math.max(largestPack, plan.leaning.length)));
 
     return plan;
   });
@@ -299,7 +315,7 @@ async function deleteEntries(d: Tx, entries: Entry[]) {
   }
 }
 
-async function rematerialize(d: Db, doomed: readonly Entry[]) {
+async function rebase(d: Db, doomed: readonly Entry[], leaning: Leaning[]) {
   for (const batch of deleteBatches(doomed)) {
     const items: Sized[] = batch.map((e) => ({ oid: e.oid, type: e.type, size: e.size, stored: e.len, packed: { pack: e.pack, at: e.at, len: e.len, baseAt: e.baseAt, base: e.base } }));
     const rows: [string, ObjectType, number, Buffer][] = [];
@@ -309,8 +325,12 @@ async function rematerialize(d: Db, doomed: readonly Entry[]) {
     await d.transaction((tx) => tx.sql.write("restoreObjects", rows));
   }
 
-  for (const batch of deleteBatches(doomed)) await d.transaction((tx) => deleteEntries(tx, batch));
+  await moveDeltas(d, leaning);
+
+  for (const batch of deleteBatches([...doomed, ...leaning].sort((a, b) => b.at - a.at))) await d.transaction((tx) => deleteEntries(tx, batch));
 }
+
+const unstoredVerdicts = (d: Db) => d.sql.page("verdictsOfNoObject");
 
 const emptyPacks = (d: Db) => d.sql.page("emptyLivePacks");
 
@@ -321,7 +341,7 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
   const { reachable, deleted, dead, live } = plan;
 
   if ((await d.meta(META.clean)) !== null) await d.transaction(forgetClean);
-  await rematerialize(d, plan.doomed.all());
+  await rebase(d, plan.doomed.all(), [...plan.leaning]);
 
   for (const batch of deleteBatches(plan.copies)) await d.transaction((tx) => deleteEntries(tx, batch));
 
@@ -347,6 +367,12 @@ export async function collectGarbage(sql: Gate, log: Log, chosen: Mark = chosenM
 
   for (let empty = await emptyPacks(d); empty.length; empty = empty.length < GC_PAGE_ROWS ? [] : await emptyPacks(d)) {
     for (const { id } of empty) await deletePack(d, id);
+  }
+
+  for (let left = await unstoredVerdicts(d); left.length; left = left.length < GC_PAGE_ROWS ? [] : await unstoredVerdicts(d)) {
+    const oids = left.map((r) => r.oid);
+
+    await d.transaction((tx) => tx.sql.write("forgetSpecial", oids));
   }
 
   const repacked = await repack(d, Number(await d.meta(META.forkedAt) ?? 0));

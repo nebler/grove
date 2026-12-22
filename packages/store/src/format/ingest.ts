@@ -4,6 +4,7 @@ import type { Meter } from "../meter.js";
 import { type Addon, addon, asBuffer, bytesLimit, withHandle, objectsLimit, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import type { NewEntry } from "../packs.js";
+import { yielded } from "../stream.js";
 
 export interface PackLimits {
   maxObjectBytes: number;
@@ -43,8 +44,6 @@ export function coreLimits(limits: PackLimits, meter: Meter) {
     maxBaseBytes: BASE_BYTES,
   };
 }
-
-const yielded = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 type Outcome<T> = { threw: false; value: T } | { threw: true; error: unknown };
 

@@ -1,6 +1,6 @@
 import { EXPORT_PIECE_BYTES, GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
-import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
-import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierForTrees, tierReservation, worstCase } from "./admission.js";
+import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, TreesOverTierOne, checkCommit, writeCommit } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, ConflictError, InputError, ReadOnlyError } from "./errors.js";
@@ -20,7 +20,7 @@ import { type Hooks, type Limits, type Log, defaultLimits, silent } from "./seam
 import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
-import { type Gate, gateOf } from "./sql.js";
+import { type Gate, type LentSql, gateOf } from "./sql.js";
 import { META } from "./statements.js";
 import {
   HEADS, type Metrics, type Settings, clearAll, fullRef, headOf, initSettings, metricsOf, migrate, readSettings, readWritable, setMeta,
@@ -115,7 +115,7 @@ function branchRef(branch: string): string {
 }
 
 interface Again {
-  tier: Tier["name"];
+  tier: Tier;
   reserve: number;
 }
 
@@ -180,6 +180,14 @@ export class Repository {
       return await fn();
     } finally {
       release?.();
+    }
+  }
+
+  async #deleting<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } finally {
+      this.#cache.empty();
     }
   }
 
@@ -299,7 +307,7 @@ export class Repository {
     try {
       await this.#alone(async () => {
         await checkNotDeleted(this.#unmetered());
-        await seal(this.#sql, opts, this.#log);
+        await this.#deleting(() => seal(this.#sql, opts, this.#log));
       });
     } finally {
       admit?.();
@@ -394,20 +402,25 @@ export class Repository {
 
     const size = checkCommit(c, this.limits);
     const tiers = commitTiers(size, this.limits);
-    const tier = tiers[again ?? "one"];
+    const tier = again ?? tiers.one;
+    const most = tiers.two;
     const fits = !this.admission || tierReservation(size, this.limits, tier) <= reserved;
     const changed = new BusyError("the commit's contents or the trees on its paths changed while it waited for admission: try again");
 
     if (again !== undefined && !fits) throw changed;
 
     try {
-      return await this.#committed(c, opts, fits ? { mode: "write", tier } : { mode: "measure", tier: tiers.one });
+      return await this.#committed(c, opts, fits ? { mode: "write", tier, most } : { mode: "measure", tier: tiers.one, most });
     } catch (e) {
       if (again !== undefined && (e instanceof FitsTierOne || e instanceof OverTierOne)) throw changed;
 
-      if (e instanceof FitsTierOne) return { tier: "one", reserve: attemptReservation(size, this.limits, tiers.one) };
+      if (e instanceof FitsTierOne) return { tier: tiers.one, reserve: attemptReservation(size, this.limits, tiers.one) };
 
-      if (e instanceof OverTierOne) return { tier: "two", reserve: attemptReservation(size, this.limits, tiers.two) };
+      if (e instanceof OverTierOne) {
+        const two = e.trees ? tierForTrees(size, this.limits, e.trees, e instanceof TreesOverTierOne) : most;
+
+        return { tier: two, reserve: attemptReservation(size, this.limits, two) };
+      }
 
       throw e;
     }
@@ -422,8 +435,10 @@ export class Repository {
       }
 
       const branch = branchRef(c.branch ?? defaultBranch);
+      const { alongside } = opts;
+      const lent = alongside && ((sql: LentSql, done: Committed) => this.#lock.lend(() => alongside(sql, done)));
 
-      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, attempt, opts.alongside));
+      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, attempt, lent));
 
       if ("refused" in written) throw new InputError(written.refused);
 
@@ -607,7 +622,7 @@ export class Repository {
       if (release === null) return { deferred: "requests under way" };
 
       try {
-        return await collectGarbage(this.#sql, this.#log);
+        return await this.#deleting(() => collectGarbage(this.#sql, this.#log));
       } finally {
         release();
       }
@@ -617,7 +632,7 @@ export class Repository {
   }
 
   clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1")));
+    return this.#alone(() => this.#deleting(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1"))));
   }
 
   metrics(): Promise<Metrics> {

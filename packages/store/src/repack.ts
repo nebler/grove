@@ -1,10 +1,11 @@
 import { GC_PAGE_ROWS, JOIN_PACKS, LOCATED_PAGE_ROWS, REPACK_BYTES, REPACK_PACKS, REPACK_ROWS, SMALL_PACK_BYTES } from "./limits.js";
 import { createHash } from "node:crypto";
 import { type Db, runs } from "./db.js";
+import { chunks } from "./sql.js";
 import type { ObjectType } from "./format/objects.js";
 import { PACK_HEADER_BYTES, PACK_TRAILER_BYTES } from "./format/pack.js";
 import { packHeader } from "./format/pack-write.js";
-import { type NewEntry, PackWriter, deletePack, putLocated, withDistance } from "./packs.js";
+import { type NewEntry, PackWriter, type Packed, deletePack, putLocated, withBaseId, withDistance } from "./packs.js";
 
 type LivePack = { id: number; bytes: number; rows: number; live: number };
 
@@ -106,6 +107,10 @@ class Offsets {
   }
 
   of(old: number): number {
+    return this.find(old) ?? notCopied(old);
+  }
+
+  find(old: number): number | undefined {
     let [lo, hi] = [0, this.#n];
 
     while (lo < hi) {
@@ -115,11 +120,13 @@ class Offsets {
       else hi = mid;
     }
 
-    if (lo === this.#n || this.#old[lo] !== old) throw new Error(`the base entry at ${old} was not copied before its delta`);
-
-    return this.#new[lo] ?? 0;
+    return lo < this.#n && this.#old[lo] === old ? this.#new[lo] : undefined;
   }
 }
+
+const notCopied = (at: number): never => {
+  throw new Error(`the base entry at ${at} was not copied before its delta`);
+};
 
 function copiedBase(r: Row, pack: number, offsets: Map<number, Offsets>): number | null {
   if (r.baseAt !== null) return offsets.get(pack)?.of(r.baseAt) ?? null;
@@ -129,7 +136,9 @@ function copiedBase(r: Row, pack: number, offsets: Map<number, Offsets>): number
   return offsets.get(r.basePack)?.of(r.baseEntry) ?? null;
 }
 
-async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<number, Offsets>, append: (b: Buffer) => Promise<void>) {
+type Append = (b: Buffer) => Promise<void>;
+
+async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<number, Offsets>, append: Append) {
   const own = new Offsets(pack.rows);
   const id = await writer.pack();
 
@@ -164,11 +173,7 @@ async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<nu
   if (own.length !== pack.rows) throw new Error(`pack ${pack.id} holds ${own.length} entries, not the ${pack.rows} gc counted`);
 }
 
-export async function repack(d: Db, forkedAt: number): Promise<Repacked> {
-  const { sources, more } = await chosen(d, forkedAt);
-
-  if (!sources.length) return { packs: 0, more };
-
+async function written(d: Db, entries: number, fill: (writer: PackWriter, append: Append) => Promise<void>): Promise<number> {
   const writer = new PackWriter(d);
   const sha = createHash("sha1");
 
@@ -177,17 +182,64 @@ export async function repack(d: Db, forkedAt: number): Promise<Repacked> {
     await writer.append(b);
   };
 
-  await append(packHeader(sources.reduce((n, p) => n + p.rows, 0)));
-
-  const offsets = new Map<number, Offsets>();
-
-  for (const p of sources) await copied(d, writer, p, offsets, append);
-
+  await append(packHeader(entries));
+  await fill(writer, append);
   await writer.append(sha.digest());
 
   const id = await writer.end();
 
   if (id === undefined) throw new Error("a repack wrote no pack");
+
+  return id;
+}
+
+export async function moveDeltas(d: Db, deltas: (Packed & { oid: string; type: ObjectType; size: number; baseOid: string })[]): Promise<void> {
+  if (!deltas.length) return;
+
+  const offsets = new Map([...Map.groupBy(deltas, (e) => e.pack)].map(([pack, own]) => [pack, new Offsets(own.length)]));
+
+  const id = await written(d, deltas.length, async (writer, append) => {
+    const pack = await writer.pack();
+
+    for (const page of chunks(deltas, LOCATED_PAGE_ROWS)) {
+      const located: NewEntry[] = [];
+
+      for (const run of runs(page, (e) => e.len)) {
+        const stored = await d.storedEntries(run);
+
+        for (const [i, e] of run.entries()) {
+          const entry = stored[i];
+          const moved = offsets.get(e.pack);
+
+          if (!entry || !moved) throw new Error(`the entry at ${e.at} of pack ${e.pack} was not read`);
+
+          const at = writer.length;
+          const baseAt = e.baseAt === null ? undefined : moved.find(e.baseAt);
+          const bytes = baseAt === undefined ? withBaseId(entry, e.baseOid) : withDistance(entry, at - baseAt);
+
+          await append(bytes);
+          moved.add(e.at, at);
+          located.push({ oid: e.oid, type: e.type, size: e.size, at, len: bytes.length, baseAt: baseAt ?? null, base: baseAt === undefined ? e.baseOid : null });
+        }
+      }
+
+      await d.transaction((tx) => putLocated(tx, pack, located));
+    }
+  });
+
+  await d.transaction((tx) => tx.sql.write("packLive", id));
+}
+
+export async function repack(d: Db, forkedAt: number): Promise<Repacked> {
+  const { sources, more } = await chosen(d, forkedAt);
+
+  if (!sources.length) return { packs: 0, more };
+
+  const offsets = new Map<number, Offsets>();
+
+  const id = await written(d, sources.reduce((n, p) => n + p.rows, 0), async (writer, append) => {
+    for (const p of sources) await copied(d, writer, p, offsets, append);
+  });
 
   await d.transaction(async (tx) => {
     await tx.sql.write("packLive", id);

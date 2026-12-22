@@ -6,7 +6,7 @@ import { LimitError } from "../src/errors.js";
 import { silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { clonedAsGitHas, dropSide, editedVersions, livePacks, newRepo, sideBy, smallPushes, storedPack } from "./repos.js";
+import { clonedAsGitHas, dropSide, editedVersions, growingVersions, livePacks, newRepo, push, sideBy, smallPushes, storedPack } from "./repos.js";
 import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const judged = (git: Git, pack: Buffer) => git.bytes(pack, "index-pack", "--strict", "--fix-thin", "--stdin");
@@ -76,6 +76,33 @@ describe("gc rewrites packs", () => {
         { packs: [2], packed: before.filter(baseKept), loose: before.filter((e) => !baseKept(e)).map((e) => e.oid) },
       );
       assert.ok(before.filter((e) => e.base !== "").length >= 10);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a branch moved back one commit: gc stores whole only the version beside the dead one, and each older one stays a delta, in the space git's own pack takes", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      growingVersions(git, "f", 12);
+      await push(git, repo, ["main"]);
+
+      const deltas = (await entries(sql)).filter((e) => e.type === "blob" && e.base !== "").length;
+
+      await repo.moveBranch("main", { expect: git.run("rev-parse", "main"), to: git.run("rev-parse", "main~1") });
+      git.run("reset", "-q", "--hard", "main~1");
+      await repo.gc();
+      await clonedAsGitHas(await newRepo(sql), git);
+
+      const loose = await sql.execute("SELECT oid FROM objects WHERE type = 'blob'");
+      const { storedBytes } = await repo.metrics();
+      const packedByGit = git.pack(["main"], "--delta-base-offset").length;
+
+      assert.deepEqual({ deltas, loose: loose.length, left: (await entries(sql)).filter((e) => e.type === "blob" && e.base !== "").length }, { deltas: 11, loose: 1, left: 10 });
+      assert.ok(storedBytes < 1.1 * packedByGit, `${storedBytes} bytes stored of ${packedByGit} git packs`);
     } finally {
       git.remove();
     }

@@ -55,6 +55,8 @@ const page = <R, A extends unknown[]>(d: Omit<PageRead<R, A>, "kind">): PageRead
 const write = <A extends unknown[]>(d: Omit<Write<A>, "kind">): Write<A> => ({ kind: "write", ...d });
 
 const HEX_PER_BYTE = 2;
+const PACKED_COPY = 1;
+export const LOOSE_COPY = 2;
 
 const storedBytes = (rows: { hex: string }[]) => rows.reduce((n, r) => n + r.hex.length / HEX_PER_BYTE, 0);
 
@@ -313,8 +315,8 @@ export const STATEMENTS = {
   }),
   gcEntriesAfter: page<{ at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; elsewhere: number }, [pack: number, after: number]>({
     text: `SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
-        EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid)))
-          OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = l.oid AND b.pack < l.pack) AS elsewhere
+        CASE WHEN EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid))) THEN ${LOOSE_COPY}
+          WHEN EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = l.oid AND b.pack < l.pack) THEN ${PACKED_COPY} ELSE 0 END AS elsewhere
       FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: (pack, after) => [pack, after], most: () => GC_PAGE_ROWS,
     columns: { at: NUMBER, oid: ID, type: TYPE, size: NUMBER, len: NUMBER, baseAt: NUMBER, base: ID, elsewhere: NUMBER },
@@ -322,6 +324,11 @@ export const STATEMENTS = {
   gcPacksAfter: page<{ id: number; state: string; rows: number }, [after: number]>({
     text: `SELECT id, state, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs WHERE id > ? ORDER BY id LIMIT ${GC_PAGE_ROWS}`,
     limit: GC_PAGE_ROWS, params: (after) => [after], most: () => GC_PAGE_ROWS, columns: { id: NUMBER, state: STATE, rows: NUMBER },
+  }),
+  verdictsOfNoObject: page<{ oid: string }, []>({
+    text: `SELECT DISTINCT oid FROM special s WHERE NOT EXISTS (SELECT 1 FROM objects WHERE objects.oid = s.oid)
+      AND NOT EXISTS (SELECT 1 FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid = unhex(s.oid)) ORDER BY oid LIMIT ${GC_PAGE_ROWS}`,
+    limit: GC_PAGE_ROWS, params: none, most: () => GC_PAGE_ROWS, columns: { oid: ID },
   }),
   emptyLivePacks: page<{ id: number }, []>({
     text: `SELECT id FROM packs p WHERE state = 'live' AND NOT EXISTS (SELECT 1 FROM located WHERE pack = p.id) ORDER BY id LIMIT ${GC_PAGE_ROWS}`,

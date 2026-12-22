@@ -2,6 +2,9 @@ export const PUSH_BYTES = 1 << 30;
 export const FETCH_BYTES = 2 ** 32;
 export const MAX_FILE_BYTES = 32 << 20;
 export const READ_BYTES = 2 * MAX_FILE_BYTES;
+export const READ_REBUILD_HELD_BYTES = 2 * MAX_FILE_BYTES;
+export const REBUILD_BYTES = 1 << 30;
+export const REBUILD_TURN_BYTES = 64 << 20;
 export const fileLimit = (maxFileBytes: number) => Math.min(maxFileBytes, MAX_FILE_BYTES);
 export const deflateBound = (bytes: number) => bytes + Math.floor(bytes / 4096) + Math.floor(bytes / 16384) + Math.floor(bytes / 2 ** 25) + 13;
 export const REACH_BYTES = 256 << 20;
@@ -48,6 +51,7 @@ export const EXISTING_TREE_BYTES = 8 << 20;
 export const EDITED_DIR_BYTES = 384;
 export const EDITED_ENTRY_BYTES = 384;
 export const EDITED_ID_BYTES = 128;
+export const LEAST_ENTRY_BYTES = 22;
 export const ENCODED_ENTRY_BYTES = 160;
 
 export const READ_BATCH_IDS = 400;

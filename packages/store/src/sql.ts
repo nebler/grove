@@ -101,12 +101,22 @@ async function lentFor(sql: Sql, part: (lent: LentSql) => Promise<void>): Promis
     },
   };
 
+  const settled = () => {
+    open = false;
+
+    return Promise.allSettled(started);
+  };
+
   try {
     await part(lent);
-  } finally {
-    open = false;
-    await Promise.allSettled(started);
+  } catch (e) {
+    await settled();
+    throw e;
   }
+
+  const failed = (await settled()).find((s) => s.status === "rejected");
+
+  if (failed) throw failed.reason;
 }
 
 export const gateOf = (sql: Sql) => new Gate(sql);

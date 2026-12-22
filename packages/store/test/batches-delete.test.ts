@@ -4,7 +4,7 @@ import { deletePack, putLocated } from "../src/packs.js";
 import type { Sql } from "../src/sql.js";
 import { failAtEach, killable } from "./batch-failures.js";
 import { Git } from "./oracle.js";
-import { dbOf, editedVersions, fetchInto, newRepo, readsAsGitDoes } from "./repos.js";
+import { dbOf, editedVersions, fetchInto, growingVersions, newRepo, push, readsAsGitDoes } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const FILES = 4500;
@@ -117,6 +117,48 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       });
 
       assert.ok(failed >= 4, `${failed} boundaries`);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("gc of a branch moved back one commit, killed at each of its transactions and run again: every version stays readable, and no more than two are stored whole", async () => {
+    const git = new Git();
+
+    try {
+      growingVersions(git, "f", 8);
+
+      const old = git.run("rev-parse", "main");
+      const tip = git.run("rev-parse", "main~1");
+
+      const failed = await failAtEach(async () => {
+        const { sql, arm } = killable();
+        const repo = await newRepo(sql);
+
+        await push(git, repo, [`main=${old}`]);
+        await repo.moveBranch("main", { expect: old, to: tip });
+        git.run("reset", "-q", "--hard", tip);
+
+        return {
+          sql,
+          arm,
+          run: async (fresh) => {
+            assert.ok("deleted" in await fresh.gc());
+          },
+          whole: (fresh) => readsAsGitDoes(fresh, git, "f", 7),
+          check: async (fresh) => {
+            assert.equal(await fresh.needsGc(), false);
+            await readsAsGitDoes(fresh, git, "f", 7);
+            git.verifyPack((await fetchInto(fresh, [tip])).pack, tip);
+
+            const [loose] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM objects WHERE type = 'blob'");
+
+            assert.ok((loose?.n ?? 0) <= 2, `${loose?.n} versions stored whole`);
+          },
+        };
+      });
+
+      assert.ok(failed >= 8, `${failed} boundaries`);
     } finally {
       git.remove();
     }

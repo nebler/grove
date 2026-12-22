@@ -141,7 +141,15 @@ repository's. The store lends it the transaction's `execute` alone and runs noth
 host helper cannot ask through it for a nested transaction and wait behind the one it is in; it
 refuses a statement once the function has settled, so a handle kept past it cannot write outside the
 transaction after the commit; and the transaction ends only once every statement it started has
-settled, so a statement the function started and did not await lands inside it. A callback is the simplest shape that keeps every rule: the alternative,
+settled, so a statement the function started and did not await lands inside it. One rule holds for a
+statement that fails: the commit rolls back and `commit` rejects with the statement's error, whether the
+function awaited it, did not, or caught the error on purpose. The store cannot tell an error the host
+dealt with from one it never saw, so a host that means a statement to fail harmlessly says so in its
+SQL (`INSERT OR IGNORE`, `ON CONFLICT`). A call the function makes on the same `Repository` and that
+would wait is refused at once: the call would wait for the transaction and the transaction for the
+call. `Lock.lend` knows such a call by its async context (`AsyncLocalStorage`), so another request's calls wait
+for the commit as before; a call through a second `Repository` over the same database is not
+seen, and still hangs. A callback is the simplest shape that keeps every rule: the alternative,
 a store that runs inside a transaction the host opened, would have to take its lock and admission
 inside the host's transaction and could not keep a host from moving a ref around `moveRefs`.
 *Tests:* `alongside.test.ts`.
@@ -336,7 +344,7 @@ memory, refused before it is trusted".
 | `pack_chunks` | pack, seq, 256 KiB of the pack | the pack's bytes, header and trailer included, never updated: deleted whole with their pack. A table with rowids (below) |
 | `located` | pack, at, oid, type, size, len, base_at or base | one row an entry: where it lies in its pack, and, for a delta, the entry it was resolved from (`base_at`) or the id outside the pack it was resolved against (`base`, a thin pack's) |
 | `thinned` | pack (the key) | the live packs whose index rows were deleted, marked by a trigger on `located` (`located_thinned`) in the statement that deletes a live pack's row, whatever code runs it, so an older version's gc, run on a store a newer version migrated, still marks what it deletes; forgotten with the pack's row. A pack not in it has a row for each object its header counts. The migration that makes it marks every pack an older version stored |
-| `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's base dies |
+| `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, and what gc stores whole when a delta's own base dies |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
 | `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query, and a `log` skip its offset |
@@ -375,7 +383,7 @@ transaction of their own, while the pack is unwritten (`LOCATED_INSERT_ROWS`): a
 transaction also writes its chunks, its `quarantine` and `parents` rows and their index pages, so
 its bound stays where it was. A pack's id is `AUTOINCREMENT`, never reused once its row is committed, because a repository keeps
 its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each, and 16 MiB of the runs
-of chunks its fetches have streamed). A transaction rolled back gives its id to the next pack, so
+of chunks its fetches have streamed; a gc, a seal and a clear empty it, so it holds nothing they deleted). A transaction rolled back gives its id to the next pack, so
 the one transaction that reads a pack it wrote, a small push's, drops what that memory holds of its
 pack when it fails, before the rollback and again after it ("… and another push then lands as git
 has it under the pack id the failed one had", `batches.test.ts`), and nothing of another pack's, so
@@ -391,15 +399,17 @@ chosen in SQL with `min()` and `GROUP BY`, whose bare columns SQLite takes from 
 chose, so however many pushes stored an object again, a lookup hands JavaScript one row for it. A pack never holds an object twice (the reader refuses such a pack, as
 `git index-pack --strict` does), so within a pack an id is one entry and the reader's order of
 resolving gives an order of bases; a base outside the pack was published before the pack came, so
-it is loose or in an older pack. Following bases therefore only goes back, loose objects are whole,
-and no chain loops. `PackReader` (`packs.ts`) resolves a batch of entries: one recursive query
+it is loose or in an older pack. gc may move an entry to a newer pack than those made from it (steps 2
+and 7), but as a delta of the same object or of a loose one, and it deletes the newer of two copies, so
+following bases still ends at an entry stored whole, loose objects are whole, and no chain loops. `PackReader` (`packs.ts`) resolves a batch of entries: one recursive query
 brings the index rows of their chains of `base_at`, 16 levels an entry a query (`CHAIN_ROWS_PER_ENTRY`,
 so that rows past a base already in the object cache stay few), and one query their bases named by id
 (a loose base's size first, its bytes after, in runs the meter has admitted). Each index row it keeps
 for a chain, and each base it asks for by id, is charged to the meter first (`CHAIN_ROW_BYTES`, 256
 bytes, about what a row costs in JavaScript), and a query asks for no more rows than the meter has
-left, so a pushed chain of any length is refused before the reader holds it. Then the entries of the
-whole batch are read in one pass in stored order, an entry over 1 MiB on its own past the cache. A
+left, so a pushed chain of any length is refused before the reader holds it. Then the entries are read in runs
+of 8 MiB, each run in stored order, a base's before those made from it, and an entry over 1 MiB on
+its own past the cache. A
 chunk is read whole into the cache while the cache has room, or when the batch wants more than 8 of
 its entries or 32 KiB of it; otherwise its entries are read with `substr`, so a walk that touches a
 few small trees in every chunk of a pack larger than the cache does not read each chunk again and
@@ -424,14 +434,30 @@ three allocations of a pack's size for each clone, and V8 marks its whole heap o
 12 MiB of buffers allocated (docs/perf.md). The reader inflates each entry in Node's zlib
 and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
-on the object asked for, not on its bases. It charges the meter for each chunk it reads whole a full 256 KiB before the read, and gives back
+on the object asked for, not on its bases. It asks the meter for each chunk it reads whole a full 256 KiB before the read, and gives back
 after it what the chunk did not hold (a pack's last chunk is short), so a chunk costs what it stores
-and no read selects one the meter has no room for; it charges each body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
+and no read selects one the meter has no room for. Chunks read to rebuild an object are asked of a copy of
+the meter, since their bytes are counted as below.
+An object asked for costs a read what it returns, the larger of its size and its stored length, beside
+its index rows; the same whether its chain was read or found in the cache. What it is made from is
+counted twice, apart from that. What is in memory at once (a run's entries, a delta's instructions, a
+base until the last delta made from it) is held against `held` and past that against the read's own bytes,
+and let go when the buffer is, so a chain holds two of its versions however long it is. What is
+rebuilt in all (`rebuilt`) is every step's stored length, result and instructions: 1 GiB (`REBUILD_BYTES`),
+or the meter's bytes where those are more. A step's length and result are charged from its index row, so a
+chain past it is refused with no byte of a pack read, and its instructions before they are inflated, so
+a pusher who builds absurd chains makes only its own reads refuse, each for at most about a second's
+work, which yields to other requests every 64 MiB (`REBUILD_TURN_BYTES`). Every step was once charged as if the read returned
+it: a file of 1.5 MiB could not be read after its 42nd push, nor a pushed one of 32 MiB at all.
+*Tests:* "a file of 6 MiB edited by one push after another …", "the largest file a push may carry …",
+"a read is charged what it returns …", "a delta chain whose versions pass the work a read may do …" and
+"a delta whose instructions inflate past the work a read may do …" (`packed-reads.test.ts`).
 Internal reads take the pack cache's buffers as they are. File reads and exports hand out owned
 buffers, so editing returned bytes changes no later read. A single loose file can use the fresh
 inflate buffer directly. Packed files use a copy of the cache's bytes. `readMany` gives each path
 its own editable buffer, even when two paths name the same blob. The other way, a commit
-reads its caller's object once, as `commit` is called and before it awaits anything (`staged.ts`:
+reads its caller's object twice at most: its keys as `commit` is called and before it awaits anything, and,
+once an attempt, after its admission, everything else in one step (`staged.ts`:
 the branch, the expected tip, the message and the author's name and email, each a primitive string,
 and each own key of its changes with its content, a string, `null` or a `Uint8Array` (a `Buffer` is
 one; a `DataView` and other typed arrays are refused), whose size is read through the built-in
@@ -478,7 +504,8 @@ bodies in batches. The page can include a merge or a commit with no index row as
 The body's first parent starts the next page. Both queries charge the commits they may select
 before SQL runs.
 
-`diff` reads differing trees together at each depth, at most 400 tree ids per statement. It
+`diff` reads differing trees together at each depth, at most 400 tree ids per statement, and refuses
+a changed path that is not UTF-8, and paths that come to over 64 MiB together (`READ_BYTES`). It
 charges the entries again when another path uses the same tree. `readMany` resolves its paths
 in groups of up to 400, shares the parsed trees across the call, and returns files in request order.
 It copies the paths it is given as it checks them, before it awaits anything, so a path added to
@@ -1015,13 +1042,25 @@ clone whose request fails starts over once, on a new incarnation.
    bases down to its end: an entry whose chain reaches a dead entry or a copy, or a base named by an id
    that is dead, however far down, will lose its base (a force-push of history git sent whole deltas
    the old versions against the newest, so one dead tip can hold up a long chain).
-2. Forget the `clean` mark if it is set. Store the entries that will lose their base whole as loose
-   objects, in batches, then delete their index rows and the copies' rows. The loose row, or the older
-   pack's, is the one reads take, so nothing changes for a reader.
+2. Forget the `clean` mark if it is set. Store whole, as loose objects and in batches, the entries
+   whose own base goes: a dead one, a copy whose other row is packed, a base named by an id that is dead.
+   The others that will lose their base lean on an entry that is itself stored whole or moved here, or on a
+   copy of a loose object, and are moved as the deltas they are into one new pack
+   (`moveDeltas`, `repack.ts`), written in quarantine as step 7's is: an ofs-delta to a base in the same
+   pack, or a ref-delta to a loose one. One transaction makes it live. Then delete the old index rows
+   of both, in batches, each pack's from its end, so that a delta's row goes before its base's, and the
+   copies' rows. Until its old row goes a moved entry is read from the older pack, whose chain is whole;
+   after, from the new one. A gc killed here finds the loose objects and one of the two packs' rows to be
+   copies, and stores whole at most the entries beside a copy. Storing the whole chain whole, as gc once
+   did, took a store of 40 versions from 0.23 MiB to 8.57 MiB when its branch moved back one commit, for
+   good. The old pack's bytes come back in step 7 once half of them are dead. *Tests:* "a branch
+   moved back one commit …" (`repack.test.ts`) and "gc of a branch moved back one commit, killed at each of its
+   transactions …" (`batches-delete.test.ts`).
 3. Put the dead back into quarantine.
 4. Take the live objects in quarantine out of it.
 5. Delete the dead from every table, in batches of up to 500 rows and 32 MiB of inflated object
    sizes, packed entries by their row. An object larger than the byte target is deleted by itself.
+   After step 6, forget the verdicts (`special`) of objects no longer stored, a refused push's among them.
 6. Delete whole the packs no push published (quarantine, dead) and the live ones no row is left in:
    their index rows, then their chunks 256 at a time (64 MiB, under Rivet's 128 MiB of changed pages a
    transaction), then the pack's row. gc never changes a chunk, so a fork, whose pages are its
@@ -1034,7 +1073,7 @@ clone whose request fails starts over once, on a new incarnation.
    transaction. An ofs-delta's distance is rewritten to where its base now is; a ref-delta whose base
    entry was copied before it becomes an ofs-delta to that entry, its delta as it was; a ref-delta
    whose base is elsewhere stays one. Each entry's base comes along or is live elsewhere, since step 2
-   stored whole the entries whose base dies. One transaction makes the new pack live and the copied
+   left no entry whose base dies. One transaction makes the new pack live and the copied
    ones dead, which are then deleted as in step 6. Step 1 reserves the repack's share of the
    256 MiB plan before the first write. The live pack and entry counts can only fall before
    selection. Reserve 64 bytes per slot of every full page plus a final page, even when empty.
@@ -1165,7 +1204,7 @@ it with `fsck --full --strict`. These tests cover the named statements, not ever
 | a small push's one transaction (pack under 8 MiB and 2,000 objects) | nothing of the push: no pack, chunk, index row or ref | nothing to clean up. git's retry pushes again |
 | a file-API commit, `updateRefs` | an interrupted transaction rolls back. A file commit refused by the push check can leave objects in quarantine | the commit action schedules gc even when it throws. After a crash, `needsGc` brings collection forward on wake |
 | a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
-| a gc step | some entries stored whole as loose objects (their index rows maybe still there: the loose row is read first), some dead back in quarantine, some deleted, a pack being deleted in quarantine with some of its index rows and chunks, a repack's new pack in quarantine (its sources still live) or the packs it copied dead (the new one live); the mark; no `clean` mark, so clones walk | the next gc marks again from what is stored, deletes the quarantine and dead packs whole, and finishes |
+| a gc step | some entries stored whole as loose objects (their index rows maybe still there: the loose row is read first), the deltas that lean on them in a new pack, in quarantine or live (their old index rows maybe still there: the older pack's are read first), some dead back in quarantine, some deleted, a pack being deleted in quarantine with some of its index rows and chunks, a repack's new pack in quarantine (its sources still live) or the packs it copied dead (the new one live); the mark; no `clean` mark, so clones walk | the next gc marks again from what is stored, deletes the quarantine and dead packs whole, and finishes |
 | a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
 | a make (create, fork, clone) whose runner died | a row whose lease lapses within 60 s, maybe a half-filled repository | grove-rivet: the namespace's next wake makes it a tombstone at once (its runners died with it) and destroys it. OpenOrange: the first binding call after the lease lapsed makes it a tombstone (`doomed`), and the recovery beside that call destroys it. On either host a request for the name after the lease lapsed does the same, and starts over on a new id |
 | a delete, or the destroy of a failed make | a tombstone | the host's next recovery destroys it: grove-rivet's on the namespace's next wake, OpenOrange's beside its next binding call |
@@ -1188,7 +1227,7 @@ join). The largest commit a push's 50,000 objects allow, 49,898 files in 100 dir
 and under a 3 GiB budget are busy before a row is written ("A commit's reservation", below). A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63, and never ending in `.git` (which
 would produce `.git.git` remotes). Token lifetimes: 60 s to a year; expired and revoked tokens stay
-for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Commit inputs accept
+for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. grove-artifacts' commit inputs accept
 `[path, content]` entry lists as well as plain records because RivetKit's CBOR drops `__proto__`
 keys on plain objects.
 
@@ -1209,6 +1248,7 @@ the following work allowances.
 |---|---|---|---|
 | bytes read or inflated (a push's: its pack, its thin-pack bases and each body its check walks) | 1 GiB | 4 GiB | 1 GiB |
 | items | 262,144 pkt-lines | 1,048,576 pkt-lines and refs | 262,144 ids, refs, tree entries the file API reads, a diff's entries and a log's commits |
+| bytes of the versions a delta is rebuilt from (`REBUILD_BYTES`, or the row above where that is more) | 1 GiB | 4 GiB | 1 GiB |
 | commits and tags searched below the refs for a want or have | | 256 MiB | |
 | body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
 
@@ -1232,6 +1272,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | Bodies offered to a push's check in one call (`OFFER_RUN_BYTES`) | 1 MiB, or one larger body alone: the bodies are copied into a buffer of this size as the stream hands them on, about 150 calls for workerd's 150 MiB of trees |
 | File API whole-object read (`READ_BYTES`) | 64 MiB, twice the largest file a commit writes (`MAX_FILE_BYTES`, 32 MiB, below the host's `maxFileBytes` if that is larger: a commit refuses a larger file, since it could not be read back), so that the trees on its path and its commit fit beside it while they come to under 32 MiB together |
+| What a file API read holds of the entries, bases and instructions it rebuilds an object from (`READ_REBUILD_HELD_BYTES`) | 64 MiB beside the above: a base and its delta's instructions, each of the largest file's size |
 | Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation; the rest are ignored, which costs only a larger pack) |
 | Annotated tag chain depth (`MAX_TAG_CHAIN_DEPTH`) | 100 |
 | Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files), checked on a name's length and then its UTF-8 length before any of it is converted, and for a branch on its short name and again with `refs/heads/` before it ("refuse a name over 4,096 bytes", `branches.test.ts`) |
@@ -1309,8 +1350,8 @@ What a push holds at once, beside the host's own piece of its body: the commands
 bytes an object at most), its cache (16 MiB) and the objects it works on (three of the per-file
 limit at most, a few KiB for most pushes); the Rust batch and the JavaScript copy made by the
 addon (`Bodies::of` in `format-napi/src/pack.rs`), each up to 8 MiB or one larger non-blob body
-alone so the reader always makes progress (`hand_on` in `pack/stream.rs`); the bodies
-kept for the check (64 MiB); the check's walk (64 MiB); and one run of bodies the check reads back
+alone so the reader always makes progress (`hand_on` in `pack/stream.rs`); the check's walk, with the
+graph it built of the bodies it was offered (64 MiB together); and one run of bodies the check reads back
 (8 MiB). None of it grows with the pack's bytes: the index grows with its count of objects, which
 the object limit bounds, and the rest has a size of its own. The test "what a stream holds grows
 with its index alone however many bytes it is fed" (`out_of_memory.rs`) feeds 32 and 96 MiB of
@@ -1374,7 +1415,10 @@ A read holds more than the meter charges for it: a loose object comes back as he
 bytes), is decoded into a buffer (once), inflates into zlib's pieces and then their join (twice its
 size), and is parsed (once); a packed one comes back as its chunks' hex and their buffers and its
 joined entry, then inflates and is parsed. So a read holds at most six times (`READ_HELD_PER_BYTE`)
-what it is charged.
+what it is charged. What a delta is made from is charged the same way while it is held. The file API's
+reads have 64 MiB for it beside their own (`READ_REBUILD_HELD_BYTES`), within their six times 64 MiB,
+because a packed entry's hex is read 8 MiB at a time; the commit tiers' reads have none, and hold it
+against their own bytes.
 
 A commit runs in one of two tiers, each a reservation and the meters it was sized from. A tier's
 three phases follow one another, each after the last let go of what it held, so it reserves
@@ -1415,7 +1459,17 @@ tree's encoding, charged while it is made, is at most what its entries were char
 `P = 1 MiB` (`TIP_READ_BYTES`). Tier two is what the store's own limits let a commit read and hold,
 main's: the request's 262,144 items for the trees' entries, at most a file's size (`maxFileBytes`)
 for each tree and for the tip, and the request's 1 GiB in all: `T = min(1 GiB, t × maxFileBytes)`,
-`E = 2 × (n + 262,144 × 384 + 4 × T)`, `P = maxFileBytes`. A commit enters on its keys' reservation and runs tier one under it. If its snapshot shows that
+`E = 2 × (n + 262,144 × 384 + 4 × T)`, `P = maxFileBytes`. Those are its most, and what a commit whose tip
+did not fit tier one asks for. One whose trees or edit did not fit knows more: before it leaves its
+reservation, and with its edit let go, it looks at the trees its paths go through that are there
+(`treesOnPaths`, a level at a time, in runs of 8 MiB, which the check's reads are reserved for), and
+counts those it opened `o`, their sizes together `B` (a tree on two paths' folders twice, as the edit holds it), and,
+below a tree over 8 MiB, which it does not read, the directories `u` its paths still name. A folder
+that is not there costs no tree. Then, with `X = min(1 GiB, B + u × maxFileBytes)`, `E = 2 × (n + min(262,144, X / 22) × 384 + 4 × X)`
+(an entry is at least 22 bytes: a space, a NUL and an id), never under tier one's; `P` stays 1 MiB; and `T` stays 4 MiB
+where the root is the only tree there and tier one read it, and is `(o + u) × maxFileBytes` otherwise, since a tree may be
+stored as a delta of a larger one. A meter of tier two's that is below its most and
+refuses means the branch moved since, and the commit is busy; one at its most refuses for good. A commit enters on its keys' reservation and runs tier one under it. If its snapshot shows that
 writing in tier one needs more than that reservation (its contents are larger than the 8 MiB allowed
 for), it still reads its tip and its trees and builds its edit under tier one's meters, which that
 reservation covers, and stops before it writes a row; if one of tier one's meters refuses (a tree on
@@ -1433,12 +1487,15 @@ Under Artifacts' limits a commit of 3 one-byte files is admitted on its keys at 
 and needs 67,116,977 of them in tier one (the check's reads dominate); a commit of 64 MiB with a
 32 MiB file among 20,002 is admitted on its keys at 159,626,056 and again in tier one at 338,807,196; a 10,000-file first tree like `bench:workspace`'s, 79.5 MiB declared (it needs
 `maxPushBytes` raised to 128 MiB) on its keys at 177,697,658 and again in tier one at 260,777,825. A root tree holds a one-file commit in tier one up to 24,673 names of 10 bytes; past it,
-the commit (admitted on its keys at 75,501,199) runs in tier two at 679,480,984 bytes (`T` = 32 MiB, one tree). On a root tree of 200,000
-such names (7.6 MB), the commit's process held at most 211 to 223 MB above what it held before (three
-runs, heap and external memory sampled at every statement and every charge, garbage included): a
-third of that bound, which also covers the larger trees main accepts. Where `main` reserved 128 MiB for
+the commit (admitted on its keys at 75,501,199) runs in tier two at 108,978,464 bytes. On a root tree of 200,000
+such names (6.8 MB, `T` = 32 MiB) it runs at 471,845,528, and its process held at most 211 to 223 MB above what it held before (three
+runs, heap and external memory sampled at every statement and every charge, garbage included): under half
+of that. Tier two once asked for its most always, a file's size for each folder a path names, there or not: 11
+one-byte files in 11 new folders of a root of 25,000 names asked for 3.63 GB, more than the default budget, and never
+landed; they ask for 110,424,611 now and hold 48 MB, and for 250,557,863 once the folders are there. *Tests:* "11 one-byte files in 11 folders …" and "a commit whose branch moves to a wider
+tree …" (`tiers.test.ts`). Where `main` reserved 128 MiB for
 every commit (and counted neither the reads' hex nor the edit), the 3 GiB default budget holds 42
-small commits at once, and 4 in tier two.
+small commits at once, and 27 of a file on a root of 25,000 names.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
 nearly one offset per object when a pack consists of deep delta chains. So is the window a fetch's

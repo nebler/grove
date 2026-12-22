@@ -1,10 +1,10 @@
-import type { Db } from "./db.js";
+import { type Db, runs } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { hashObject } from "./format/addon.js";
-import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, READ_BATCH_IDS, deflateBound } from "./limits.js";
+import { ENCODED_ENTRY_BYTES, EDITED_DIR_BYTES, EDITED_ENTRY_BYTES, EDITED_ID_BYTES, READ_BATCH_IDS, READ_BYTES, RUN_BYTES, deflateBound } from "./limits.js";
 import { OID_RAW_BYTES, type RawEntry, TREE_MODE, encodeTree, rawEntries } from "./format/objects.js";
 import { KeptMap, meterBudget } from "./kept.js";
-import type { Meter } from "./meter.js";
+import { type Meter, treeReadMeter } from "./meter.js";
 import { type PathKey, readTreeBatch, readTrees, treeEntries } from "./files.js";
 import { chunks } from "./sql.js";
 import type { ObjectBatch } from "./storage.js";
@@ -87,7 +87,6 @@ interface Walk {
   dir: Dir;
   names: PathKey[];
   depth: number;
-  change: number;
 }
 
 function unopenedOn(walks: Walk[]): Map<string, Unopened[]> {
@@ -112,18 +111,29 @@ function unopenedOn(walks: Walk[]): Map<string, Unopened[]> {
   return unopened;
 }
 
+function foldersToOpen(paths: PathKey[]): number[] {
+  const order = paths.map((path, change) => ({ key: `${path.replaceAll("/", "\0")}\0`, change, folders: path.split("/").length - 1 })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.change - b.change));
+  const open = order.map(() => 0);
+  const above: typeof order = [];
+
+  for (const p of order) {
+    while (above.length && !p.key.startsWith(above.at(-1)?.key ?? "")) above.pop();
+
+    open[p.change] = above.reduce((n, a) => (a.change < p.change ? Math.min(n, a.folders) : n), p.folders);
+
+    if (above.at(-1)?.key !== p.key) above.push(p);
+  }
+
+  return open;
+}
+
 async function openAlongPaths(d: Db, root: Dir, changes: [PathKey, Content | null, FileMode | undefined][], edit: Meter): Promise<void> {
-  const firstChange = new Map<PathKey, number>();
+  const open = foldersToOpen(changes.map(([path]) => path));
 
-  for (const [change, [path]] of changes.entries()) if (!firstChange.has(path)) firstChange.set(path, change);
+  let walks = changes.flatMap(([path], change): Walk[] => {
+    const names = path.split("/").slice(0, open[change]);
 
-  const changedBefore = (w: Walk) => (firstChange.get(w.names.slice(0, w.depth + 1).join("/")) ?? w.change) < w.change;
-  const goesOn = (w: Walk) => w.depth < w.names.length && !changedBefore(w);
-
-  let walks = changes.flatMap(([path], change) => {
-    const w: Walk = { dir: root, names: path.split("/").slice(0, -1), depth: 0, change };
-
-    return goesOn(w) ? [w] : [];
+    return names.length ? [{ dir: root, names, depth: 0 }] : [];
   });
 
   while (walks.length) {
@@ -131,11 +141,74 @@ async function openAlongPaths(d: Db, root: Dir, changes: [PathKey, Content | nul
 
     walks = walks.flatMap((w) => {
       const e = w.dir.entries.get(w.names[w.depth] ?? "");
-      const next: Walk | null = isDir(e) ? { dir: e, names: w.names, depth: w.depth + 1, change: w.change } : null;
 
-      return next && goesOn(next) ? [next] : [];
+      return isDir(e) && w.depth + 1 < w.names.length ? [{ dir: e, names: w.names, depth: w.depth + 1 }] : [];
     });
   }
+}
+
+export interface TreesOnPaths {
+  opened: number;
+  bytes: number;
+  below: number;
+}
+
+interface OnPaths {
+  oid: string;
+  paths: PathKey[][];
+}
+
+function childrenOn({ paths }: OnPaths, tree: Buffer, depth: number): OnPaths[] {
+  const named = Map.groupBy(paths.filter((names) => depth < names.length), (names) => names[depth] ?? "");
+  const children: OnPaths[] = [];
+
+  for (const e of rawEntries(tree)) {
+    const at = e.mode === TREE_MODE ? named.get(e.name.toString("latin1")) : undefined;
+
+    if (at) children.push({ oid: e.oid, paths: at });
+  }
+
+  return children;
+}
+
+export async function treesOnPaths(d: Db, root: string | null, paths: PathKey[]): Promise<TreesOnPaths> {
+  const seen = { opened: 0, bytes: 0, below: 0 };
+  let level: OnPaths[] = root === null ? [] : [{ oid: root, paths: paths.map((path) => path.split("/").slice(0, -1)) }];
+
+  for (let depth = 0; level.length; depth++) {
+    const at = Map.groupBy(level, (o) => o.oid);
+    const next: OnPaths[] = [];
+
+    for (const part of chunks([...at.keys()], READ_BATCH_IDS)) {
+      const sized = await d.lookUp(part);
+
+      for (const { oid, size } of sized) {
+        seen.opened += at.get(oid)?.length ?? 0;
+        seen.bytes += size * (at.get(oid)?.length ?? 0);
+      }
+
+      const goingOn = sized.filter((s) => at.get(s.oid)?.some((o) => o.paths.some((names) => depth < names.length)));
+
+      for (const run of runs(goingOn, (s) => s.size)) {
+        const children: OnPaths[] = [];
+
+        try {
+          await readTrees(d.metered(treeReadMeter(RUN_BYTES, LimitError)), run.map((s) => s.oid), (oid, tree) => {
+            for (const o of at.get(oid) ?? []) children.push(...childrenOn(o, tree, depth));
+          });
+          next.push(...children);
+        } catch (e) {
+          if (!(e instanceof LimitError)) throw e;
+
+          for (const { oid } of run) for (const o of at.get(oid) ?? []) seen.below += o.paths.reduce((n, names) => n + Math.max(0, names.length - depth), 0);
+        }
+      }
+    }
+
+    level = next;
+  }
+
+  return seen;
 }
 
 function bytesOf(c: Content): Uint8Array {
@@ -230,10 +303,17 @@ function encoded(dir: Dir, root: Dir, ids: Map<Dir, string | null>, max: number)
   return tree;
 }
 
-function* below(dir: Dir): Generator<Dir> {
-  for (const e of dir.entries.values()) if (isDir(e)) yield* below(e);
+function* below(root: Dir): Generator<Dir> {
+  const open = [{ dir: root, rest: root.entries.values() }];
 
-  yield dir;
+  for (let top = open.at(-1); top; top = open.at(-1)) {
+    const e = top.rest.next();
+
+    if (e.done) {
+      open.pop();
+      yield top.dir;
+    } else if (isDir(e.value)) open.push({ dir: e.value, rest: e.value.entries.values() });
+  }
 }
 
 export interface Made {
@@ -361,7 +441,7 @@ function diffEntries(d: Db, oid: string | null, loaded: Trees, seen: Trees): Map
   return entries;
 }
 
-function compareEntries(leftEntries: Map<PathKey, RawEntry>, rightEntries: Map<PathKey, RawEntry>, pathPrefix: PathKey, changes: PathChange[], next: TreeDiffFrame[]) {
+function compareEntries(leftEntries: Map<PathKey, RawEntry>, rightEntries: Map<PathKey, RawEntry>, pathPrefix: PathKey, changed: (change: PathChange) => void, next: TreeDiffFrame[]) {
   for (const name of new Set([...leftEntries.keys(), ...rightEntries.keys()])) {
     const leftEntry = leftEntries.get(name);
     const rightEntry = rightEntries.get(name);
@@ -369,9 +449,9 @@ function compareEntries(leftEntries: Map<PathKey, RawEntry>, rightEntries: Map<P
     const rightFile = rightEntry?.mode === TREE_MODE ? undefined : rightEntry;
     const path = pathPrefix + name;
 
-    if (leftFile && rightFile && (leftFile.oid !== rightFile.oid || leftFile.mode !== rightFile.mode)) changes.push({ path, status: "modified" });
-    else if (leftFile && !rightFile) changes.push({ path, status: "deleted" });
-    else if (rightFile && !leftFile) changes.push({ path, status: "added" });
+    if (leftFile && rightFile && (leftFile.oid !== rightFile.oid || leftFile.mode !== rightFile.mode)) changed({ path, status: "modified" });
+    else if (leftFile && !rightFile) changed({ path, status: "deleted" });
+    else if (rightFile && !leftFile) changed({ path, status: "added" });
 
     const leftSubtree = leftEntry?.mode === TREE_MODE ? leftEntry.oid : null;
     const rightSubtree = rightEntry?.mode === TREE_MODE ? rightEntry.oid : null;
@@ -383,6 +463,16 @@ function compareEntries(leftEntries: Map<PathKey, RawEntry>, rightEntries: Map<P
 export async function diffTrees(d: Db, fromTree: string, toTree: string): Promise<PathChange[]> {
   const changes: PathChange[] = [];
   const seen: Trees = new Map();
+  let pathBytes = 0;
+
+  const changed = (change: PathChange) => {
+    pathBytes += change.path.length;
+
+    if (pathBytes > READ_BYTES) throw new LimitError(`the paths of this diff come to over ${READ_BYTES / 2 ** 20} MiB together`);
+
+    changes.push(change);
+  };
+
   let level: TreeDiffFrame[] = fromTree === toTree ? [] : [{ leftTree: fromTree, rightTree: toTree, pathPrefix: "" }];
 
   while (level.length) {
@@ -403,7 +493,7 @@ export async function diffTrees(d: Db, fromTree: string, toTree: string): Promis
         const left = diffEntries(d, leftTree, loaded, seen);
         const right = diffEntries(d, rightTree, loaded, seen);
 
-        compareEntries(left, right, pathPrefix, changes, next);
+        compareEntries(left, right, pathPrefix, changed, next);
       }
     }
 

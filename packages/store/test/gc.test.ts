@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { gateOf } from "../src/sql.js";
+import { randomBytes } from "node:crypto";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock } from "../src/lock.js";
@@ -11,8 +12,82 @@ import { collectGarbage } from "../src/gc.js";
 import { GC_PAGE_ROWS } from "../src/limits.js";
 import { silent } from "../src/seams.js";
 import { gated, memorySql, spied } from "./sqlite.js";
+import v8 from "node:v8";
+import vm from "node:vm";
+
+v8.setFlagsFromString("--expose_gc");
+
+// SAFETY: --expose_gc exposes V8's global gc() function inside a new VM context.
+const collect = vm.runInNewContext("gc") as () => void;
+
+async function heldBuffers(): Promise<number> {
+  for (let i = 0; i < 3; i++) {
+    collect();
+    await nextTurn();
+  }
+
+  return process.memoryUsage().arrayBuffers;
+}
 
 describe("Repository: crashes and gc", () => {
+  it("gc deletes the verdicts of special files a refused push left, with the files, and keeps those of files still stored", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const verdicts = async () => (await sql.execute<{ oid: string }>("SELECT oid FROM special ORDER BY oid")).map((r) => r.oid);
+
+    try {
+      git.write(".gitattributes", "* text\n");
+      await push(git, repo, [git.commit("good")]);
+
+      const kept = git.run("rev-parse", "HEAD:.gitattributes");
+
+      git.write(".gitattributes", `${"x".repeat(2049)}\n`);
+
+      const bad = git.commit("bad");
+      const refused = git.run("rev-parse", "HEAD:.gitattributes");
+
+      assert.deepEqual((await repo.receive(git.pack([bad], "--delta-base-offset"), [{ name: "refs/heads/bad", expect: null, to: bad }])).results.map((r) => r.ok), [false]);
+      await sql.execute("INSERT INTO special (oid, kind, problem) VALUES (?, 'gitattributes', NULL)", "1".repeat(40));
+      assert.deepEqual(await verdicts(), ["1".repeat(40), kept, refused].sort());
+      await repo.gc();
+      assert.deepEqual(await verdicts(), [kept]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("gc, a seal and a clear leave none of the bytes the repository's reads had cached", async () => {
+    const cached = async (deleting: (repo: Repository) => Promise<object | void>) => {
+      const git = new Git();
+      const repo = await newRepo();
+
+      try {
+        git.write("f", randomBytes(12 << 20));
+        await push(git, repo, [`main=${git.commit("c")}`]);
+        await fetchInto(repo, [git.run("rev-parse", "HEAD")]);
+
+        const before = await heldBuffers();
+
+        await deleting(repo);
+
+        const freed = before - (await heldBuffers());
+
+        await repo.needsGc();
+
+        return freed >= 11 << 20;
+      } finally {
+        git.remove();
+      }
+    };
+
+    const freed = [];
+
+    for (const deleting of [(repo: Repository) => repo.gc(), (repo: Repository) => repo.seal({ readOnly: true, defaultBranchOnly: false }), (repo: Repository) => repo.clear()]) freed.push(await cached(deleting));
+
+    assert.deepEqual(freed, [true, true, true]);
+  });
+
   it("gc reserves the repack scan before deleting even one loose object", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
