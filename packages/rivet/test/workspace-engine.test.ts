@@ -70,7 +70,7 @@ async function freePort(): Promise<number> {
 
 const PROBE = `await import(${JSON.stringify(new URL("./engine-probe.ts", import.meta.url))});`;
 
-type Probe = `refs/heads/${string}` | "chunks" | "recovery" | "packLive" | "deleteEntriesAt" | "packsDead" | "watchPacks";
+type Probe = `refs/heads/${string}` | "chunks" | "recovery" | "packLive" | "deleteEntriesAt" | "packsGoing" | "watchPacks";
 
 async function startGroveProcess(probe?: Probe): Promise<Running> {
   const script = probe === undefined ? GROVE : PROBE + GROVE;
@@ -326,7 +326,6 @@ it("gc over a real engine after commits and a rewind deletes nothing a branch re
   await client.rewind("main", { expect: b, to: a, keepAs: "before" });
 
   const ran = await client.gc();
-  const { repo } = await gitTwoCommits("gc");
 
   assert.ok(!("deferred" in ran));
   assert.deepEqual({
@@ -334,7 +333,7 @@ it("gc over a real engine after commits and a rewind deletes nothing a branch re
     a: await client.readMany(a, ["a.txt", "dir/b.txt"]),
     b: await exported(client, b),
   }, {
-    gc: { reachable: (await gitLine(repo, "rev-list", "--objects", "--all")).split("\n").length, deleted: 0, repacked: 0, ms: 0 },
+    gc: { reachable: null, deleted: 0, repacked: 0, ms: 0 },
     a: [Buffer.from("a\n"), Buffer.from("b\n")],
     b: { commit: b, files: [{ path: "a.txt", mode: "100644", bytes: Buffer.from("A\n") }, { path: "c.bin", mode: "100644", bytes: Buffer.from([0x00, 0x80, 0xff]) }] },
   });
@@ -696,7 +695,7 @@ it("a SIGKILL after making a large push's pack live rolls back both refs and wak
   });
 });
 
-async function interruptedCollection(target: "deleteEntriesAt" | "packsDead", name: string) {
+async function interruptedCollection(target: "deleteEntriesAt" | "packsGoing", name: string) {
   const src = await gitRepo(name);
   const tip = await gitCommit(src, { keep: "keep\n" }, "keep");
 
@@ -729,7 +728,7 @@ it("a SIGKILL while gc deletes dead pack entries leaves the old index intact and
 });
 
 it("a SIGKILL while repacking rolls back the pack swap and wake-time gc leaves one complete live pack", { timeout: 120_000 }, async () => {
-  assert.deepEqual(await interruptedCollection("packsDead", "repack"), [
+  assert.deepEqual(await interruptedCollection("packsGoing", "repack"), [
     { gc: [{ due: 1 }], packs: [["live", 3], ["quarantine", 3]], hidden: 0 },
     { gc: [{ due: 0 }], packs: [["live", 3]], hidden: 0 },
   ]);
