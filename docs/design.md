@@ -399,6 +399,17 @@ rowids, as it has had since stored packs existed: in a table `WITHOUT ROWID` a r
 b-tree, whose overflow pages SQLite walks without its cache, and on this Mac (node:sqlite) a whole
 256 KiB chunk took 611 µs there against 284 µs, a 300-byte `substr` of one 375 µs against 45 µs.
 
+**Bases in groups.** A thin push names a base outside its pack for nearly every file and tree it
+changes. The reader asks for one at a time, and only once the pack has ended, since a base may come later
+in the same pack; by then it knows all it still wants (`nextBases`). So the first ask looks up to 400 of
+them up in one query, and reads them with their chains together, up to 4 MiB of objects ahead of the asks
+(`BASES_AHEAD_BYTES`, which a push's reservation counts; a larger one is read alone when asked for).
+What was looked up and is not stored is remembered, so a pack naming many missing bases looks each up
+once. The reader takes and checks each base as before. *Tests* (`bases-ahead.test.ts`): "are looked up
+together: a push that edits 100 files asks SQLite about as often as one that edits 10", "are the same
+however the pack is cut into pieces", "are held within their bytes …" and "a base no object has is
+refused …"; "a_reader_names_the_bases_it_will_ask_for_in_the_order_it_asks_each_once" (`pack_read.rs`).
+
 **Whole bases.** A thin push makes a changed file or tree a delta on the version the server has, so
 without a limit a chain grows by one pack a push: pushing godotengine/godot in about 150 pushes made
 chains 400 deltas deep, and a byte read cost 34 bytes made. When a push asks for a base whose chain is
@@ -1392,12 +1403,12 @@ identical execution order). Constructing a `Repository` with an `Admission` requ
 reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: a push reserves
-`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + 2 × max(STEP_BYTES, maxFileBytes) + CHECK_BYTES + RUN_BYTES`,
-what it holds at once (Limits, above): about 271 MiB under Cloudflare's limits, against 469 MiB when
+`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + 2 × max(STEP_BYTES, maxFileBytes) + CHECK_BYTES + RUN_BYTES + BASES_AHEAD_BYTES + WHOLE_BASE_BATCH_BYTES`,
+what it holds at once (Limits, above): about 275 MiB under Cloudflare's limits, against 469 MiB when
 a push held its body whole, and none of it the body (the stream's index uses about 6.5 MiB at 50,000
 objects). `unbundle`, which still gathers its body whole before it reads the bundle's head, reserves
 a push's share and the body once up to 64 MiB, twice past it, because such a body is gathered in
-parts and then joined (about 335 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+parts and then joined (about 339 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -1581,7 +1592,7 @@ number awake. 100 awake repositories whose packs were cloned hold 3.2 GiB of it 
 took 256), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below 880 MiB under the standard limits (the larger of what the repo actor's limits and the app actor's need) so one clone fits in the gate and leaves a fetch share free,
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 884 MiB under the standard limits (the larger of what the repo actor's limits and the app actor's need) so one clone fits in the gate and leaves a fetch share free,
 or values whose byte count overflows safe integers). For the 2 GiB development container,
 `scripts/dev.sh` sets a smaller default of 1,152 MiB. The benchmark limits require at least
 1,098 MiB. This leaves 896 MiB for the runtime, engine and other uncharged memory in the default

@@ -178,6 +178,10 @@ export class Db {
     return this.#body(oid, "stored", true);
   }
 
+  async lookUpPublished(oids: string[]): Promise<Sized[]> {
+    return (await this.#candidates(oids, "stored")).filter((r) => !r.quarantined).map((r) => this.#decodeSized(r));
+  }
+
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
     const found = await this.#publishedTagPrefixes(oids);
     const tags = found.filter((t) => t.pack === null);

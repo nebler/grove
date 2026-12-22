@@ -12,12 +12,13 @@
 mod common;
 
 use common::{
-    Entry, Git, NO_LIMITS, Objects, ReadAll, blob_chain, entry_stream, history_with_deltas,
-    ingest_all, lying_pack, read, read_all, read_all_in, signed, thin_pack, write_pack,
+    Entry, Git, NO_LIMITS, Objects, ReadAll, append_delta, blob_chain, entry_stream,
+    history_with_deltas, ingest_all, lying_pack, read, read_all, read_all_in, signed, thin_pack,
+    write_pack,
 };
 use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{At, Limits, ReadError};
+use grove_format::pack::{At, Limits, Next, ReadError, Stream};
 use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
 
@@ -729,4 +730,66 @@ fn refuses_a_pack_over_its_own_length_before_its_checksum_however_little_it_make
     );
     assert_eq!(read_all(&pack, &BTreeMap::new(), over).err(), refused);
     assert_eq!(read_all(&broken, &BTreeMap::new(), over).err(), refused);
+}
+
+#[test]
+fn a_reader_names_the_bases_it_will_ask_for_in_the_order_it_asks_each_once() {
+    let blobs = blob_chain(12);
+    let twice = append_delta(blobs[0].1.len(), b"z");
+    let z = deflate(&twice).unwrap();
+    let again = hash(ObjectType::Blob, &[&blobs[0].1[..], b"z"].concat());
+    let deltas: Vec<Vec<u8>> = [1, 3, 5]
+        .map(|i: usize| append_delta(blobs[i - 1].1.len(), b"y"))
+        .to_vec();
+    let zs: Vec<Vec<u8>> = deltas.iter().map(|d| deflate(d).unwrap()).collect();
+    let mut entries: Vec<Entry<'_>> = [1, 3, 5]
+        .into_iter()
+        .zip(deltas.iter().zip(&zs))
+        .map(|(i, (delta, z)): (usize, _)| Entry::Delta {
+            id: blobs[i].0,
+            base: blobs[i - 1].0,
+            size: delta.len(),
+            z,
+        })
+        .collect();
+
+    entries.push(Entry::Delta {
+        id: again,
+        base: blobs[0].0,
+        size: twice.len(),
+        z: &z,
+    });
+
+    let pack = write_pack(&entries, false);
+    let wanted = [0, 2, 4].map(|i: usize| blobs[i].0);
+    let mut stream = Stream::new(NO_LIMITS);
+
+    assert_eq!(stream.feed(&pack, usize::MAX).unwrap().next, Next::More);
+    assert!(stream.next_bases(100).is_empty());
+
+    let finished = |stream: &mut Stream| loop {
+        match stream.finish(usize::MAX).map(|batch| batch.next) {
+            Ok(Next::Read { at, len }) => stream.read(&pack[at..at + len]).unwrap(),
+            Ok(Next::More) => {}
+            end => break end,
+        }
+    };
+
+    for (n, id) in wanted.iter().enumerate() {
+        assert_eq!(finished(&mut stream), Ok(Next::NeedBase(*id)));
+        assert_eq!(stream.next_bases(100), wanted[n..]);
+        assert_eq!(stream.next_bases(1), wanted[n..=n]);
+
+        if n == 1 {
+            stream.no_base().unwrap();
+        } else {
+            stream.give_base(ObjectType::Blob, &blobs[2 * n].1).unwrap();
+        }
+    }
+
+    assert_eq!(
+        finished(&mut stream),
+        Err(ReadError::MissingBase(wanted[1]).into())
+    );
+    assert!(stream.next_bases(100).is_empty());
 }

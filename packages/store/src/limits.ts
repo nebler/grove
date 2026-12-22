@@ -56,6 +56,7 @@ export const EDITED_ID_BYTES = 128;
 export const ENCODED_ENTRY_BYTES = 160;
 
 export const READ_BATCH_IDS = 400;
+export const BASES_AHEAD_BYTES = 4 << 20;
 export const RUN_BYTES = 8 << 20;
 export const CHUNK_BYTES = 256 << 10;
 export const HELD_BLOCKS = PUSH_HELD_BYTES / CHUNK_BYTES - 2 * READ_BACK_ROWS;

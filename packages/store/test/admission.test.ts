@@ -50,7 +50,7 @@ describe("Admission", () => {
 
   it("a push reserves both copies of a batch even when its first tree exceeds the step size", () => {
     assert.deepEqual([1, 8, 16, 32].map((mib) => worstCase("push", { ...PROD_LIMITS, maxFileBytes: mib << 20 })), [
-      137_085_568, 159_105_664, 201_048_704, 284_934_784,
+      141_279_872, 163_299_968, 205_243_008, 289_129_088,
     ]);
   });
 
@@ -64,13 +64,13 @@ describe("Admission", () => {
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
     }, {
-      push: 284_934_784,
-      unbundle: 352_043_648,
+      push: 289_129_088,
+      unbundle: 356_237_952,
       fetch: 285_212_672,
       gc: 536_870_912,
       updateRefs: 68_157_440,
-      clone: 637_256_320,
-      minimum: 922_468_992,
+      clone: 641_450_624,
+      minimum: 926_663_296,
     });
   });
 

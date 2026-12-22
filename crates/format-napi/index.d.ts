@@ -114,6 +114,7 @@ export class PackStream {
   read(storedPackBytes: Uint8Array): void;
   giveBase(kind: Kind, baseBytes: Uint8Array): void;
   noBase(): void;
+  nextBases(most: number): PackedHexOids;
   charged(): number;
   counts(): StreamCounts;
   close(): void;
