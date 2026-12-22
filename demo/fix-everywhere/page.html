@@ -154,8 +154,9 @@
   .copy { padding: 4px 12px; border: 0; border-radius: 5px; background: var(--pine); color: var(--cream); font-size: 14px; }
 
   @media (max-width: 860px) {
-    .page { grid-template-columns: minmax(0, 1fr); }
-    .result { min-height: 0; }
+    .page { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+    .story { display: contents; }
+    .result { order: 1; min-height: 0; }
     .app { grid-template-columns: minmax(0, 1fr); }
     iframe { height: 340px; }
     dialog { max-height: calc(100% - 24px); overflow: auto; }
