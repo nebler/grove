@@ -650,9 +650,8 @@ export class PackReader {
 
         node.base = keyOf(row.pack, row.at ?? 0);
 
-        if (nodes.has(node.base)) continue;
+        if (!nodes.has(node.base)) add(node.base, packedOf(row), row.size, false);
 
-        add(node.base, packedOf(row), row.size, false);
         walk.push(node.base);
       }
     }

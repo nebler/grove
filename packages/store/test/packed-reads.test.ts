@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
-import { CHAIN_ROW_BYTES } from "../src/limits.js";
+import { CACHED_OBJECT_BYTES, CHAIN_ROW_BYTES } from "../src/limits.js";
 import { hashObject } from "../src/format/addon.js";
 import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
@@ -39,7 +39,58 @@ function chainOfAppends(deltas: number) {
   return { packed: pack(entries), oid, data, commit: hashObject("commit", commit) };
 }
 
+function replacingDelta(base: Buffer, data: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([...varint(base.length), ...varint(data.length), data.length]), data]);
+}
+
+function commitOf(files: [string, Buffer][], parent?: string) {
+  const tree = Buffer.concat(files.flatMap(([name, data]) => [Buffer.from(`100644 ${name}\0`), Buffer.from(hashObject("blob", data), "hex")]));
+  const parents = parent === undefined ? "" : `parent ${parent}\n`;
+  const commit = Buffer.from(`tree ${hashObject("tree", tree)}\n${parents}author t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nc\n`);
+
+  return { id: hashObject("commit", commit), entries: [[entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, commit.length), deflateSync(commit)]] };
+}
+
+const lengthOf = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
+
+const onEntryBefore = (before: Buffer[], base: Buffer, data: Buffer) => {
+  const delta = replacingDelta(base, data);
+
+  return [entryHead(6, delta.length), ofsBytes(lengthOf(before)), deflateSync(delta)];
+};
+
+const onObject = (base: Buffer, data: Buffer) => {
+  const delta = replacingDelta(base, data);
+
+  return [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)];
+};
+
 describe("reads of packed objects", () => {
+  it("two packs' deltas on one base read whole when a delta between it and the first is in the cache and the base is too large to be", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const [base, cached, middle, first, other, second] = [Buffer.alloc(CACHED_OBJECT_BYTES + 1, "a"), Buffer.from("cached"), Buffer.from("middle"), Buffer.from("first"), Buffer.from("other"), Buffer.from("second")];
+    const baseEntry = blobEntry(base);
+    const cachedEntry = onEntryBefore(baseEntry, base, cached);
+    const middleEntry = onEntryBefore(cachedEntry, cached, middle);
+    const one = commitOf([["a", base], ["b", cached], ["c", middle], ["d", first]]);
+    const otherEntry = onObject(base, other);
+    const two = commitOf([["a", base], ["e", other], ["f", second]], one.id);
+
+    await repo.receive(pack([baseEntry, cachedEntry, middleEntry, onEntryBefore(middleEntry, middle, first), ...one.entries]), [{ name: "refs/heads/main", expect: null, to: one.id }]);
+    await repo.receive(pack([otherEntry, onEntryBefore(otherEntry, other, second), ...two.entries]), [{ name: "refs/heads/main", expect: one.id, to: two.id }]);
+
+    const db = new Db(gateOf(sql), meterOf(), new PackCache());
+
+    assert.deepEqual((await db.object(hashObject("blob", cached)))?.data, cached);
+
+    const read: string[] = [];
+
+    for await (const { data } of db.bodies(await db.lookUp([hashObject("blob", first), hashObject("blob", second)]))) read.push(data.toString());
+
+    assert.deepEqual(read.sort(), ["first", "second"]);
+  });
+
   it("a read that cannot admit a delta chain's index rows refuses before it holds them: none for no allowance, at most what 64 KiB pays for", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
