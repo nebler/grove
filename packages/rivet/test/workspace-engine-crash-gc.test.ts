@@ -5,7 +5,7 @@ import { BIG_BYTES, crashRepo, git, gitCommit, gitRepo, interrupted, recoveredPa
 
 const BIG = randomBytes(BIG_BYTES);
 
-async function interruptedCollection(target: "deleteEntriesAt" | "packsDead", name: string) {
+async function interruptedCollection(target: "deleteEntriesAt" | "packsGoing", name: string) {
   const src = await gitRepo(name);
   const tip = await gitCommit(src, { keep: "keep\n" }, "keep");
 
@@ -38,7 +38,7 @@ it("a SIGKILL while gc deletes dead pack entries leaves the old index intact and
 });
 
 it("a SIGKILL while repacking rolls back the pack swap and wake-time gc leaves one complete live pack", { timeout: 120_000 }, async () => {
-  assert.deepEqual(await interruptedCollection("packsDead", "repack"), [
+  assert.deepEqual(await interruptedCollection("packsGoing", "repack"), [
     { gc: [{ due: 1 }], packs: [["live", 3], ["quarantine", 3]], hidden: 0 },
     { gc: [{ due: 0 }], packs: [["live", 3]], hidden: 0 },
   ]);

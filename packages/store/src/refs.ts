@@ -1,12 +1,12 @@
-import { MAX_REF_NAME_BYTES } from "./limits.js";
-import { type PushedObjects, publish, publishPacks, storeOf } from "./connected.js";
+import { MAX_REF_NAME_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { type PushedObjects, dropCopies, publish, publishPacks, storeOf } from "./connected.js";
 import type { Tx } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { OID_HEX_BYTES, ZERO, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
-import { HEADS, markGcNeeded, settleClean } from "./storage.js";
+import { HEADS, forgetClean, markGcNeeded } from "./storage.js";
 
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
@@ -82,7 +82,7 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
   const results: Observed[] = [];
   const checked = new Set<string>();
   const unpublished = new Map<string, number>();
-  let orphans = false;
+  const left = new Set<string>();
 
   await withCheck(check, async (graph) => {
     const indexed = Array.from(moves.entries());
@@ -109,7 +109,7 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
       if (m.to === null) await tx.sql.write("deleteRef", m.name);
       else await tx.sql.write("setRef", m.name, m.to);
 
-      if (current !== null && current !== m.to && !r.oldReached) orphans = true;
+      if (current !== null && current !== m.to && !r.oldReached) left.add(current);
 
       results[index] = { result: { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } }, current };
     }
@@ -117,11 +117,25 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
 
   const livened = await publishPacks(tx, checked, pushed, unpublished);
 
-  if (orphans) await markGcNeeded(tx);
+  await dropCopies(tx, livened);
 
-  await settleClean(tx, orphans, livened);
+  if (await leftBehind(tx, [...left], results)) {
+    await markGcNeeded(tx);
+    await forgetClean(tx);
+  }
 
   return results;
+}
+
+async function leftBehind(tx: Tx, tips: string[], results: Observed[]): Promise<boolean> {
+  if (tips.length === 0) return false;
+
+  if (tips.length > READ_BATCH_IDS) return true;
+
+  const movedTo = results.flatMap(({ result }) => (result.ok && result.change.to !== null ? [result.change.name] : []));
+  const reached = await tx.sql.fixed("tipsStillReached", tips, movedTo.slice(0, READ_BATCH_IDS));
+
+  return reached.length < tips.length;
 }
 
 export const changesOf = (results: RefResult[]): RefChange[] =>

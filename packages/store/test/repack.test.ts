@@ -137,7 +137,7 @@ describe("gc rewrites packs", () => {
     assert.deepEqual(outcomes, [{ sideBytes: 20_000, source: [2], fork: [1] }, { sideBytes: 40_000, source: [2], fork: [2] }]);
   });
 
-  it("more than 16 live packs under 1 MiB are joined into one git index-pack --strict takes, each delta against the same base and found by its offset, and 16 are left as they are", async () => {
+  it("more than 16 live packs under 1 MiB are joined into one git index-pack --strict takes, each delta against the same base and found by its offset, but by its id where a push kept that base whole, and 16 are left as they are", async () => {
     const outcomes = [];
 
     for (const count of [16, 17]) {
@@ -169,7 +169,7 @@ describe("gc rewrites packs", () => {
 
     assert.deepEqual(outcomes, [
       { count: 16, needed: false, repacked: 0, packs: 16, refDeltas: 13, after: false },
-      { count: 17, needed: true, repacked: 17, packs: 1, refDeltas: 0, after: false },
+      { count: 17, needed: true, repacked: 17, packs: 1, refDeltas: 1, after: false },
     ]);
   });
 
@@ -208,12 +208,12 @@ describe("gc rewrites packs", () => {
     try {
       await smallPushes(git, await newRepo(sql), 17);
 
-      for (const room of [128_000, 132_352]) {
+      for (const room of [128_000, 128_815]) {
         await assert.rejects(collectGarbage(gateOf(watched), silent, undefined, room), LimitError);
         assert.deepEqual(statements, []);
       }
 
-      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 133_168);
+      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 128_816);
 
       assert.equal(repacked, 17);
       await clonedAsGitHas(await newRepo(sql), git);

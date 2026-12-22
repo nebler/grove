@@ -29,6 +29,17 @@ export interface NewEntry {
   base: string | null;
 }
 
+export interface Chain {
+  steps: number;
+  packs: number;
+  bytes: number;
+}
+
+const WHOLE: Chain = { steps: 0, packs: 0, bytes: 0 };
+const chains = new WeakMap<Buffer, Chain>();
+
+export const chainOf = (data: Buffer): Chain => chains.get(data) ?? WHOLE;
+
 class Lru {
   readonly #room: Allowance;
   readonly #held: KeptMap<string, Buffer>;
@@ -355,11 +366,7 @@ export const isDelta = (code: number) => code === OFS_DELTA || code === REF_DELT
 
 const KIND_BITS = 0x70;
 
-export const withDistance = (entry: Buffer, distance: number) => withBase(entry, OFS_DELTA, ofsBytes(distance));
-
-export const withBaseId = (entry: Buffer, oid: string) => withBase(entry, REF_DELTA, Buffer.from(oid, "hex"));
-
-function withBase(entry: Buffer, code: number, base: Buffer): Buffer {
+function headOf(entry: Buffer, code: number): Buffer {
   let sizeEnd = 1;
 
   while ((entry[sizeEnd - 1] ?? 0) & MORE) sizeEnd++;
@@ -368,7 +375,21 @@ function withBase(entry: Buffer, code: number, base: Buffer): Buffer {
 
   head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (code << 4);
 
-  return Buffer.concat([head, base, entry.subarray(entryHead(entry).payload)]);
+  return head;
+}
+
+export function withDistance(entry: Buffer, distance: number): Buffer {
+  return Buffer.concat([headOf(entry, OFS_DELTA), ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+}
+
+export function withBaseId(entry: Buffer, base: string | null): Buffer {
+  const { code, payload } = entryHead(entry);
+
+  if (code !== OFS_DELTA) return entry;
+
+  if (base === null) throw new Error("a delta stored by offset has no base to name");
+
+  return Buffer.concat([headOf(entry, REF_DELTA), Buffer.from(base, "hex"), entry.subarray(payload)]);
 }
 
 interface Node {
@@ -697,9 +718,8 @@ export class PackReader {
 
         node.base = keyOf(row.pack, row.at ?? 0);
 
-        if (nodes.has(node.base)) continue;
+        if (!nodes.has(node.base)) add(node.base, packedOf(row), row.size, false);
 
-        add(node.base, packedOf(row), row.size, false);
         walk.push(node.base);
       }
     }
@@ -769,6 +789,9 @@ export class PackReader {
 
     if (data.length !== n.size) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} makes ${data.length} bytes, not ${n.size}`);
 
+    const below = chainOf(base.data);
+
+    chains.set(data, { steps: below.steps + 1, packs: below.packs + Number(base.packed.pack !== n.packed.pack), bytes: below.bytes + head.size + n.size });
     n.data = data;
     this.#keep(keyOf(n.packed.pack, n.packed.at), data);
 

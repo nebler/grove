@@ -105,6 +105,13 @@ impl Reach {
     pub fn tips(&mut self, page: &[ObjectId]) -> Result<bool, WalkError> {
         let taken = match self.phase {
             Phase::Tips => self.take_tips(page),
+            Phase::Done if self.scope() == Scope::Everything => {
+                self.level.clear();
+                self.ranks.clear();
+                self.handed = 0;
+                self.phase = Phase::Tips;
+                self.take_tips(page)
+            }
             Phase::Walking | Phase::Spent | Phase::Done => Err(WalkError::LateTips),
             Phase::Broken => return Err(WalkError::Broken),
         };

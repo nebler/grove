@@ -199,6 +199,7 @@ describe("Repository: crashes and gc", () => {
 
       await sql.execute("DELETE FROM quarantine");
       await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", commit);
+      await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
       const read = () => Promise.all(modes.map(async (_, i) => text(await repo.read("main", `sub${i}`))));
 
@@ -214,7 +215,7 @@ describe("Repository: crashes and gc", () => {
     }
   });
 
-  it("gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed", async () => {
+  it("gc waits for a fetch under way, and a request that comes after it waits for its first turn only", async () => {
     const repo = await newRepo();
     const { commit: a } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "1" });
     const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" });
@@ -240,7 +241,7 @@ describe("Repository: crashes and gc", () => {
 
     assert.ok("deleted" in done && done.deleted > 0, JSON.stringify(done));
     assert.equal(text(await read), "1");
-    assert.deepEqual(order, ["gc", "read"]);
+    assert.deepEqual(order, ["read", "gc"]);
   });
 
   it("a gc that waits longer than its limit for the requests under way gives up and holds nothing", async () => {
@@ -378,7 +379,8 @@ describe("Repository: gc lock wait", () => {
     t.mock.timers.tick(500);
     await chunks.return(undefined);
     assertCollected(await gc, { reachable: 3, deleted: 3, repacked: 0 });
-    assert.equal(await read, null);
+    assert.equal(await read, "commit");
+    assert.equal(await repo.typeOf(gone), null);
   });
 });
 
@@ -457,7 +459,7 @@ describe("Repository: gc excludes other requests", () => {
     }
   });
 
-  it("a ref deletion queued while gc waits leaves gcNeeded set for the next collection", async (t) => {
+  it("a ref deletion queued while gc waits lands before gc walks, which collects what it left", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const { repo, main, chunks } = await busyRepo();
     const gc = repo.gc();
@@ -466,12 +468,10 @@ describe("Repository: gc excludes other requests", () => {
     const change = { name, from: main, to: null };
 
     await chunks.return(undefined);
-    assertCollected(await gc, { reachable: 3, deleted: 3, repacked: 0 });
+    assertCollected(await gc, { reachable: 0, deleted: 6, repacked: 0 });
     assert.deepEqual(await dropping, { results: [{ name, ok: true, change }], moved: [change] });
     assert.deepEqual(await repo.refs(), new Map());
-    assert.equal(await repo.typeOf(main), "commit");
-    assert.equal(await repo.needsGc(), true);
-    assertCollected(await repo.gc(), { reachable: 0, deleted: 3, repacked: 0 });
+    assert.equal(await repo.typeOf(main), null);
     assert.equal(await repo.needsGc(), false);
   });
 });

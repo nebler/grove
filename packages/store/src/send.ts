@@ -5,7 +5,7 @@ import { InputError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type PackEntry, PACK_HEADER_BYTES, PACK_TRAILER_BYTES, TYPE_NUM } from "./format/pack.js";
 import { entryHeader, packHeader, packStream } from "./format/pack-write.js";
-import { withDistance } from "./packs.js";
+import { withBaseId, withDistance } from "./packs.js";
 import { type Entry, selected } from "./format/selected.js";
 import { KeptList, meterBudget } from "./kept.js";
 import { closeOnStreamEnd } from "./stream.js";
@@ -162,7 +162,7 @@ async function* spliced(d: Db, pack: number): AsyncGenerator<Buffer> {
         if (!r.baseStored) throw new Error(`the delta at ${r.at} of pack ${pack} has no base entry to send`);
 
         const entry = stored[i] ?? missing(`${pack}:${r.at}`);
-        const sent = r.baseAt === null ? entry : withDistance(entry, r.at - removed - (r.baseAt - removedBefore(shifts, r.baseAt)));
+        const sent = r.baseAt === null ? withBaseId(entry, r.base) : withDistance(entry, r.at - removed - (r.baseAt - removedBefore(shifts, r.baseAt)));
 
         if (sent.length !== entry.length) {
           removed += entry.length - sent.length;

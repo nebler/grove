@@ -37,7 +37,7 @@ function listed() {
 
 const SMALL_PUSH_STATEMENTS = [
   "INSERT INTO packs", "INSERT INTO pack_chunks", "UPDATE packs SET", "INSERT INTO located", "SELECT oid FROM", "SELECT name FROM", "INSERT OR IGNORE",
-  "DELETE FROM quarantine", "INSERT INTO refs", "UPDATE packs SET", "DELETE FROM meta",
+  "DELETE FROM quarantine", "INSERT INTO refs", "UPDATE packs SET", "WITH copies AS",
 ];
 
 describe("multi-batch steps resume after a failure between any two batches", () => {
@@ -87,7 +87,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
             ["INSERT INTO packs"],
             ["INSERT INTO located"],
             ["INSERT INTO pack_chunks", "UPDATE packs SET", "INSERT INTO located", "INSERT INTO located"],
-            ["SELECT oid FROM", "SELECT name FROM", "INSERT OR IGNORE", "SELECT EXISTS (SELECT", "INSERT INTO refs", "UPDATE packs SET", "DELETE FROM meta"],
+            ["SELECT oid FROM", "SELECT name FROM", "INSERT OR IGNORE", "SELECT EXISTS (SELECT", "INSERT INTO refs", "UPDATE packs SET", "WITH copies AS"],
           ],
           tip,
         ],
@@ -356,7 +356,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       const readsToFill = chunkReads;
 
       logged.length = 0;
-      failAt = "DELETE FROM meta";
+      failAt = "UPDATE packs SET state";
 
       const failed = await repo.receive(failing.pack(["main"]), [{ name: "refs/heads/other", expect: null, to: lost }]).then((r) => r.unpack, () => "failed");
 

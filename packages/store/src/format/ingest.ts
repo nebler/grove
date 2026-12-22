@@ -1,8 +1,9 @@
-import { BASE_BYTES, FEED_BYTES, STEP_BYTES } from "../limits.js";
+import { BASE_BYTES, FEED_BYTES, READ_BATCH_IDS, STEP_BYTES } from "../limits.js";
 import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
 import { type Addon, addon, asBuffer, bytesLimit, withHandle, objectsLimit, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
+import { unpackIds } from "./walk-wire.js";
 import type { NewEntry } from "../packs.js";
 import { yielded } from "../stream.js";
 
@@ -16,7 +17,9 @@ export interface Resolved {
   data: Buffer;
 }
 
-export type Lookup = (oid: string) => Promise<Resolved | null>;
+export type Upcoming = () => string[];
+
+export type Lookup = (oid: string, upcoming: Upcoming) => Promise<Resolved | null>;
 
 export type Sink = (o: NewEntry, data: Buffer | undefined) => Promise<void> | undefined;
 
@@ -110,7 +113,7 @@ export function rustIngestPack(binding: Pick<Addon, "PackStream">): IngestPack {
         }
 
         if ("need" in next) {
-          const base = await lookup(next.need);
+          const base = await lookup(next.need, () => unpackIds(readerCall(() => stream.nextBases(READ_BATCH_IDS))));
 
           if (base) charged(() => stream.giveBase(base.type, base.data), "alreadyChargedByLookup");
           else charged(() => stream.noBase());

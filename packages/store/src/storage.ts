@@ -11,7 +11,7 @@ import type { PushedObjects } from "./connected.js";
 export async function migrate(d: Db) {
   const marks = await d.sql.fixed("schemaMarks");
 
-  if (marks.length === 1 && marks[0]?.name === "located_thinned") return;
+  if (marks.map((m) => m.name).join() === "located_thinned,whole_bases") return;
 
   for (const statement of SCHEMA_STATEMENTS) await d.sql.write(statement);
 
@@ -110,23 +110,11 @@ export async function deleteMeta(d: Tx, k: MetaKey) {
 }
 
 export async function markGcNeeded(d: Tx) {
-  await setMeta(d, META.gcNeeded, "1");
+  await d.sql.write("askGc");
 }
 
 export async function forgetClean(d: Tx) {
   await deleteMeta(d, META.clean);
-}
-
-export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<number>) {
-  const packs = [...livened];
-
-  if (orphaned || packs.length) await d.sql.write("settleClean", orphaned, packs);
-}
-
-export async function markCleanIfSo(d: Tx) {
-  const [found] = await d.sql.fixed("dirty");
-
-  if (found && !found.dirty) await setMeta(d, META.clean, "1");
 }
 
 export const HEADS = "refs/heads/";
@@ -154,11 +142,12 @@ export async function metricsOf(d: Db): Promise<Metrics> {
   const [n] = await d.sql.fixed("looseMetrics");
   const [packed] = await d.sql.fixed("packedMetrics");
   const [packs] = await d.sql.fixed("packBytes");
+  const [bases] = await d.sql.fixed("wholeBaseBytes");
 
   return {
     objects: (n?.n ?? 0) + (packed?.n ?? 0),
     bytes: (n?.size ?? 0) + (packed?.size ?? 0),
-    storedBytes: (n?.stored ?? 0) + (packs?.bytes ?? 0),
+    storedBytes: (n?.stored ?? 0) + (packs?.bytes ?? 0) + (bases?.bytes ?? 0),
   };
 }
 

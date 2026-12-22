@@ -2,6 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 type Release = () => void;
 
+export type Hold = <T>(work: () => Promise<T>) => Promise<T>;
+
+export const alreadyHeld: Hold = (work) => work();
+
 interface Waiter {
   alone: boolean;
   grant: (release: Release) => void;
@@ -25,13 +29,25 @@ export class Lock {
   }
 
   async share(): Promise<Release> {
-    this.#refuseInsideLending();
+    this.refuseInsideLending();
 
     return new Promise((grant) => this.#enqueue({ alone: false, grant }));
   }
 
+  get shared(): boolean {
+    return this.#shares > 0;
+  }
+
+  aloneNow(): Release | null {
+    if (this.#alone || this.#shares > 0 || this.#queue.length > 0) return null;
+
+    this.#alone = true;
+
+    return this.#releaser(true);
+  }
+
   async alone(ms = Infinity): Promise<Release | null> {
-    if (ms === Infinity) this.#refuseInsideLending();
+    if (ms === Infinity) this.refuseInsideLending();
 
     return new Promise((resolve) => {
       const w: Waiter = { alone: true, grant: (release) => {
@@ -53,7 +69,7 @@ export class Lock {
     });
   }
 
-  #refuseInsideLending() {
+  refuseInsideLending() {
     if (this.#lending.getStore()?.open) throw new Error("a call on the repository from inside a commit's alongside would wait for that commit to end: use the sql it was given, or call after the commit");
   }
 

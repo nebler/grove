@@ -178,6 +178,18 @@ describe("a commit inside the host's transaction", () => {
     assert.deepEqual([await beside, ...(await Promise.all(later))], [second.commit, second.commit]);
   });
 
+  it("refuses a clear and a seal the host's part asks for, and a gc still runs after", { timeout: 60_000 }, async () => {
+    const { repo, first } = await hosted();
+    const calls = [() => repo.clear(), async () => void (await repo.seal({ readOnly: true, defaultBranchOnly: false }))];
+
+    for (const call of calls) {
+      await assert.rejects(repo.commit({ expect: first.commit, changes: { "b.txt": "b\n" }, message: "second" }, { alongside: call }), /from inside a commit's alongside/);
+      assert.ok("deleted" in await repo.gc(1_000));
+    }
+
+    assert.equal(await repo.resolve("main"), first.commit);
+  });
+
   it("holds the repository's lock while the host's part runs: a gc then defers, and runs once the commit is done", async () => {
     const { repo, first } = await hosted();
     const inside = Promise.withResolvers<void>();

@@ -52,7 +52,7 @@ let running: Running | null = null;
 
 const PROBE = `await import(${JSON.stringify(new URL("./engine-probe.ts", import.meta.url))});`;
 
-type Probe = `refs/heads/${string}` | "chunks" | "recovery" | "packLive" | "deleteEntriesAt" | "packsDead" | "watchPacks";
+type Probe = `refs/heads/${string}` | "chunks" | "recovery" | "packLive" | "deleteEntriesAt" | "packsGoing" | "watchPacks";
 
 async function startGroveProcess(probe?: Probe): Promise<Running> {
   const script = probe === undefined ? GROVE : PROBE + GROVE;

@@ -1,4 +1,5 @@
 import { ERROR_TEXT_LIMIT, LOCATED_INSERT_ROWS, LOCATED_TRANSACTION_ROWS } from "./limits.js";
+import { Bases } from "./bases.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
 import type { Db, Tx } from "./db.js";
@@ -33,6 +34,7 @@ const stopsBetweenPackAndRefs = (hooks: Hooks) => hooks.afterObjectBatch !== und
 async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects, graph: Checks): Promise<StorePackEnd | undefined> {
   const t = performance.now();
   const writer = new PackWriter(d);
+  const bases = new Bases(d);
   let batches = 0;
   let batch: NewEntry[] = [];
 
@@ -49,7 +51,7 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
   };
 
   try {
-    const read = await ingestPack(body, writer, (oid) => d.publishedObject(oid), (o, data) => {
+    const read = await ingestPack(body, writer, (oid, upcoming) => bases.read(oid, upcoming), (o, data) => {
       if (o.type !== "blob" && data !== undefined && !pushed.has(o.oid) && graph.offer(o.oid, o.type, data)) d.meter.charge("bytes", data.length);
 
       pushed.add(o.oid, o.type, undefined);
@@ -57,6 +59,8 @@ async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIter
 
       return batch.length >= (writer.id === undefined ? LOCATED_INSERT_ROWS : LOCATED_TRANSACTION_ROWS) ? flush() : undefined;
     }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
+
+    await bases.flush();
 
     const last = batch;
 
