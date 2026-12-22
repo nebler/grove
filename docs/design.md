@@ -154,7 +154,7 @@ quarantine, which nothing reads and `needsGc` reports on the next start, and whi
 A push whose pack is still unwritten at its end (under 8 MiB and 2,000 objects) writes it in the
 transaction that checks it and moves its refs, so a crash or a failure there leaves nothing of the
 push ("a small push whose one transaction fails at any of its statements …", `batches.test.ts`). gc first stores whole, as loose objects, the live
-objects whose delta chain reaches an entry it will delete, and only then deletes anything, so a crash
+objects whose own base is an entry it will delete, and only then deletes that entry, so a crash
 at any step leaves every live object readable; it puts all dead objects back into quarantine before
 deleting any. GC removes all dead pack index entries before it deletes loose copies
 and their quarantine markers together. If it stops between those steps, the next GC
@@ -969,21 +969,32 @@ its chains are as deep as the pushers made them, which git's index-pack takes.
 When the mark changes, all in the transaction of the change, so a crash never leaves a stale mark:
 - An empty repository is clean (`initSettings`). A repository made before the mark is not until gc.
 - Every ref transaction (`moveRefs`: pushes, file-API commits, `updateRefs`, a seal's drops, a
-  clone's bundle) ends with one statement (`settleClean`) that forgets the mark if a move left history
-  no ref reaches (a deletion, a force-push: the moves that set `gcNeeded`), or if a pack it made live
-  holds an object stored elsewhere (git resends an object that only older history reaches, such as a
-  file reverted to an old version). A push or a file-API commit that leaves objects in quarantine
+  clone's bundle) forgets the mark if a move left history no ref reaches (a deletion, a force-push:
+  the moves that set `gcNeeded`). A push or a file-API commit that leaves objects in quarantine
   (a move refused) keeps the mark but makes the stored copy refuse until gc, by the `quarantine` test
   of the snapshot. A push stopped before its refs leaves a pack in quarantine, which no snapshot reads.
-- gc forgets the mark, if set, before its first write, and its last transaction sets it if nothing is
-  left in quarantine or in a pack no push published, and no object is stored twice. gc
+- A pack that a ref transaction makes live may hold objects already stored (git resends an object that
+  only older history reaches, such as a file reverted to an old version). The same transaction drops
+  those copies (`dropCopies`, `connected.ts`), pack by pack in order of id: a delta stored by offset on
+  a copy is pointed at the object by its id instead, then the copies' index rows go. The mark stays. No
+  delta can end on itself this way: nothing stored before can lean on a pack nobody could see. The
+  pack's bytes still say "by offset", so what sends or copies such an entry writes it as a delta by id
+  (`withBaseId`). A pack at least half copies sets `gcNeeded`, so that gc rewrites it. A copy whose
+  object is in quarantine is left, and forgets the mark: gc may delete that object, so nothing may be
+  pointed at it.
+- A gc that walks forgets the mark, if set, before its first write, and its last transaction sets it if
+  nothing is left in quarantine or in a pack no push published, and no object is stored twice. gc
   makes that so: it deletes the index rows of every entry whose object is stored loose or in an older
-  live pack (a copy), and stores whole first what leans on a copy, as on a dead entry.
+  live pack, and stores whole first what leans on it, as on a dead entry. A gc of a store with the mark
+  keeps it (gc, below).
 - A fork's database is its source's, mark and all, and as true for it; a seal that keeps the default
   branch only deletes refs (forgetting the mark) and runs gc (setting it again).
 - `clear` deletes `meta`.
 
-*Tests:* `clean.test.ts`: "a clone of what two pushes stored is their packs' entries byte for byte
+*Tests:* `resent.test.ts` ("a push that resends what is stored": one copy kept, killed at each
+transaction, joined by a later gc, made live by a later push, a loose copy kept, and a mostly
+duplicate pack rewritten) and "a push that resends a blob still in quarantine and leans a file on it
+keeps the file readable after gc" (`leftovers.test.ts`). `clean.test.ts`: "a clone of what two pushes stored is their packs' entries byte for byte
 under a new header", one test for each event that forgets the mark ("the next clone walks, and after gc
 the stored copy is exactly what the refs reach", git's fsck and its count of objects the judge), "a
 pack gc deleted entries from is sent without them, each ofs distance across the gap and past a header it
@@ -1018,7 +1029,17 @@ pack of everything they reach, made by `send`) and `unbundle`s it as a push (`re
 seals. A source over the clone cap fails with INVALID_INPUT and nothing is left under the name. A
 clone whose request fails starts over once, on a new incarnation.
 
-**gc** (`gc.ts`), holding the lock alone
+**gc** (`gc.ts`), holding the lock alone. While `clean` is set, every object out of quarantine is
+reached by a ref and stored once, so what is in quarantine is the garbage, all of it. Such a gc walks
+nothing (`planLeftovers`): it plans from the quarantine table, the live packs that hold an id of it and
+the packs no push published, does steps 2 and 5 to 8 below, and never forgets the mark. Its cost follows
+what was refused since the last gc and what step 7 rewrites, not the repository, and its result counts no
+reachable objects (`reachable` is null). A crash leaves quarantine rows until the rows they name are gone,
+so the stored copy refuses and the next gc is asked for. *Tests:* `leftovers.test.ts`: "runs as many
+statements for 60 commits of history as for 5", "stores whole the deltas that lean on what dies, and those
+further down their chains stay deltas" and "killed at each of its transactions, it leaves every clone and
+read as git has them, and says gc is needed until one ends". Without the mark gc walks:
+
 1. Mark: walk from every ref; every other object and packed entry is dead
    (`format/marked.ts`, driving the Rust core's `walk::Reach` over everything and its `mark`). A
    marking that fails (a commit, tree or tag it cannot read; the walk past 256 MiB; a stored commit,
@@ -1026,13 +1047,13 @@ clone whose request fails starts over once, on a new incarnation.
    first write: the database is as it was, the `gcNeeded` mark included
    ([development.md](development.md)). GC also refuses before writing if its separate plan of
    pending changes exceeds 256 MiB. A live entry whose object is also stored loose or in an older live
-   pack is a copy. For each live pack the plan follows every other live entry's chain of
-   bases down to its end: an entry whose chain reaches a dead entry or a copy, or a base named by an id
-   that is dead, however far down, will lose its base (a force-push of history git sent whole deltas
-   the old versions against the newest, so one dead tip can hold up a long chain).
-2. Forget the `clean` mark if it is set. Store the entries that will lose their base whole as loose
-   objects, in batches, then delete their index rows and the copies' rows. The loose row, or the older
-   pack's, is the one reads take, so nothing changes for a reader.
+   pack is a copy. For each live pack the plan finds the entries whose own base is a dead entry, a copy,
+   or an id that is dead: they will lose it.
+2. Forget the `clean` mark if it is set. Point the deltas that lean on such an entry by offset at it by
+   its id. Then store such entries whole as loose objects, in batches, each deleting their index rows in
+   the same transaction, so that no object is ever stored twice by it; what is further down the chain
+   stays a delta. Then delete the copies' rows. The loose row, or the older pack's, is the one reads
+   take, so nothing changes for a reader.
 3. Put the dead back into quarantine.
 4. Take the live objects in quarantine out of it.
 5. Delete the dead from every table, in batches of up to 500 rows and 32 MiB of inflated object

@@ -150,7 +150,7 @@ describe("a clean clone: the stored packs as they are", () => {
     }
   });
 
-  const events: { what: string; tips: (git: Git) => string[]; event: (w: Watched, git: Git) => Promise<void> }[] = [
+  const events: { what: string; next?: string; tips: (git: Git) => string[]; event: (w: Watched, git: Git) => Promise<void> }[] = [
     {
       what: "a branch deleted",
       tips: (git) => [git.run("rev-parse", "main")],
@@ -163,11 +163,13 @@ describe("a clean clone: the stored packs as they are", () => {
     },
     {
       what: "a push that stores every object again",
+      next: "stored",
       tips: (git) => [git.run("rev-parse", "main"), git.run("rev-parse", "side")],
       event: async (w, git) => void (await w.repo.receive(git.pack([git.run("rev-parse", "main")], "--delta-base-offset"), [{ name: "refs/heads/again", expect: null, to: git.run("rev-parse", "main") }])),
     },
     {
       what: "a push that resends a file's old version and stores a shorter one as a delta on it",
+      next: "stored",
       tips: (git) => [git.run("rev-parse", "main"), git.run("rev-parse", "side")],
       event: async (w, git) => {
         const old = Array.from({ length: 3000 }, (_, k) => `old line ${k}\n`).join("");
@@ -212,8 +214,8 @@ describe("a clean clone: the stored packs as they are", () => {
     },
   ];
 
-  for (const { what, tips, event } of events) {
-    it(`${what}: the next clone walks, and after gc the stored copy is exactly what the refs reach`, async () => {
+  for (const { what, next = "walk", tips, event } of events) {
+    it(`${what}: the next clone is ${next === "walk" ? "walked" : "the stored copy"}, and after gc the stored copy is exactly what the refs reach`, async () => {
       const git = new Git();
       const w = await watched();
 
@@ -232,7 +234,7 @@ describe("a clean clone: the stored packs as they are", () => {
 
         const n = reach(git, ...tips(git));
 
-        assert.deepEqual({ walked, ...(await cloned(w)) }, { walked: "walk", path: "stored", objects: n, reachable: n });
+        assert.deepEqual({ walked, ...(await cloned(w)) }, { walked: next, path: "stored", objects: n, reachable: n });
       } finally {
         git.remove();
       }
@@ -408,7 +410,7 @@ describe("a clean clone: the stored packs as they are", () => {
         if (!died) break;
       }
 
-      assert.deepEqual(outcomes, [...Array<string>(outcomes.length - 1).fill("walk"), "stored"]);
+      assert.deepEqual([outcomes[0], outcomes.at(-1), outcomes.lastIndexOf("walk") < outcomes.indexOf("stored")], ["walk", "stored", true]);
       assert.ok(outcomes.length > 3);
     } finally {
       git.remove();

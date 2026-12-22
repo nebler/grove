@@ -1,12 +1,12 @@
 import { MAX_REF_NAME_BYTES } from "./limits.js";
-import { type PushedObjects, publish, publishPacks, storeOf } from "./connected.js";
+import { type PushedObjects, dropCopies, publish, publishPacks, storeOf } from "./connected.js";
 import type { Tx } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { OID_HEX_BYTES, ZERO, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
-import { HEADS, markGcNeeded, settleClean } from "./storage.js";
+import { HEADS, forgetClean, markGcNeeded } from "./storage.js";
 
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
@@ -117,9 +117,12 @@ export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = 
 
   const livened = await publishPacks(tx, checked, pushed, unpublished);
 
-  if (orphans) await markGcNeeded(tx);
+  await dropCopies(tx, livened);
 
-  await settleClean(tx, orphans, livened);
+  if (orphans) {
+    await markGcNeeded(tx);
+    await forgetClean(tx);
+  }
 
   return results;
 }

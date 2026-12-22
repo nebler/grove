@@ -57,7 +57,7 @@ export interface StoredCopy {
   lastLoose: number;
 }
 
-export type EntryRow = { at: number; len: number; baseAt: number | null; baseStored: number };
+export type EntryRow = { at: number; len: number; baseAt: number | null; base: string | null; baseStored: number };
 
 export type Sendable = { oid: string; type: ObjectType; size: number; stored: number; packed?: Packed };
 

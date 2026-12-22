@@ -6,7 +6,7 @@ import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
 import { chunks } from "./sql.js";
 import { META } from "./statements.js";
-import { walkBody, setMeta } from "./storage.js";
+import { forgetClean, walkBody, setMeta } from "./storage.js";
 
 export type { Want };
 
@@ -131,4 +131,18 @@ export async function publishPacks(d: Tx, checked: ReadonlySet<string>, pushed: 
   if (own !== undefined && !packs.has(own)) await d.sql.write("packDead", own);
 
   return packs;
+}
+
+export async function dropCopies(d: Tx, packs: Iterable<number>) {
+  for (const pack of [...packs].sort((a, b) => a - b)) {
+    const [copies] = await d.sql.fixed("holdsCopies", pack);
+
+    if (copies?.hidden) await forgetClean(d);
+
+    if (!copies?.published) continue;
+
+    await d.sql.write("leanOnCopiesById", pack);
+    await d.sql.write("dropCopies", pack);
+    await d.sql.write("askGcIfMostlyDead", pack);
+  }
 }

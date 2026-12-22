@@ -359,16 +359,30 @@ export const isDelta = (code: number) => code === OFS_DELTA || code === REF_DELT
 
 const KIND_BITS = 0x70;
 
-export function withDistance(entry: Buffer, distance: number): Buffer {
+function headOf(entry: Buffer, code: number): Buffer {
   let sizeEnd = 1;
 
   while ((entry[sizeEnd - 1] ?? 0) & MORE) sizeEnd++;
 
   const head = Buffer.from(entry.subarray(0, sizeEnd));
 
-  head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (OFS_DELTA << 4);
+  head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (code << 4);
 
-  return Buffer.concat([head, ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+  return head;
+}
+
+export function withDistance(entry: Buffer, distance: number): Buffer {
+  return Buffer.concat([headOf(entry, OFS_DELTA), ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+}
+
+export function withBaseId(entry: Buffer, base: string | null): Buffer {
+  const { code, payload } = entryHead(entry);
+
+  if (code !== OFS_DELTA) return entry;
+
+  if (base === null) throw new Error("a delta stored by offset has no base to name");
+
+  return Buffer.concat([headOf(entry, REF_DELTA), Buffer.from(base, "hex"), entry.subarray(payload)]);
 }
 
 interface Node {

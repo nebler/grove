@@ -117,12 +117,6 @@ export async function forgetClean(d: Tx) {
   await deleteMeta(d, META.clean);
 }
 
-export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<number>) {
-  const packs = [...livened];
-
-  if (orphaned || packs.length) await d.sql.write("settleClean", orphaned, packs);
-}
-
 export async function markCleanIfSo(d: Tx) {
   const [found] = await d.sql.fixed("dirty");
 

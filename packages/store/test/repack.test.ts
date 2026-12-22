@@ -181,12 +181,12 @@ describe("gc rewrites packs", () => {
     try {
       await smallPushes(git, await newRepo(sql), 17);
 
-      for (const room of [128_000, 132_352]) {
+      for (const room of [128_000, 128_815]) {
         await assert.rejects(collectGarbage(gateOf(watched), silent, undefined, room), LimitError);
         assert.deepEqual(statements, []);
       }
 
-      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 133_168);
+      const { repacked } = await collectGarbage(gateOf(sql), silent, undefined, 128_816);
 
       assert.equal(repacked, 17);
       await clonedAsGitHas(await newRepo(sql), git);

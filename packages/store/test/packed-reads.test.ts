@@ -571,6 +571,7 @@ describe("reads of packed objects", () => {
     await sql.execute("INSERT INTO packs (state, bytes) VALUES ('live', 0)");
     await sql.execute(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
       INSERT INTO located (pack, at, oid, type, size, len) SELECT 1, 12 + 10 * i, unhex(printf('%040x', i)), 'blob', 1, 10 FROM n`);
+    await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
     const gc = await collectGarbage(gateOf(sql), silent);
 

@@ -124,6 +124,7 @@ describe("Repository: crashes and gc", () => {
 
       await sql.execute("DELETE FROM quarantine");
       await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", commit);
+      await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
       const read = () => Promise.all(modes.map(async (_, i) => text(await repo.read("main", `sub${i}`))));
 

@@ -4,7 +4,7 @@ import { type Db, runs } from "./db.js";
 import type { ObjectType } from "./format/objects.js";
 import { PACK_HEADER_BYTES, PACK_TRAILER_BYTES } from "./format/pack.js";
 import { packHeader } from "./format/pack-write.js";
-import { type NewEntry, PackWriter, deletePack, putLocated, withDistance } from "./packs.js";
+import { type NewEntry, PackWriter, deletePack, putLocated, withBaseId, withDistance } from "./packs.js";
 
 type LivePack = { id: number; bytes: number; rows: number; live: number };
 
@@ -30,9 +30,9 @@ function mostlyDead(p: LivePack, forkedAt: number): boolean {
   return p.id <= forkedAt ? 4 * dead >= 3 * entries : 2 * dead >= entries;
 }
 
-async function* livePacks(d: Db): AsyncGenerator<LivePack[]> {
+async function* repackable(d: Db): AsyncGenerator<LivePack[]> {
   for (let after = 0; ;) {
-    const page = await d.sql.page("livePacksAfter", after);
+    const page = await d.sql.page("repackableAfter", after);
 
     yield page;
 
@@ -46,7 +46,7 @@ async function chosen(d: Db, forkedAt: number): Promise<{ sources: LivePack[]; m
   const dead: LivePack[] = [];
   const small: LivePack[] = [];
 
-  for await (const page of livePacks(d)) {
+  for await (const page of repackable(d)) {
     for (const p of page) {
       if (p.rows === 0) continue;
 
@@ -148,7 +148,7 @@ async function copied(d: Db, writer: PackWriter, pack: LivePack, offsets: Map<nu
 
         const at = writer.length;
         const baseAt = copiedBase(r, pack.id, offsets);
-        const bytes = baseAt === null ? entry : withDistance(entry, at - baseAt);
+        const bytes = baseAt === null ? withBaseId(entry, r.base) : withDistance(entry, at - baseAt);
 
         if (r.baseAt !== null && baseAt === null) throw new Error(`the base of the entry at ${r.at} of pack ${pack.id} was not copied`);
 
