@@ -26,7 +26,9 @@
 
   [hidden] { display: none !important; }
 
-  body { margin: 0; }
+  html { background: var(--cream); }
+
+  body { margin: 0; color: var(--pine); font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
 
   .page {
     display: grid;
@@ -35,9 +37,6 @@
     align-items: start;
     padding: clamp(20px, 3.6vw, 52px);
     background: var(--cream);
-    color: var(--pine);
-    font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-    -webkit-font-smoothing: antialiased;
   }
 
   h1, h2 { margin: 0; font-family: var(--serif); font-weight: 500; letter-spacing: -0.025em; text-wrap: balance; }
@@ -128,9 +127,9 @@
 
   .app { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); }
 
-  iframe { display: block; width: 100%; height: 600px; border: 0; background: var(--night); }
+  iframe { display: block; width: 100%; height: 600px; border: 0; background: var(--card); }
 
-  .about { display: grid; gap: 20px; align-content: start; padding: 26px 28px; font-size: 15px; }
+  .about { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-content: start; padding: 26px 28px; font-size: 15px; }
 
   .about header { display: flex; justify-content: space-between; align-items: start; gap: 16px; }
 
@@ -150,7 +149,7 @@
 
   .clone { display: flex; gap: 12px; align-items: center; padding: 8px 8px 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
 
-  .clone code { flex: 1; min-width: 0; overflow-x: auto; font: 13px/1.6 var(--mono); white-space: nowrap; }
+  .clone code { flex: 1; min-width: 0; font: 13px/1.6 var(--mono); overflow-wrap: anywhere; }
 
   .copy { padding: 4px 12px; border: 0; border-radius: 5px; background: var(--pine); color: var(--cream); font-size: 14px; }
 
@@ -205,7 +204,7 @@
       <header><h2 id="title"></h2><button class="close" id="close" aria-label="Close">✕</button></header>
       <p id="state"></p>
       <div><h3>Its history</h3><ol class="commits" id="commits" tabindex="0" aria-label="Commits, newest first"></ol></div>
-      <div id="cloneable"><h3>Clone it with Git</h3><div class="clone"><code id="clone" tabindex="0"></code><button class="copy" id="copy">Copy</button></div></div>
+      <div id="cloneable"><h3>Clone it with Git</h3><div class="clone"><code id="clone"></code><button class="copy" id="copy">Copy</button></div></div>
     </div>
   </div>
 </dialog>
@@ -474,6 +473,8 @@ $("dialog").addEventListener("click", (event) => {
 $("dialog").addEventListener("close", () => {
   shown = null;
   delete $("frame").dataset.shows;
+  $("frame").removeAttribute("srcdoc");
+  $("frame").src = "about:blank";
 });
 $("copy").addEventListener("click", async () => {
   await navigator.clipboard.writeText($("clone").textContent);
