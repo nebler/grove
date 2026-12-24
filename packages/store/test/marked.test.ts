@@ -706,7 +706,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
     for (const [name, fails, want] of [
       ["the walk failing as it steps", { step: "step failed" }, "step failed"],
       ["the walk failing as a page is marked", { marks: "mark failed" }, "mark failed"],
-      ["the walk marking every page, then close throwing", {}, "close failed"],
     ] as const) {
       it(name, async () => {
         const closed: string[] = [];
@@ -715,6 +714,16 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
         assert.deepEqual([came?.came, closed], [`refused: Error: ${want}`, ["rust", "rust", "rust"]]);
       });
     }
+
+    it("the walk marking every page, then close throwing: the gc throws once it has collected, and the next asks for none", async () => {
+      const closed: string[] = [];
+      const made = await failing_();
+
+      await assert.rejects(collectGarbage(gateOf(made.sql), kept().log, rustMark(throwing(closed, {}), () => {})), /close failed/);
+      assert.deepEqual(closed, ["rust"]);
+      await made.repo.gc();
+      assert.equal(await made.repo.needsGc(), false);
+    });
   });
 
   describe("refusals and error classes", () => {

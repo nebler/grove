@@ -1,6 +1,7 @@
-import { EXPORT_PIECE_BYTES, GC_WAIT_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
-import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase } from "./admission.js";
-import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit } from "./commit.js";
+import { setTimeout } from "node:timers/promises";
+import { EXPORT_PIECE_BYTES, GC_ASIDE_MS, GC_TURNS, GC_TURN_PAUSE_MS, GC_TURN_WAIT_MS, GC_WAIT_MS, GC_YIELD_MS, MAX_HAVE_IDS, fileLimit, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
+import { type Admission, type AdmissionKind, type Release, type Tier, checkAdmissionLimits, attemptReservation, commitTiers, listedReservation, tierReservation, worstCase, tierForTrees } from "./admission.js";
+import { type Attempt, type CommitInput, type CommitOptions, type Committed, FitsTierOne, OverTierOne, checkCommit, writeCommit, TreesOverTierOne } from "./commit.js";
 import { type Listing, type Staged, listed, staged } from "./staged.js";
 import { Db } from "./db.js";
 import { BusyError, ConflictError, InputError, ReadOnlyError } from "./errors.js";
@@ -8,7 +9,7 @@ import { type ExportedFile, type PathStat, commitAt, exportedFiles, filePaths, l
 import { type ObjectType, type TreeEntry, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
-import { Lock } from "./lock.js";
+import { type Hold, Lock } from "./lock.js";
 import { PackCache } from "./packs.js";
 import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
@@ -20,7 +21,7 @@ import { type Hooks, type Limits, type Log, defaultLimits, silent } from "./seam
 import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
-import { type Gate, gateOf } from "./sql.js";
+import { type Gate, gateOf, yielding, type LentSql } from "./sql.js";
 import { META } from "./statements.js";
 import {
   HEADS, type Metrics, type Settings, clearAll, fullRef, headOf, initSettings, metricsOf, migrate, readSettings, readWritable, setMeta,
@@ -34,6 +35,8 @@ export interface RepositoryOptions {
   limits?: Limits;
   admission?: Admission;
   streamIdleMs?: number;
+  unpackRows?: number;
+  cacheOf?: Repository;
 }
 
 async function checkNotDeleted(d: Db) {
@@ -115,24 +118,34 @@ function branchRef(branch: string): string {
 }
 
 interface Again {
-  tier: Tier["name"];
+  tier: Tier;
   reserve: number;
 }
 
+class NoTurn extends Error {}
+
 export class Repository {
   readonly #sql: Gate;
+  readonly #collectingSql: Gate;
   readonly #log: Log;
   readonly #hooks: Hooks;
   readonly limits: Limits;
   readonly admission: Admission | undefined;
   readonly #lock = new Lock();
-  readonly #cache = new PackCache();
+  readonly #collecting = new Lock();
+  readonly #cache: PackCache;
+  readonly #sharesCache: boolean;
   readonly #idleMs: number;
+  readonly #unpackRows: number;
 
   constructor(sql: Parameters<typeof gateOf>[0], opts: RepositoryOptions = {}) {
     this.#sql = gateOf(sql);
+    this.#collectingSql = gateOf(yielding(sql, GC_YIELD_MS, GC_ASIDE_MS, () => this.#lock.shared));
     this.#log = opts.log ?? silent;
     this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
+    this.#unpackRows = opts.unpackRows ?? 0;
+    this.#cache = opts.cacheOf ? opts.cacheOf.#cache : new PackCache();
+    this.#sharesCache = opts.cacheOf !== undefined;
     this.#hooks = opts.hooks ?? {};
     this.limits = opts.limits ?? defaultLimits;
 
@@ -174,12 +187,24 @@ export class Repository {
   }
 
   async #alone<T>(fn: () => Promise<T>): Promise<T> {
+    this.#lock.refuseInsideLending();
+
+    const collecting = this.#collecting.aloneNow() ?? await this.#collecting.alone();
     const release = await this.#lock.alone();
 
     try {
       return await fn();
     } finally {
       release?.();
+      collecting?.();
+    }
+  }
+
+  async #deleting<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } finally {
+      if (!this.#sharesCache) this.#cache.empty();
     }
   }
 
@@ -299,7 +324,7 @@ export class Repository {
     try {
       await this.#alone(async () => {
         await checkNotDeleted(this.#unmetered());
-        await seal(this.#sql, opts, this.#log);
+        await this.#deleting(() => seal(this.#sql, opts, this.#log));
       });
     } finally {
       admit?.();
@@ -394,20 +419,25 @@ export class Repository {
 
     const size = checkCommit(c, this.limits);
     const tiers = commitTiers(size, this.limits);
-    const tier = tiers[again ?? "one"];
+    const tier = again ?? tiers.one;
+    const most = tiers.two;
     const fits = !this.admission || tierReservation(size, this.limits, tier) <= reserved;
     const changed = new BusyError("the commit's contents or the trees on its paths changed while it waited for admission: try again");
 
     if (again !== undefined && !fits) throw changed;
 
     try {
-      return await this.#committed(c, opts, fits ? { mode: "write", tier } : { mode: "measure", tier: tiers.one });
+      return await this.#committed(c, opts, fits ? { mode: "write", tier, most } : { mode: "measure", tier: tiers.one, most });
     } catch (e) {
       if (again !== undefined && (e instanceof FitsTierOne || e instanceof OverTierOne)) throw changed;
 
-      if (e instanceof FitsTierOne) return { tier: "one", reserve: attemptReservation(size, this.limits, tiers.one) };
+      if (e instanceof FitsTierOne) return { tier: tiers.one, reserve: attemptReservation(size, this.limits, tiers.one) };
 
-      if (e instanceof OverTierOne) return { tier: "two", reserve: attemptReservation(size, this.limits, tiers.two) };
+      if (e instanceof OverTierOne) {
+        const two = e.trees ? tierForTrees(size, this.limits, e.trees, e instanceof TreesOverTierOne) : most;
+
+        return { tier: two, reserve: attemptReservation(size, this.limits, two) };
+      }
 
       throw e;
     }
@@ -422,8 +452,10 @@ export class Repository {
       }
 
       const branch = branchRef(c.branch ?? defaultBranch);
+      const { alongside } = opts;
+      const lent = alongside && ((sql: LentSql, done: Committed) => this.#lock.lend(() => alongside(sql, done)));
 
-      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, attempt, opts.alongside));
+      const written = await d.transaction((tx) => writeCommit(tx, branch, c, fileLimit(this.limits.maxFileBytes), this.limits.maxObjects, attempt, lent));
 
       if ("refused" in written) throw new InputError(written.refused);
 
@@ -602,22 +634,67 @@ export class Repository {
     if (admit === null) return { deferred: "memory budget" };
 
     try {
-      const release = await this.#lock.alone(waitMs);
+      const collecting = this.#collecting.aloneNow() ?? await this.#collecting.alone(waitMs);
 
-      if (release === null) return { deferred: "requests under way" };
+      if (collecting === null) return { deferred: "another gc" };
 
       try {
-        return await collectGarbage(this.#sql, this.#log);
+        return await this.#deleting(() => collectGarbage(this.#collectingSql, this.#log, undefined, undefined, this.#turns(waitMs), this.#unpackRows));
+      } catch (e) {
+        if (e instanceof NoTurn) return { deferred: "requests under way" };
+
+        throw e;
       } finally {
-        release();
+        collecting();
       }
     } finally {
       admit?.();
     }
   }
 
-  clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1")));
+  #turns(firstWaitMs: number): Hold {
+    let first = true;
+
+    const turn = async (): Promise<Release> => {
+      const release = await this.#lock.alone(first ? firstWaitMs : GC_TURN_WAIT_MS);
+
+      if (release === null && first) throw new NoTurn();
+
+      first = false;
+
+      if (release !== null) return release;
+
+      for (let tries = 1; tries < GC_TURNS; tries++) {
+        await setTimeout(GC_TURN_PAUSE_MS);
+
+        const later = await this.#lock.alone(GC_TURN_WAIT_MS);
+
+        if (later !== null) return later;
+      }
+
+      const last = await this.#lock.alone(GC_WAIT_MS);
+
+      if (last === null) throw new NoTurn();
+
+      return last;
+    };
+
+    return async (work) => {
+      const release = await turn();
+
+      try {
+        return await work();
+      } finally {
+        release();
+      }
+    };
+  }
+
+  clear(first: () => Promise<void> = () => Promise.resolve()): Promise<void> {
+    return this.#alone(() => this.#deleting(async () => {
+      await first();
+      await clearAll(this.#unmetered(), (tx) => setMeta(tx, META.emptied, "1"));
+    }));
   }
 
   metrics(): Promise<Metrics> {

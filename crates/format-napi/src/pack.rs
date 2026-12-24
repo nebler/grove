@@ -4,8 +4,8 @@ use super::errors::{Fault, catching_panics, thrown};
 use super::handle::{
     ByteCountOverflow, CallError, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal,
 };
-use super::values::{index, js_number, js_size, key, kind_of, whole};
-use super::walk::ID_HEX_LEN;
+use super::values::{index, js_number, js_size, key, kind_of, size, whole};
+use super::walk::{ID_HEX_LEN, hex_of};
 use grove_format::pack::{Batch, Counts, DeltaBase, IngestError, Ingested, Limits, Next, Stream};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{
@@ -134,6 +134,20 @@ impl PackStream {
                     .map_err(Refusal::Pack)
                     .map_err(CallError::Refused)
             })
+        })
+    }
+
+    #[napi]
+    pub fn next_bases(&self, env: Env, most: f64) -> Result<JsTypedArray> {
+        catching_panics(env, || {
+            let most = size(most, "most").map_err(|e| thrown(env, &e))?;
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let bases = self
+                .handle
+                .call(env, &mut state, |stream| Ok(stream.next_bases(most)))?;
+            let packed = hex_of(&bases).map_err(|e| thrown(env, &e))?;
+
+            into_js_uint8_array(env, packed)
         })
     }
 

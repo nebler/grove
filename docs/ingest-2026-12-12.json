@@ -1,0 +1,384 @@
+{
+  "base": "e9b2db8cf50c4f9c2b1181d171a79dd2316c8c3b",
+  "addonSha256": "31a277bd16c86b648d31cf686099b84e25d5a2741b77d301fe30903cf0241bbe",
+  "storeSha256": {
+    "before": {
+      "packages/store/src/receive.ts": "9acee1154bcedb3eb2d1b79850a1bdb653853470464287f8f974fc1fe159d00e",
+      "packages/store/src/format/ingest.ts": "c3f3de843caa9eac0247ddee0e0653cf68faba1aa080ccee6f3eff130f93e801",
+      "packages/store/src/limits.ts": "1395618f5732085b06ba325cd0e04943d5cf52ceb4621c671a0a51e7101bc63d",
+      "packages/store/src/gc.ts": "5cc6db4aa2c92cc8223be067361bc1cb06624e1f31941ab9339bed78a13307b4",
+      "packages/store/src/refs.ts": "557844cedc4cd9b6c2e8e1b01720c1b620094af00ee207ad1cf63139e15bfa28"
+    },
+    "batch": {
+      "packages/store/src/receive.ts": "270da4fc1f8c2b8fb3aa728057938064b74b3314742500e19973bf870bcce644",
+      "packages/store/src/format/ingest.ts": "245c4475f34d0431ee698e5cb68f8e8c8946c1e5bec0bb57c2ada8239480f45d",
+      "packages/store/src/limits.ts": "1395618f5732085b06ba325cd0e04943d5cf52ceb4621c671a0a51e7101bc63d",
+      "packages/store/src/gc.ts": "5cc6db4aa2c92cc8223be067361bc1cb06624e1f31941ab9339bed78a13307b4",
+      "packages/store/src/refs.ts": "557844cedc4cd9b6c2e8e1b01720c1b620094af00ee207ad1cf63139e15bfa28"
+    },
+    "batch8": {
+      "packages/store/src/receive.ts": "270da4fc1f8c2b8fb3aa728057938064b74b3314742500e19973bf870bcce644",
+      "packages/store/src/format/ingest.ts": "245c4475f34d0431ee698e5cb68f8e8c8946c1e5bec0bb57c2ada8239480f45d",
+      "packages/store/src/limits.ts": "d3ce23dc7f3765270221203a6037baf5346261993ccdd44814101e7c29aca09b",
+      "packages/store/src/gc.ts": "5cc6db4aa2c92cc8223be067361bc1cb06624e1f31941ab9339bed78a13307b4",
+      "packages/store/src/refs.ts": "557844cedc4cd9b6c2e8e1b01720c1b620094af00ee207ad1cf63139e15bfa28"
+    }
+  },
+  "order": [
+    "before",
+    "batch",
+    "batch8",
+    "batch8",
+    "before",
+    "batch",
+    "batch",
+    "batch8",
+    "before"
+  ],
+  "rowsSha256": "a6683ff7ca9218be5b70113ad50c5a703dd197aa3fc7b975b02bb2fcfade3c04",
+  "rows": [
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 107.86,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        11942,
+        17108,
+        111.7,
+        437.79
+      ],
+      "stored": 10127,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 6718,
+        "bases": 16777216
+      },
+      "checked": 741,
+      "warm": [
+        6448,
+        2591,
+        407.86,
+        416.16
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 111.68,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        12116,
+        17689,
+        115.91,
+        442.99
+      ],
+      "stored": 10281,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 6718,
+        "bases": 16777216
+      },
+      "checked": 767,
+      "warm": [
+        6505,
+        2497,
+        394.66,
+        408.53
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 107.61,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        12001,
+        17311,
+        111.68,
+        421.54
+      ],
+      "stored": 10077,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 7646,
+        "bases": 8388608
+      },
+      "checked": 768,
+      "warm": [
+        6438,
+        2574,
+        406.52,
+        415.9
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 114.55,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        11738,
+        17383,
+        120.31,
+        434.55
+      ],
+      "stored": 9864,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 7646,
+        "bases": 8388608
+      },
+      "checked": 778,
+      "warm": [
+        6465,
+        2541,
+        410.2,
+        411.71
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 113.65,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        11756,
+        16950,
+        119.61,
+        435.48
+      ],
+      "stored": 9886,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 6718,
+        "bases": 16777216
+      },
+      "checked": 765,
+      "warm": [
+        6488,
+        2637,
+        395.98,
+        402.39
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 111.23,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        11704,
+        17280,
+        115.79,
+        435.0
+      ],
+      "stored": 9859,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 6718,
+        "bases": 16777216
+      },
+      "checked": 800,
+      "warm": [
+        6451,
+        2206,
+        367.11,
+        388.04
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 109.59,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        11848,
+        17285,
+        114.31,
+        429.75
+      ],
+      "stored": 9978,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 6718,
+        "bases": 16777216
+      },
+      "checked": 788,
+      "warm": [
+        6440,
+        2532,
+        406.1,
+        420.08
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 111.59,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        11822,
+        17334,
+        116.66,
+        418.84
+      ],
+      "stored": 9979,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 7646,
+        "bases": 8388608
+      },
+      "checked": 744,
+      "warm": [
+        6510,
+        2764,
+        399.72,
+        408.9
+      ]
+    },
+    {
+      "test": "workerd",
+      "mode": "engine",
+      "idle": 111.14,
+      "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c",
+      "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896",
+      "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575",
+      "client": "git version 2.53.0",
+      "server": "v22.23.5",
+      "push": [
+        12082,
+        17403,
+        114.95,
+        435.56
+      ],
+      "stored": 10274,
+      "ingest": {
+        "objects": 132563,
+        "transactions": 15,
+        "rereads": 6718,
+        "bases": 16777216
+      },
+      "checked": 769,
+      "warm": [
+        6452,
+        2501,
+        411.54,
+        415.8
+      ]
+    }
+  ],
+  "local": {
+    "inputPackSha256": "6ff3d6b1db2e3cbf845b0b39a55f53ab96977fd3fd6f56abea105a0f6b3f1cad",
+    "script": "import {createHook} from 'node:async_hooks';\nimport {readFileSync} from \"node:fs\";\nimport assert from \"node:assert/strict\";\nconst {newRepo,fetchInto}=await import('./'+process.argv[2]+'/test/repos.ts');\nconst {Git}=await import('./'+process.argv[2]+'/test/oracle.ts');\nconst pack=readFileSync(new URL('input.pack',import.meta.url));\nconst tip=readFileSync(new URL('tip',import.meta.url),'utf8').trim();\nconst repo=await newRepo();\nlet promises=0;\nconst hook=createHook({init(_,t){if(t===\"PROMISE\") promises++;}});\nhook.enable();\nconst result=await repo.receive(pack,[{name:\"refs/heads/main\",expect:null,to:tip}]);\nhook.disable();\nassert.deepEqual(result.moved,[{name:'refs/heads/main',from:null,to:tip}]);\nconst git=new Git();\ntry {git.verifyPack((await fetchInto(repo,[tip])).pack,tip)} finally {git.remove()}\nconsole.log(JSON.stringify({version:process.version,mode:process.argv[2],promises,objects:pack.readUInt32BE(8)}));\n",
+    "runs": [
+      {
+        "version": "v24.22.0",
+        "mode": "before",
+        "promises": 45928,
+        "objects": 12946
+      },
+      {
+        "version": "v24.22.0",
+        "mode": "after",
+        "promises": 20036,
+        "objects": 12946
+      },
+      {
+        "version": "v24.22.0",
+        "mode": "after",
+        "promises": 20036,
+        "objects": 12946
+      },
+      {
+        "version": "v24.22.0",
+        "mode": "before",
+        "promises": 45928,
+        "objects": 12946
+      }
+    ]
+  },
+  "cacheProbe": {
+    "script": "import assert from \"node:assert/strict\";\nconst {Git}=await import(\"./after/test/oracle.ts\");\nconst git=new Git();\ntry{\n const large = Buffer.alloc(5<<20,97);\n git.write(\"blob\",large);\n git.commit(\"one\");\n large[0]=98;\n git.write(\"blob\",large);\n const tip=git.commit(\"two\");\n const pack=git.pack([\"main\"],\"--delta-base-offset\",\"--no-reuse-delta\");\n git.verifyPack(pack,tip);\n for(const mode of [\"after\",\"smaller\"]){\n  const {ingestPack}=await import('./'+mode+'/src/format/ingest.ts');\n  const {memoryStore}=await import('./'+mode+'/test/packs.ts');\n  const {bytesOf}=await import('./'+mode+'/src/receive.ts');\n  const {pushMeter}=await import('./'+mode+'/src/meter.ts');\n  for(const cap of [12,24]){\n   const meter=pushMeter(cap<<20);\n   try {\n    const result=await ingestPack(bytesOf(pack),memoryStore(),async()=>null,()=>undefined,{maxObjectBytes:32<<20,maxObjects:100},meter);\n    console.log(JSON.stringify({mode,cap,input:pack.length,charged:(cap<<20)-meter.left(\"bytes\"),result}));\n    assert.equal(result.objects,6);\n   }catch(e){if(!String(e).includes(\"inflates to over\"))throw e;console.log(JSON.stringify({mode,cap,error:String(e)}))}\n  }\n }\n}finally{git.remove()}\n",
+    "runs": [
+      {
+        "mode": "after",
+        "cap": 12,
+        "input": 5629,
+        "charged": 10486359,
+        "result": {
+          "objects": 6,
+          "rereads": 0,
+          "peakBaseBytes": 10486876
+        }
+      },
+      {
+        "mode": "after",
+        "cap": 24,
+        "input": 5629,
+        "charged": 10486359,
+        "result": {
+          "objects": 6,
+          "rereads": 0,
+          "peakBaseBytes": 10486876
+        }
+      },
+      {
+        "mode": "smaller",
+        "cap": 12,
+        "error": "Error: the request inflates to over 12 MiB"
+      },
+      {
+        "mode": "smaller",
+        "cap": 24,
+        "input": 5629,
+        "charged": 20977656,
+        "result": {
+          "objects": 6,
+          "rereads": 2,
+          "peakBaseBytes": 860
+        }
+      }
+    ]
+  }
+}

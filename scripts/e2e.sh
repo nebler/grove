@@ -344,7 +344,7 @@ OUT=$(TIMES=2 api $NS fork $R $R-twice)
 check "two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)" '[ "$(echo "$OUT" | grep -c "\"token\"")" = 1 ] && echo "$OUT" | grep -q "FORK_IN_PROGRESS.*10303"'
 
 echo "== hostile input: bounded in memory, refused before it is trusted"
-hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
+hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight*src/server.ts*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
 STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
 hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out; WHY=$(logline "push refused")
 check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread, the pusher told only that, the reason in the log" 'grep -aq "unpack the pack could not be stored" bomb.out && echo "$WHY" | grep -q "zlib stream makes more than the 1 bytes" && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/bomb absent-refs.txt'
@@ -396,7 +396,7 @@ check "after the hostile pushes the repo still clones and fscks" 'rm -rf lim-clo
 rm -f bomb.req bases.req gz.req rv.req fw8.req
 
 echo "== fetch negotiation: bounded, and acknowledging only what refs reach"
-grove_pid() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) echo ${p#/proc/}; break;; esac; done'; }
+grove_pid() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight*src/server.ts*) echo ${p#/proc/}; break;; esac; done'; }
 reset_peak() { podman exec $C sh -c "echo 5 > /proc/$(grove_pid)/clear_refs"; podman exec $C awk '/VmRSS/{print int($2/1024)}' /proc/$(grove_pid)/status; }
 NG=$R-neg; NGT=$(api $NS create $NG | field token); NGR=$(api $NS createToken $NG read 3600 | field plaintext)
 git init -q -b main neg && (cd neg && echo base > base && git add -A && git commit -qm base && git push -q "$(url $NGT $NG)" main && for b in 1 2; do for i in $(seq 1 50); do head -c 1048576 /dev/urandom > big$b-$i; done; git add -A && git commit -qm "big $b" && git push -q "$(url $NGT $NG)" main 2>&1 | tail -1; done)
@@ -593,7 +593,7 @@ if [ "${MANY:-0}" = 1 ]; then
   E=/root/grove-work/express
   CG=/sys/fs/cgroup$(podman inspect -f "{{.State.CgroupPath}}" $C)
   rss() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *'"$1"'*) awk "/VmRSS/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
-  mem() { echo "container anon $(( $(awk '/^anon /{print $2}' $CG/memory.stat) >> 20 )) MiB, grove $(rss preflight.cjs) MiB, engine $(rss rivet-engine) MiB"; }
+  mem() { echo "container anon $(( $(awk '/^anon /{print $2}' $CG/memory.stat) >> 20 )) MiB, grove $(rss preflight) MiB, engine $(rss rivet-engine) MiB"; }
   echo "   before: $(mem)"
   declare -A MT
   for i in $(seq 1 $N); do MT[$i]=$(api $NS create m$i | field token); done
@@ -603,10 +603,10 @@ if [ "${MANY:-0}" = 1 ]; then
   clone() { rm -rf mc$1; git clone -q --bare "$(url ${MT[$1]} m$1)" mc$1 2>/dev/null; }
   S=$(date +%s); par push1; echo "   $N pushes of 1,279 commits: $(( $(date +%s) - S )) s; $(mem)"
   S=$(date +%s); par push2; echo "   $N pushes of 1,000 more: $(( $(date +%s) - S )) s; $(mem)"
-  S=$(date +%s); par clone; echo "   $N clones: $(( $(date +%s) - S )) s; $(mem)"; G1=$(rss preflight.cjs)
+  S=$(date +%s); par clone; echo "   $N clones: $(( $(date +%s) - S )) s; $(mem)"; G1=$(rss preflight)
   OKC=0; for i in $(seq 1 $N); do [ "$(git -C mc$i rev-parse main 2>/dev/null)" = "$(git -C $E rev-parse master~2000)" ] && OKC=$((OKC+1)); done
-  for r in 2 3; do par clone; done; echo "   $N clones twice more: $(mem)"; G3=$(rss preflight.cjs); rm -rf mc*
-  sleep 45; echo "   after 45 s idle (repo actors sleep after 30 s): $(mem)"; G4=$(rss preflight.cjs)
+  for r in 2 3; do par clone; done; echo "   $N clones twice more: $(mem)"; G3=$(rss preflight); rm -rf mc*
+  sleep 45; echo "   after 45 s idle (repo actors sleep after 30 s): $(mem)"; G4=$(rss preflight)
   check "$N repos: every clone has the pushed main" '[ $OKC = $N ]'
   check "memory: more clones of the same $N repos don't grow grove (+<10%), and when they sleep it gives back over a third" '[ $(( G3 * 10 )) -lt $(( G1 * 11 )) ] && [ $(( G4 * 3 )) -lt $(( G3 * 2 )) ]'
 fi

@@ -1,0 +1,116 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.5 ui-sans-serif, system-ui, sans-serif;
+}
+
+header {
+  padding: 40px 28px 32px;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+h1 {
+  margin: 0;
+  font: 500 38px/1.08 Georgia, serif;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+header p {
+  margin: 10px 0 0;
+}
+
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 30px;
+  padding: 28px;
+}
+
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+li {
+  padding: 10px 0;
+  border-top: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.prices li {
+  display: flex;
+  justify-content: space-between;
+}
+
+h2 {
+  margin: 0 0 10px;
+  font: 500 21px/1.2 Georgia, serif;
+}
+
+form {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--ink) 35%, transparent);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--paper);
+  font: inherit;
+}
+
+.side {
+  display: grid;
+  grid-template-columns: 38% minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.side header {
+  padding: 32px 18px;
+}
+
+.side h1 {
+  font-size: 27px;
+}
+
+.side main {
+  align-content: start;
+  padding: 32px 18px;
+}
+
+.sun header {
+  background: none;
+  color: var(--ink);
+}
+
+.sun header::before {
+  content: "";
+  display: block;
+  width: 92px;
+  height: 92px;
+  margin-bottom: 22px;
+  border-radius: 50%;
+  background: var(--accent);
+}

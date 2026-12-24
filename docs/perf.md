@@ -1,6 +1,6 @@
 # grove against plain git
 
-The current figures, and how to rerun them, are in [docs/benchmarks.md](benchmarks.md); this page is their history.
+See the [full benchmark](benchmarks.md), [push timings](#where-a-workerd-push-spends-its-storage-time-2026-12-12), [engine memory results](#embedded-engine-memory-after-a-push-2026-12-12) and the [paired Git runs and memory profiles](#paired-git-runs-and-memory-after-a-push-2026-12-12) for the latest comparisons and rerun instructions.
 
 What grove costs next to plain git on the same machine, and where grove's time goes.
 `scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
@@ -77,6 +77,906 @@ independently. RSS covers the grove process only and excludes the engine and Git
 Use `--max-semi-space-size=4`, `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=65536`,
 1,024 VFS cache pages and the 32 MiB block cache. These figures cannot be compared directly
 to the container peaks in the [earlier measurements](#what-four-clones-at-once-hold-on-rivet-2026-12-10).
+
+## Waiting for index batches during a push (2026-12-12)
+
+The reader hands each resolved object to the writer. Previously Node made
+a Promise for every entry and waited for it, even when the writer only
+added a row to an array. The writer now returns a Promise only when it
+flushes the batch. The reader waits for that write before handing over
+the next entry. Blobs also skip a lookup used only to offer non-blob
+bodies to the connectivity check.
+
+On macOS arm64 with Node 24.22.0, feeding the same Git pack of Grove's
+12,946 objects to `Repository.receive` created 45,928 Promises before
+and 20,036 after, two fewer per object. Both runs of each version gave
+the same count. This counts Promise initializations. It does not measure live bytes. A Node
+`async_hooks` hook counted `PROMISE` initializations during the call
+against in-memory SQLite. After each call, Git indexed the exported
+pack and ran strict fsck. We ran the Linux timings without this hook.
+
+On the four-CPU Linux host, the median workerd push took 94 ms less
+and the median peak fell by 0.56 MiB. Both ranges overlap. The new
+path finished sooner in two of three rounds and used more server CPU
+at the median. These runs show no reliable gain in speed or peak memory.
+
+| Workerd, median (range) | Before | Batch waits | Batch waits, 8 MiB |
+| --- | ---: | ---: | ---: |
+| Push, ms | 11,942 (11,756–12,082) | 11,848 (11,704–12,116) | 11,822 (11,738–12,001) |
+| Store, ms | 10,127 (9,886–10,274) | 9,978 (9,859–10,281) | 9,979 (9,864–10,077) |
+| Server push CPU, ms | 17,108 (16,950–17,403) | 17,285 (17,280–17,689) | 17,334 (17,311–17,383) |
+| Push peak, MiB | 435.56 (435.48–437.79) | 435.0 (429.75–442.99) | 421.54 (418.84–434.55) |
+| Entry rereads | 6,718 | 6,718 | 7,646 |
+| First clone, ms | 6,452 (6,448–6,488) | 6,451 (6,440–6,505) | 6,465 (6,438–6,510) |
+| Clone peak, MiB | 415.8 (402.39–416.16) | 408.53 (388.04–420.08) | 411.71 (408.9–415.9) |
+
+Keep the 16 MiB delta-base cache. The 8 MiB trial required 7,646 entry
+rereads per push, up from 6,718. A separate local check with a 12 MiB
+inflated-byte budget showed why that matters. Git packed two versions
+of a 5 MiB file differing by one byte. The 16 MiB cache charged
+10,486,359 bytes and accepted the pack. The 8 MiB cache had to rebuild
+the base and refused the same pack. Raising the test budget to 24 MiB
+let it finish with two rereads and a charge of 20,977,656 bytes.
+The 12 MiB budget isolates this effect and is well below the default.
+
+### Repeat the batch comparison
+
+[Measurements and source digests](ingest-2026-12-12.json) cover three
+rounds on four Linux arm64 CPUs. Each setting occupied each position
+once. Each trial used a fresh 3 GiB container. Peak is the server
+container's anonymous memory sampled at 25 ms intervals and at the
+endpoints. Short spikes can fall between samples. The Git client ran
+on the same host. Each clone matched the pushed tip and passed
+`git fsck --full --strict` outside the timers.
+
+Use the [paired Git setup](#reproduce-the-comparison) with a release
+addon and a frozen install at `e9b2db8` in `$BASELINE`. For each trial
+run the following from the source tree for that setting.
+
+```sh
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" engine
+```
+
+All settings use the store at `00c4b15`, including the GC and ref fixes. For `before`, use
+`packages/store/src/receive.ts` and `packages/store/src/format/ingest.ts`
+from `e9b2db8`. For `batch`, use the new reader and writer. For `batch8`,
+also change `BASE_BYTES` in `packages/store/src/limits.ts` from 16 to
+8 MiB. The JSON's `order` labels the raw rows in sequence. Hash each
+row as Python's default `json.dumps(row)` followed by a newline,
+feeding all rows in order to one SHA-256 digest.
+
+For the local count, use the normal debug addon. Make two directories
+named `before` and `after` beside the script stored in `local.script`.
+Give each its store package, tests and installed dependencies, with
+the two source versions above. Save the full revision of `e9b2db8`
+in `tip` and run `git pack-objects --revs --stdout --delta-base-offset --threads=1 <tip >input.pack`
+from Grove. Put both files beside the script. Run it with
+`node --import tsx promises.mjs before` and again with `after`.
+
+For the cache check, copy `after` to `smaller` with the 8 MiB change
+above. Run the JSON's `cacheProbe.script` beside those directories with
+the same loader. Git 2.50.1 produced the local fixtures. Git can choose
+different deltas on another build.
+
+## Hashing whole objects during inflation (2026-12-12)
+
+Grove now hashes each incoming whole object as it inflates, including
+objects retained as delta bases. The full push results are inconclusive.
+Three pushes finished sooner and two later. The median rose by 137 ms
+and the median peak rose by 3.47 MiB. Both ranges overlap.
+
+| Workerd, median (range) | Before | Incremental hashing and scratch change |
+| --- | ---: | ---: |
+| Whole push, ms | 12,089 (12,047–12,864) | 12,226 (11,972–12,350) |
+| Storing the pack, ms | 10,169 (10,063–10,900) | 10,314 (10,070–10,436) |
+| Push CPU, ms | 17,510 (17,384–18,720) | 17,651 (16,999–18,066) |
+| Push peak, MiB | 430.93 (428.74–440.30) | 434.40 (425.27–452.36) |
+| Clone peak, MiB | 409.90 (384.46–416.70) | 414.70 (385.84–420.67) |
+| Clone, ms | 6,666 (6,568–6,730) | 6,653 (6,579–6,871) |
+| Clone CPU, ms | 2,577 (2,425–2,698) | 2,618 (2,303–2,642) |
+
+The old reader initialized 32 KiB of scratch space on every call to the
+inflater, even when the inflater wrote directly into a vector. It then
+hashed each retained whole object in a second pass. Now it hashes only the
+newly appended bytes after each inflate step. Only blobs that bypass the
+cache need scratch space.
+
+For the isolated runs we gave all three builds one Git-generated workerd pack.
+We ran each build six times, once in each possible order of the three
+builds, with a fresh process for every sample. The Rust and Node drivers each read the pack
+from memory in 64 KiB pieces. Every run resolved 132,563 objects and made
+6,718 rereads.
+
+| Pack replay, median (range) | Before | Skip unused scratch | Also hash during inflation |
+| --- | ---: | ---: | ---: |
+| Rust core, ms | 3,609.50 (3,575–3,632) | 3,529.50 (3,506–3,568) | 3,519.00 (3,497–3,551) |
+| Addon wall, ms | 4,047.50 (4,035–4,132) | 3,959.00 (3,924–3,971) | 4,013.00 (4,000–4,077) |
+| Addon CPU, ms | 4,090.00 (4,082–4,176) | 4,005.50 (3,972–4,015) | 4,059.00 (4,047–4,122) |
+
+The final Rust build finished sooner than the baseline in all six
+rounds, by 74 to 111 ms. In Node the scratch change alone saved 84.5 ms
+of median CPU time. The final build saved 31 ms against the baseline.
+The drivers differ in how they handle the results, so subtracting their
+times would give only a rough estimate of the cost of crossing into JS.
+
+A separate baseline run counted 141,454 calls with a vector and none
+using scratch. The old code asked for 4.32 GiB of zeroing in total,
+32 KiB at a time. That figure describes cumulative work. It says
+nothing about peak memory. The [raw data](inflate-2026-12-12.json) include both
+drivers and the earlier scratch-only experiment under `scratchOnly`.
+Its 11,801 ms median push belongs to that prototype.
+
+For the full runs we alternated five pairs on one four-CPU Linux arm64
+host, client and server together. Each push used a fresh container.
+We checked the tip and cloned immediately, then confirmed the clone's
+HEAD and ran `git fsck --full --strict` outside the timers. Peaks are
+container anonymous memory sampled every 25 ms.
+
+To repeat, use the [container setup](#reproduce-the-comparison) to build
+two copies with release addons, one at `12dee74` and one with this change.
+Run the following once for each copy per pair, reversing the order on
+alternate pairs. The `direct` mode uses each copy's own store and addon.
+
+```sh
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$COPY" direct
+```
+
+For the isolated runs we made `workerd.pack` with
+`echo main | git -C "$WORKERD_REPO" pack-objects --revs --stdout -q --delta-base-offset`
+and checked it with `git index-pack --strict workerd.pack`. The data record
+its SHA-256, the prototype diff and the run order. To verify the row
+hashes, serialize each row in field order using Python's
+`json.dumps(row)` for push runs or `json.dumps(row, separators=(",", ":"))`
+for isolated runs. Include a newline after each row.
+
+### What incremental hashing costs on its own
+
+We repeated the comparison between the scratch-only prototype and
+`ee8cf67` in twelve paired rounds. Both builds skip unused scratch
+initialization. In the first experiment the prototype used 84.5 ms less
+median Node CPU than the original reader. The incremental build used
+31 ms less. The gap between those two builds narrowed from 53.5 ms
+to 23 ms in the repeat. Within pairs, the change ranged from −69 to
++79 ms. The results leave the cost of incremental hashing in Node
+uncertain and do not explain why Rust and Node differed.
+
+All figures are milliseconds. The first two columns give medians and
+ranges. The last two show the median of the twelve within-pair differences
+and how often the incremental build took longer.
+
+| Workerd | Scratch only | Also hash during inflation | Paired change | Longer |
+| --- | ---: | ---: | ---: | ---: |
+| Rust replay wall | 3,513.5 (3,488–3,596) | 3,508.5 (3,485–3,528) | -8.5 | 4/12 |
+| Rust process CPU | 3,565.5 (3,538–3,660) | 3,559.5 (3,537–3,580) | -7.0 | 4/12 |
+| Node replay wall | 3,962.5 (3,913–4,069) | 3,988.5 (3,921–4,033) | +16.5 | 7/12 |
+| Node replay CPU | 4,009.5 (3,955–4,117) | 4,032.5 (3,968–4,077) | +12.5 | 7/12 |
+| Node process CPU | 4,121.5 (4,062–4,228) | 4,144.0 (4,076–4,189) | +7.0 | 7/12 |
+
+The [48 labeled samples](inflate-replay-2026-12-12.json) reuse the pack,
+binaries and drivers above. We alternated which runtime went first and
+balanced build order within each runtime. Each sample ran in a fresh
+process in one container. The replay timer starts after loading the pack.
+Process CPU adds user and system time from Bash for the entire command,
+including startup and exit. It puts Rust and Node on the same clock.
+Every sample resolved the same object count with the same reread counts.
+
+The raw row digest preserves trailing zeros in Bash timings. To check
+the same measurements after parsing the file, use the second digest.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json
+from pathlib import Path
+data = json.loads(Path("docs/inflate-replay-2026-12-12.json").read_bytes())
+rows = json.dumps(data["rows"], separators=(",", ":")).encode()
+assert hashlib.sha256(rows).hexdigest() == data["parsedRowsSha256"]
+PYTHON
+```
+
+To repeat, use the `script` in the data with Bash in the directory containing
+`workerd.pack` and `direct.mjs`. Build the scratch-only prototype in `skip/`
+and `ee8cf67` in `fresh/`. Each directory needs its release `grove-format.node`,
+`index.js` and a `direct` binary compiled from `direct.rs` with that build's
+release `grove-format` library, optimizations and overflow checks enabled.
+
+## Why pack chunks still flush separately (2026-12-12)
+
+Writing pending whole chunks with each batch of index rows increased
+peak anonymous memory during the push in all five pairs, by 8.71 to
+28.97 MiB. The difference between the two medians was 18.31 MiB. Two
+pushes finished sooner and three later. Grove keeps the separate flushes.
+
+| Workerd, median (range) | Separate | Combined |
+| --- | ---: | ---: |
+| Whole push, ms | 12,045 (11,874–12,106) | 12,101 (11,854–12,167) |
+| Storing the pack, ms | 10,135 (9,953–10,271) | 10,151 (10,042–10,234) |
+| Push CPU, ms | 17,107 (16,996–17,325) | 16,995 (16,954–17,785) |
+| Push peak, MiB | 432.09 (430.46–440.86) | 450.40 (449.57–459.43) |
+| Clone peak, MiB | 409.21 (405.42–420.96) | 412.23 (384.27–417.14) |
+| Clone, ms | 6,627 (6,578–6,684) | 6,624 (6,550–6,661) |
+| Clone CPU, ms | 2,531 (2,461–2,655) | 2,440 (2,216–2,688) |
+
+A separate trace counted 18 storage transactions with combined writes,
+down from 24 in the [original traces](#where-a-workerd-push-spends-its-storage-time-2026-12-12).
+They still took 2.69 s together in that one run. A transaction that only
+creates a pack row can cost much less than one that changes thousands of
+index pages. Multiplying the average cost by six overstates what we saved.
+
+Five alternating pairs on the same four-CPU Linux arm64 host. Both modes
+used the tuned engine, a fresh container per push and the default pager.
+The first clone followed the tip check immediately. Compare its peak only
+within this table. The storage traces below wait twelve seconds before cloning.
+Clone CPU fell by 91 ms at the median, but the ranges overlap too much to
+conclude that combined writes save clone CPU.
+Every clone passed the tip check and `git fsck --full --strict`. The timing
+probe ran only in the extra trace.
+
+Use the [container setup](#reproduce-the-comparison) with a clean baseline
+at `12dee74` and a separate disposable copy of `ba025b7` for the runner.
+The [measurements](chunk-batch-2026-12-12.json) include the exact patch
+and hashes of the two changed files. From the disposable copy, with
+`RESULTS` pointing to that JSON file, run
+
+```sh
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidateDiff"], end="")' "$RESULTS" | git apply -
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" direct engine engine direct direct engine engine direct direct engine
+python3 scripts/perf/push-clone.py --trace-store workerd "$WORKERD_REPO" "$BASELINE" engine
+```
+
+### Which process grew at the push peak
+
+In [three further pairs](chunk-batch-peaks-2026-12-12.json), both Node
+and the engine used more anonymous memory at the container peak with
+combined writes. The increase within pairs was 9.69–15.31 MiB for Node
+and 7.25–20.95 MiB for the engine. We could not isolate the allocations
+responsible. This run included probes, so compare only within these pairs.
+
+| MiB at the sampled peak, median (range) | Separate | Combined |
+| --- | ---: | ---: |
+| Container | 431.45 (427.05–436.76) | 458.20 (455.71–460.36) |
+| Node | 259.84 (253.97–261.05) | 271.43 (263.66–275.15) |
+| Engine | 158.90 (157.88–163.24) | 174.29 (170.49–179.85) |
+
+The runner read each process's `RssAnon` when the container sample set
+a new high. The reads happen in sequence and the container can include
+other processes. The medians need not add up. Twelve seconds later the
+pager reported 86.51 MiB in every run. V8 heap usage had fallen below
+38 MiB in two combined runs and was above 73 MiB in the other four,
+so the later samples mix different heap states.
+
+To repeat, apply `runnerDiff` from the peak data to two copies of
+`ba025b7`. Apply the earlier `candidateDiff` to just the combined copy.
+In the recorded order, run the following from the matching copy,
+keeping the separate `12dee74` baseline unchanged.
+
+```sh
+python3 scripts/perf/push-clone.py --trace-store --profile workerd "$WORKERD_REPO" "$BASELINE" engine
+```
+
+## Where a workerd push spends its storage time (2026-12-12)
+
+With the default pager, pack storage took 10.03 s of an 11.87 s push.
+Calls into the pack reader took 4.96 s, including the cost of translating
+the results for JavaScript. Database transactions accounted for 2.70 s.
+The pack reader counted 6,718 entry rereads. The writer can serve these
+from memory. Calls to read chunks back through SQLite took only 15 ms.
+
+Keep the 48 MiB process pager cap optional (`GROVE_LOW_MEMORY=pager` in
+`scripts/dev.sh`). It saved 18.86 MiB at the median push peak and 38.96 MiB
+at twelve seconds. At that point one capped run had a much smaller V8 heap
+than the others and the container ranges overlap. The next clone cost 42%
+more server CPU at the median and its median peak was 17.24 MiB higher.
+One capped clone peaked below every control at 365.79 MiB. The peak ranges
+overlap. Every capped run used more clone CPU than every control. The
+[earlier pager experiment](#what-stayed-resident) also found higher clone CPU.
+
+| Workerd, median (range) | Default pager | 48 MiB pager |
+| --- | ---: | ---: |
+| Whole push, ms | 11,866 (11,794–12,006) | 12,200 (12,081–12,316) |
+| Storing the pack, ms | 10,033 (9,938–10,101) | 10,233 (10,046–10,241) |
+| PackStream calls, ms | 4,955.95 (4,895.23–4,997.47) | 5,119.61 (4,979.48–5,145.21) |
+| Transactions, ms | 2,698.92 (2,647.33–2,699.61) | 2,669.49 (2,634.43–2,684.13) |
+| Inside transaction callbacks, ms | 1,234.32 (1,207.33–1,237.32) | 1,234.08 (1,198.65–1,243.99) |
+| Index writes, ms | 976.11 (970.68–987.90) | 974.24 (958.42–978.22) |
+| Chunk writes, ms | 233.83 (221.15–239.35) | 218.93 (208.28–269.22) |
+| Chunk reads from SQLite, ms | 15.06 (10.76–15.23) | 33.65 (30.18–37.80) |
+| Transaction time outside callbacks, ms | 1,462.29 (1,440.01–1,464.60) | 1,440.14 (1,400.35–1,470.84) |
+| Remaining storage time, ms | 2,384.67 (2,362.21–2,389.54) | 2,413.72 (2,348.74–2,423.56) |
+| Push peak, MiB | 435.82 (432.37–436.51) | 416.96 (413.42–423.20) |
+| SQLite pager at 12 s, MiB | 86.51 (86.51–86.51) | 48.00 (48.00–48.00) |
+| Node anonymous at 12 s, MiB | 265.97 (247.96–274.08) | 220.32 (178.77–250.56) |
+| Engine anonymous at 12 s, MiB | 88.30 (87.52–89.32) | 92.59 (92.39–92.79) |
+| Container anonymous at 12 s, MiB | 368.21 (351.09–375.64) | 329.25 (283.75–355.54) |
+| Clone peak, MiB | 382.53 (380.82–383.18) | 399.77 (365.79–400.97) |
+| Clone, ms | 6,659 (6,630–6,677) | 6,843 (6,749–6,863) |
+| Clone CPU, ms | 2,455 (2,428–2,465) | 3,477 (3,166–4,047) |
+
+### How to read the timers
+
+The [six runs](store-timing-2026-12-12.json) used fresh 3 GiB containers
+on the four-CPU Linux arm64 host. Both modes use the tuned embedded engine
+and the same probes. Each push stored 132,563 objects and used up to 16 MiB
+for delta bases. The first clone followed the twelve-second sample. All six
+clones had the expected tip and passed `git fsck --full --strict`.
+
+* The [runner](../scripts/perf/push-clone.py) mounts a temporary copy of
+  `receive.ts` in the benchmark container. It times 14,535 calls to
+  `PackStream` per push, including feeding the pack, answering requests
+  and finishing. These are elapsed times on the server.
+* All six pushes flushed index rows before the pack ended. The storage timer
+  stopped before the ref transaction. On a small push that defers writing
+  the pack to that transaction, the timer would include the ref update.
+  The 15 batches in the `push stored` log count groups of index rows.
+  The probe counts all 24 calls to `Gate.transaction` during storage.
+  Index and chunk writes are **inside** the callbacks. Time outside the
+  callback includes starting and ending the transaction and waiting on
+  the host. The probe cannot separate these costs.
+* The remainder subtracts pack calls, transactions and SQLite chunk reads
+  from storage time in each run, before taking the median. It includes
+  receiving bytes, buffering chunks, offering bodies to the checker,
+  scheduling and probe overhead. The timers cover one push in isolation.
+  The probe wraps methods across the process and would also count
+  concurrent work.
+
+Use the [container setup](#reproduce-the-comparison) with `12dee74` as the
+baseline and the runner and store from this change.
+
+```sh
+python3 scripts/perf/push-clone.py --trace-store --profile workerd "$WORKERD_REPO" "$BASELINE" engine48 engine engine engine48 engine48 engine
+```
+
+## Where the anonymous pages sit after a push (2026-12-12)
+
+Keep the 64 KiB glibc threshold. At 16 KiB the median push peak was
+9.15 MiB lower, but the push took 162 ms longer. A similar peak difference
+appeared in the collection runs even though the collection request came
+*after* the push. Three runs per mode give little confidence in that saving.
+The twelve-second container medians differed by 2.70 MiB, but each mixes
+different heap states. In the first round, both threshold settings reached
+about 36.7 MiB of V8 heap used on their own. Node still held 205.54 MiB of
+anonymous memory in the control and 258.16 MiB at 16 KiB. That leaves only
+one pair with small heaps. The other four unforced runs used over 73 MiB of
+V8 heap each.
+
+Requesting collection made the V8 heap readings more consistent. The CPU
+median across the observation window was 346 ms higher in those runs.
+Position may matter too. Both unforced trials that ran third used about
+1,100 ms, close to the requested runs. The other unforced trials used
+648–768 ms. These timings cannot isolate collection cost. Clone peak ranges
+overlap and the request adds work on a path that sometimes collected on its
+own, so leave scheduling to V8.
+
+Three rounds on the same four-CPU Linux arm64 host, rotating the order so
+each mode ran first, second and third once. All used the embedded engine
+from `12dee74` and enabled `--expose-gc`. Only `collect` requested a major
+collection, after the first readings. Only `mmap16` changed glibc's
+`MALLOC_MMAP_THRESHOLD_`, from 65536 to 16384 bytes. Each fresh container
+received a workerd push and served one clone. Every clone passed the tip
+check and `git fsck --full --strict`.
+
+| Workerd, median (range) | Control | Requested GC | 16 KiB threshold |
+| --- | ---: | ---: | ---: |
+| V8 heap used, MiB | 75.69 (36.64–75.83) | 36.77 (36.76–36.77) | 73.31 (36.68–73.91) |
+| V8 physical heap, MiB | 85.63 (43.16–86.20) | 44.00 (43.24–44.50) | 83.33 (43.44–83.61) |
+| Node external, MiB | 37.81 (4.04–38.53) | 5.55 (5.53–5.56) | 37.83 (4.04–37.99) |
+| Of which ArrayBuffers, MiB | 28.15 (0.11–28.82) | 1.52 (1.52–1.53) | 28.17 (0.11–28.34) |
+| SQLite pager, MiB | 86.51 (86.51–86.51) | 86.51 (86.51–86.51) | 86.51 (86.51–86.51) |
+| Node anonymous, MiB | 263.77 (205.54–270.85) | 226.00 (221.21–227.12) | 261.19 (258.16–263.48) |
+| Container anonymous, MiB | 366.91 (307.25–371.63) | 326.55 (324.80–331.11) | 364.21 (363.64–365.65) |
+| Linux [heap], MiB | 88.62 (80.64–101.07) | 97.72 (73.82–105.66) | 89.71 (86.13–109.80) |
+| Unnamed mappings, MiB | 160.71 (114.94–188.23) | 127.41 (118.36–145.42) | 171.79 (149.41–175.10) |
+| Linux smaps rollup, MiB | 263.77 (205.54–270.85) | 226.00 (221.21–227.12) | 263.21 (261.19–263.48) |
+| CPU during observation, ms | 768 (679–1,093) | 1,114 (1,110–1,180) | 666 (648–1,106) |
+| Push, ms | 12,050 (11,809–12,129) | 12,050 (11,967–12,085) | 12,212 (12,124–12,409) |
+| Push peak, MiB | 443.79 (438.46–453.90) | 432.35 (428.94–439.05) | 434.64 (429.27–437.81) |
+| Clone peak, MiB | 377.55 (361.70–381.59) | 376.46 (376.09–380.63) | 367.62 (359.41–375.40) |
+| Clone, ms | 6,638 (6,552–6,656) | 6,609 (6,605–6,675) | 6,600 (6,594–6,621) |
+| Clone CPU, ms | 2,481 (2,396–2,507) | 2,510 (2,447–2,554) | 2,614 (2,508–2,640) |
+
+The [nine runs](node-mappings-2026-12-12.json) give the readings at 0, 4,
+8 and 12 seconds after the ref check. The table uses 12 seconds except for
+peaks and timings. Observation CPU covers the whole container across those
+four samples, including the metrics probes. The probes allocate memory.
+
+Linux `[heap]` names the process's traditional heap mapping. V8 and native
+allocators can both use unnamed mappings. The two rows group anonymous pages
+by address range and overlap the application counters. The rollup includes
+other named mappings and private pages in file mappings. Linux reads
+`smaps_rollup` and `RssAnon` separately. They can differ around a collection.
+
+Use the [container setup](#reproduce-the-comparison) with `12dee74` as the
+baseline and the [runner](../scripts/perf/push-clone.py) from this change.
+
+```sh
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" engine collect mmap16 collect mmap16 engine mmap16 engine collect
+```
+
+## How much Node can release after a push (2026-12-12)
+
+Twelve seconds after the push, the runs with a requested major collection had
+29.28 MiB less Node anonymous memory and 29.73 MiB less container anonymous
+memory at the median. That includes V8's later work. Its heap continued to
+shrink between eight and twelve seconds, so this is a point in time. The
+container still held 325.31 MiB. The next clone peaked 2.17 MiB higher and took 33 ms
+longer, with overlapping ranges. This experiment diagnoses reclaimable memory.
+It gives no reason to force collection on every push.
+
+Three alternating pairs on the same four-CPU arm64 Linux host. Both modes use
+the tuned embedded engine in `12dee74` and enable Node's `--expose-gc` in the
+benchmark container. Only `collect` asks V8 for one asynchronous major collection
+after the time-zero readings. The server normally leaves collection to V8.
+The client starts its first clone twelve seconds after verifying the pushed
+ref. Both modes check the tip and run `git fsck --full --strict` on each clone.
+
+| Workerd, median (range) | V8 scheduling | One requested collection |
+| --- | ---: | ---: |
+| V8 heap used, MiB | 73.33 (64.73–75.18) | 36.70 (36.70–36.72) |
+| V8 heap total, MiB | 83.50 (76.92–86.12) | 44.65 (41.39–44.65) |
+| Node external, MiB | 17.69 (17.49–37.97) | 5.56 (5.52–5.57) |
+| Of which ArrayBuffers, MiB | 8.05 (7.85–28.33) | 1.53 (1.52–1.53) |
+| SQLite pager, MiB | 86.51 (86.51–86.51) | 86.51 (86.51–86.51) |
+| Node anonymous, MiB | 252.85 (242.31–263.79) | 223.57 (220.55–225.52) |
+| Engine anonymous, MiB | 89.56 (87.84–90.02) | 89.11 (88.96–91.09) |
+| Container anonymous, MiB | 355.04 (346.00–364.54) | 325.31 (322.65–331.86) |
+| Clone peak, MiB | 375.08 (372.16–378.87) | 377.25 (376.95–386.39) |
+| Clone, ms | 6,604 (6,567–6,605) | 6,637 (6,572–6,650) |
+| Clone CPU, ms | 2,426 (2,419–2,439) | 2,469 (2,396–2,531) |
+
+The memory readings above are at twelve seconds except the clone peak, which
+covers the clone itself. The [individual runs](node-memory-2026-12-12.json)
+also include 0, 4 and 8 seconds. Node reports its heap and external memory before
+each metrics scrape. ArrayBuffers are included in external memory. The pager
+and V8 use memory inside the same process, and the engine is a separate process
+in the same container. These readings overlap. Each scrape allocates memory,
+and the CPU cost of collection between push and clone falls outside both timers.
+
+Use the [container setup](#reproduce-the-comparison) with `12dee74` as the
+baseline and the [runner](../scripts/perf/push-clone.py) from this change.
+
+```sh
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" engine collect collect engine engine collect
+```
+
+## Embedded engine memory on eight CPUs (2026-12-12)
+
+[Follow-up measurements](clone-memory.md) on `fd50ad3` checked the
+setting in the running engine. Across twelve pairs per host the median
+peak saving was 120.9 MiB with the eight-CPU opt-in and 38.4 MiB with
+the four-CPU automatic setting. The eight-CPU server spent 125.5 ms more
+CPU per batch. These runs used a warm-up clone. The earlier trials below
+started the ten clients without a warm-up.
+
+With two arenas and faster page release, median container anonymous
+memory fell from 251.5 to 182.7 MiB before the clones and the sampled
+peak fell from 343.4 to 273.0 MiB. Most of the saving was already there
+before the first clone. Subtracting each batch's starting memory from
+its peak gives a median increase of 91.3 MiB by default, 89.2 MiB with
+two arenas and 81.3 MiB with four.
+
+Both settings lowered the sampled peak in every round. The two-arena
+batch ran faster than default in three rounds and slower in three.
+We did not measure allocator lock waits. On Linux hosts above four
+CPUs the two-arena setting is available with `GROVE_LOW_MEMORY=engine`.
+The default stays unchanged.
+
+We gave the server eight of the twelve Linux CPUs on the same M4 Pro
+used for the [12-CPU runs](#embedded-engine-memory-on-12-cpus-2026-12-12).
+We used all six orders of the three settings. Each batch started a fresh
+container, pushed express, checked the tip and waited twelve seconds.
+Ten Git clients on the Mac then cloned at once, without a warm-up clone.
+The two- and four-arena settings both used 500 ms dirty decay and zero
+muzzy decay. The default column used jemalloc defaults. All three kept
+the 32 MiB block cache.
+
+| Median (range) across six batches | Default | Two arenas | Four arenas |
+| --- | ---: | ---: | ---: |
+| Before clones, MiB | 251.5 (246.6–279.2) | 182.7 (177.7–198.3) | 195.2 (188.8–206.8) |
+| Engine before, MiB | 123.9 (116.3–142.8) | 55 (53.3–56.6) | 64.1 (58.6–78) |
+| Clone peak, MiB | 343.4 (340.5–371.5) | 273 (270–279.1) | 279.4 (269.5–283.7) |
+| After clones, MiB | 288.1 (271.3–334.4) | 206.2 (195.1–229.9) | 221.2 (210.7–268.5) |
+| Batch wall, ms | 3,480.5 (1,703–6,382) | 3,489.5 (1,607–6,746) | 3,093 (1,843–4,626) |
+| Container CPU, ms | 2,694.5 (1,744–4,912) | 2,084.5 (1,635–6,489) | 2,312 (1,668–4,427) |
+| Client p50, ms | 3,386 (1,621–6,190) | 3,300 (1,521–6,598.5) | 2,867.2 (1,782–4,597.5) |
+| Client p95, ms | 3,476 (1,694–6,293) | 3,475.5 (1,602–6,721) | 3,077 (1,834–4,616) |
+| Longest sampling gap, ms | 44.5 (31–107) | 57 (37–105) | 40.5 (31–77) |
+
+The client p50 is the median of ten times within each batch. The
+nearest-rank p95 of ten is the slowest client. The table summarizes
+these per-batch numbers. The [12-CPU table](#ten-express-clones-at-once)
+pools clients instead. The clone peak covers the interval between probes,
+including the starting sample. A Node timer sampled cgroup anonymous
+memory every 25 ms when the event loop could run. The gaps show how
+long a spike could go unnoticed. All 180 clones matched the pushed tip
+and passed `git fsck --full --strict` outside the timers.
+
+To repeat, use the [Docker Desktop setup](#repeat-on-docker-desktop)
+with just express. The [recorded runner and rows](allocator-8cpu-2026-12-12.json)
+apply the allocator settings directly to `12dee74`. In a separate
+eight-CPU run we mounted the new startup module, set only
+`GROVE_LOW_MEMORY=engine` for allocator tuning and checked the exact
+`_RJEM_MALLOC_CONF` value after startup. The push, clone, tip check
+and strict fsck passed.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+data = json.loads(Path("docs/allocator-8cpu-2026-12-12.json").read_bytes())
+rows = data["rows"]
+lines = "".join(json.dumps(row) + "\n" for row in rows)
+assert hashlib.sha256(lines.encode()).hexdigest() == data["rowsSha256"]
+script = Path(os.environ["W"], "eight.py")
+script.write_text(data["script"])
+assert {row["runner"] for row in rows} == {hashlib.sha256(script.read_bytes()).hexdigest()}
+subprocess.run([sys.executable, script, "8", *[row["mode"] for row in rows]], check=True)
+PYTHON
+```
+
+## Embedded engine memory on 12 CPUs (2026-12-12)
+
+On a second host the container held 241.6 MiB less anonymous memory
+twelve seconds after a workerd push with two jemalloc arenas and faster
+page release. The engine accounted for most of the difference. Container
+memory fell in all three pairs on workerd and all three on express.
+These are snapshots after the push. We did not measure the push peak here.
+
+### One push and one clone
+
+We used Grove at `12dee74` on Docker Desktop with 12 Linux arm64 CPUs.
+The Git client ran on the same M4 Pro. Both configurations kept the
+32 MiB block cache. At 12 CPUs this version of Grove leaves jemalloc
+at its defaults. The other configuration uses the
+[four-CPU settings](#embedded-engine-memory-after-a-push-2026-12-12).
+We reversed the order between pairs. Values are medians and ranges.
+
+| Three pairs per repository | Default | Two arenas and faster release |
+| --- | ---: | ---: |
+| express, container MiB | 279.3 (260.2–289) | 178.8 (177–182.5) |
+| express, engine MiB | 149.8 (130.4–161.6) | 52.9 (52.7–58.4) |
+| express, Node MiB | 112.7 (110–115.3) | 109.6 (109.2–110.2) |
+| express, push ms | 866 (822–906) | 920 (844–1,194) |
+| express, clone ms | 367 (358–380) | 375 (351–448) |
+| workerd, container MiB | 534.7 (488.8–543.9) | 293.1 (292.4–293.5) |
+| workerd, engine MiB | 329.7 (278.6–340) | 86.3 (81.1–86.5) |
+| workerd, Node MiB | 190.4 (186.1–193.9) | 193 (191.7–197.2) |
+| workerd, push ms | 26,194 (25,903–30,449) | 25,545 (25,375–25,786) |
+| workerd, clone ms | 3,164 (2,784–4,571) | 3,013 (2,941–4,001) |
+
+### Ten express clones at once
+
+In a separate run we tried each possible order of three settings once.
+Every round used a fresh container per setting. We measured anonymous
+memory twelve seconds after the pushed tip check, then again after the
+ten clones. The CPU interval includes the cost of reading the cgroup
+counter. Batch times include starting the Git processes.
+
+| Six batches per setting | Default | Faster release only | Two arenas and faster release |
+| --- | ---: | ---: | ---: |
+| Container before, MiB | 297 (274.3–311.4) | 278.8 (260.8–299.5) | 182.1 (177.7–218.4) |
+| Engine before, MiB | 167.4 (152.7–173.3) | 154.6 (135.4–164.9) | 55.8 (52.8–64.4) |
+| Container after, MiB | 321.7 (286.9–350.5) | 302.5 (286.4–337.5) | 205.7 (195.6–231.9) |
+| Batch wall, ms | 3,789.5 (2,691–4,821) | 3,247 (1,909–11,407) | 3,602 (1,631–8,278) |
+| Container CPU, ms | 3,037.5 (2,039–3,556) | 2,648 (1,715–7,187) | 2,842 (1,618–5,984) |
+| Client p50 / p95, ms | 3,471.5 / 4,782 | 3,158.5 / 11,367 | 3,370.0 / 7,865 |
+
+The client times pool 60 clones per setting. The p95 is the 57th sorted
+time. Ten clients share each batch, so there are only six independent
+starts per setting. Two arenas lowered container memory before and after
+the batch in every round. The batch ran faster three times and slower
+three times. In round four both allocator overrides had a slow batch.
+That one round supplied the upper tail of both groups. We did not record
+allocator lock waits, and the shared host had variable load. These
+measurements support a memory saving but leave contention unresolved.
+Keep the four-CPU cutoff while testing more arena counts.
+
+### Repeat on Docker Desktop
+
+The [data](allocator-12cpu-2026-12-12.json) include the original scripts,
+run orders, image IDs and SHA-256 digests. Use a disposable directory
+`W` with `express.git` and `workerd.git` pointing to the repositories
+at the [recorded tips](#reproduce-the-comparison). Export `W` as an
+absolute path. Build a copy of `12dee74` in `$W/mac` with the release
+addon and frozen install from that section, using Docker in place of
+Podman. Make `node:22-bookworm-slim` available locally and leave loopback
+port 39782 free. The scripts mount the checkout read-only and write a
+temporary copy of the startup module to `$W/host2-start.ts`.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+data = json.loads(Path("docs/allocator-12cpu-2026-12-12.json").read_bytes())
+for name in ("express", "workerd", "ten"):
+    group = data[name]
+    rows = group["rows"]
+    lines = "".join(json.dumps(row) + "\n" for row in rows)
+    assert hashlib.sha256(lines.encode()).hexdigest() == group["rowsSha256"]
+    script = Path(os.environ["W"], name + ".py")
+    script.write_text(group["script"])
+    assert {row["runner"] for row in rows} == {hashlib.sha256(script.read_bytes()).hexdigest()}
+    subprocess.run([sys.executable, script, *[row["mode"] for row in rows]], check=True)
+PYTHON
+```
+
+All 192 clones matched the pushed tip and passed `git fsck --full --strict`
+outside the timers. The three experiments used the same release addon
+as the four-CPU baseline. They ran on a different host with a different
+client and Node version. Compare settings within each experiment only.
+
+## Embedded engine memory after a push (2026-12-12)
+
+Grove's median container peak during a workerd push fell by 99.45 MiB (18.7%).
+Twelve seconds after the push, the embedded engine held 45.32 MiB less anonymous
+memory (33.9%). The container held 43.26 MiB less (10.6%). The median push took
+142 ms longer (1.2%) and the first clone took 39 ms longer (0.6%). All five pairs
+had lower peak memory. Four of the five took longer to push.
+
+Both builds kept the 32 MiB block cache and the default SQLite pager. The only change
+between them was Grove's embedded-engine startup. On Linux with at most four CPUs
+available to Node, Grove sets `_RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2`
+for RivetKit 3.1.1's engine when the host has left it unset. An explicit configuration
+takes precedence. See the [startup rules](design.md) for the scope of the setting.
+
+### Where memory fell
+
+Five pairs on workerd. Each cell gives the median and the range. Time zero is just
+after checking the pushed ref with `git ls-remote`. The client waits twelve seconds before
+cloning. Server CPU includes Node and the engine.
+
+| Workerd | Original startup | Two arenas and faster release |
+| --- | ---: | ---: |
+| Push peak, MiB | 533.05 (506.62–545.67) | 433.60 (427.26–439.27) |
+| Engine anonymous at 0 s, MiB | 229.67 (215.98–247.65) | 131.88 (131.01–135.50) |
+| Engine anonymous at 12 s, MiB | 133.62 (125.04–138.04) | 88.30 (87.68–89.18) |
+| Engine allocator resident at 12 s, MiB | 144.13 (131.17–148.25) | 90.73 (89.71–92.23) |
+| Engine block cache at 12 s, MiB | 31.99 (31.99–31.99) | 31.99 (31.99–31.99) |
+| Node anonymous at 12 s, MiB | 267.30 (261.73–267.89) | 265.02 (194.54–268.66) |
+| Container anonymous at 12 s, MiB | 408.81 (408.14–418.57) | 365.55 (295.14–369.80) |
+| Clone peak, MiB | 420.72 (418.75–435.09) | 377.34 (340.78–382.75) |
+| Push, ms | 11,790 (11,735–11,837) | 11,932 (11,829–12,490) |
+| Push CPU, ms | 16,897 (16,779–17,245) | 17,092 (16,940–17,915) |
+| Clone, ms | 6,593 (6,564–6,760) | 6,632 (6,545–6,742) |
+| Clone CPU, ms | 2,436 (2,409–2,750) | 2,534 (2,461–3,095) |
+
+The engine and Node columns in the [raw trials](engine-memory-2026-12-12.json) use
+Linux `RssAnon`. Container peaks and snapshots use the cgroup's anonymous memory.
+The engine reports jemalloc's resident estimate as `rivet_process_allocator_bytes`
+with `kind="committed"`. Its block cache is part of that footprint. The gauges overlap,
+use different accounting and are sampled in sequence. Never add them together.
+The temporary probe reads the same metrics from each build at 0, 4, 8 and 12 seconds.
+
+At twelve seconds the pager read 86.51 MiB and the block cache 31.99 MiB in every
+run. Two of the tuned runs also saw the Node heap fall to 38.73 MiB, compared with
+about 76 MiB in the other three. This makes the lowest container readings a poor
+estimate of the effect of the allocator on its own. Both runs remain in the table.
+
+### Cost under concurrency
+
+Three pairs on express, without the probe or the twelve-second pause. Each run cloned
+once, waited one second and started ten clients together.
+
+| Express | Original startup | Two arenas and faster release |
+| --- | ---: | ---: |
+| Push peak, MiB | 272.05 (259.20–286.00) | 235.37 (234.55–243.90) |
+| Clone peak, MiB | 280.57 (260.98–291.48) | 237.79 (233.66–244.33) |
+| Push, ms | 2,129 (2,071–2,287) | 2,109 (2,092–2,158) |
+| Push CPU, ms | 3,256 (3,232–3,449) | 3,147 (3,141–3,204) |
+| Clone, ms | 687 (686–693) | 680 (667–695) |
+| Clone CPU, ms | 380 (376–403) | 330 (307–346) |
+| Ten concurrent clones, peak MiB | 312.50 (303.17–328.16) | 278.25 (276.26–285.36) |
+| Ten concurrent clones, ms | 3,389 (3,341–3,411) | 3,463 (3,441–3,472) |
+| Ten concurrent clones, CPU ms | 2,305 (2,208–2,383) | 2,432 (2,374–2,493) |
+
+All three batches peaked lower and took longer. The median peak fell 34.25 MiB
+(11.0%), and median wall time increased by 74 ms (2.2%). The host ran both clients
+and server on four CPUs. These runs give no measure of contention on larger machines
+or the tail latency of a long-running service.
+
+### Repeat the allocator comparison
+
+Use the [same baseline, source tips and release build](#reproduce-the-comparison).
+The `sql` mode mounts the store over `06df19f`. The `engine` mode also mounts
+`packages/rivet/src/start.ts` from this checkout. Both commands use the same
+[runner](../scripts/perf/push-clone.py). The JSON records hashes for both startup
+files before instrumentation, the runner, the store changes and the release addon.
+Each run used a fresh container. Each pair reversed the order of the previous pair.
+All 76 clones matched the pushed tip and passed `git fsck --full --strict` outside
+the timed section.
+
+```sh
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" sql engine engine sql sql engine engine sql sql engine
+python3 scripts/perf/push-clone.py express "$EXPRESS_REPO" "$BASELINE" engine sql sql engine engine sql
+```
+
+## Paired Git runs and memory after a push (2026-12-12)
+
+On the same arm64 host, Grove took 1.40 times as long as Git to push workerd.
+The first clone took 6.60 s against 7.26 s. Both servers ran in their own
+fresh 3 GiB container, one at a time. Each pair reversed the order of the previous pair.
+
+### Current store against plain Git
+
+Medians of five runs per server. The time ranges give the fastest and slowest runs.
+Memory is the server container's anonymous memory in MiB,
+including the embedded engine for Grove and lighttpd and its Git children for Git. File-backed
+pages, including memory-mapped packs, are outside this metric. The client shares the machine
+but runs outside the server container.
+
+| Operation | Grove, ms | Git, ms | Grove peak MiB | Git peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| workerd push | 11,837 (11,561–12,025) | 8,484 (8,426–8,571) | 509.09 | 59.56 |
+| workerd first clone | 6,599 (6,581–6,687) | 7,263 (7,178–7,358) | 535.52 | 79.35 |
+| express push | 2,134 (2,069–2,187) | 967 (946–982) | 283.71 | 9.53 |
+| express first clone | 691 (675–692) | 769 (764–781) | 295.96 | 11.54 |
+| express ten clones | 3,406 (3,390–3,443) | 3,274 (3,247–3,279) | 323.43 | 109.30 |
+
+The ten clones started one second after the first clone. The server already held
+276.30 MiB for Grove and 0.72 MiB for Git. Taking the peak minus the starting
+value in each trial gave median increases of 47.16 and 108.57 MiB. This separates
+the warm footprint from the increase during the batch. It cannot attribute bytes to a
+single clone. These trials sample four times as often as the [full benchmark](benchmarks.md)
+and go straight from a first clone to ten concurrent clones. The full benchmark also
+makes small pushes before that batch. Compare servers within each experiment.
+
+### What stayed resident
+
+In separate trials, the first clone starts 12 seconds after `ls-remote` verifies the pushed tip.
+The profiler asks the running registry for the SQLite pager
+gauge and Node for heap and external memory at 0, 4, 8 and 12 seconds. It reads Linux
+`RssAnon` for the Node and engine processes and `memory.stat` for the container. The pager
+is part of the server footprint. The gauges overlap and must not be added together.
+Collecting metrics allocates memory too, so both sides use the same probe.
+
+**Release after five seconds.** In three pairs the median pager reading at eight seconds fell
+from 86.51 MiB to zero. At twelve seconds the Node process still held 263.09 MiB against
+265.21 MiB, and the container held 412.72 MiB against 405.69 MiB. The next clone used
+3,279 ms of container CPU against 2,639 ms. Grove keeps RivetKit's original idle timeout.
+
+**Limit the process pager.** At twelve seconds, the 48 MiB budget saved 38.51 MiB in the
+pager and 20.35 MiB in Node's anonymous memory. The engine used more memory, leaving
+only a 2.44 MiB difference in the container medians. Container readings overlapped
+(403.83–405.62 MiB by default, 373.45–404.42 MiB with the cap). The next clone used
+28% more server CPU and peaked nearly 79 MiB higher. Keep the default for this workload.
+To test the smaller budget with `scripts/dev.sh`, set `GROVE_LOW_MEMORY=pager`.
+
+| Workerd, median of three per setting | Default pager | 48 MiB budget |
+| --- | ---: | ---: |
+| Push, ms | 11,792 | 11,848 |
+| Peak during push, MiB | 505.79 | 505.15 |
+| Pager at 12 s, MiB | 86.51 | 48.00 |
+| Node anonymous at 12 s, MiB | 264.21 | 243.86 |
+| Engine anonymous at 12 s, MiB | 126.72 | 143.19 |
+| Container anonymous at 12 s, MiB | 404.24 | 401.80 |
+| Clone after 12 s, ms | 6,638 | 6,680 |
+| Clone server CPU, ms | 2,568 | 3,276 |
+| Peak during clone, MiB | 420.25 | 499.11 |
+
+### Reproduce the comparison
+
+[Trial data](git-and-pager-2026-12-12.json) and [runner](../scripts/perf/push-clone.py).
+Linux arm64, four CPUs, 7,720 MiB RAM. Client Git 2.53.0, Git server 2.39.5, Node 22.23.5
+and RivetKit 3.1.1. The source tips are express master at `43fca52d` and workerd main at
+`ca34b08b`. Grove starts from `06df19f` with this checkout's `packages/store/src` mounted
+read-only. The runner records image IDs, source tips and its own SHA-256 digest on every
+row. The five-second release trial used an earlier runner before the pager mode was added.
+The [engine experiment](#embedded-engine-memory-after-a-push-2026-12-12) later extended the
+runner to sample two more gauges. Its SHA-256 differs from the one recorded here.
+We repeated all five workerd pairs after finishing the runner and excluded the development
+runs. To verify a group's digest, join its original JSON rows without array indentation or
+trailing commas, ending each row with a newline.
+
+Build the baseline addon in release mode. The test
+raises the three workerd limits as in the full benchmark. The harness checks the remote
+tip and every clone's HEAD and runs `git fsck --full --strict` outside the timers. Peaks
+include the endpoints and 25 ms samples. Short spikes can fall between samples.
+
+Use Linux with Podman, Python 3.9 or later, a readable cgroup v2 hierarchy and port 39781 free.
+Run from this checkout, with `WORKERD_REPO` and `EXPRESS_REPO` pointing to local Git
+repositories. To reuse locally available images by ID, pass `--node-image` and
+`--git-image` with the values in the data. Building the same tags later can give
+different binaries.
+
+```sh
+BASELINE=$(mktemp -d)
+git archive 06df19f | tar -C "$BASELINE" -xf -
+podman run --rm -e RUSTUP_TOOLCHAIN=1.99.1 -v "$BASELINE:/w" -w /w \
+  docker.io/library/rust:1.99.1-slim-bookworm scripts/build-addon.sh --release
+podman run --rm -v "$BASELINE:/w" -w /w docker.io/library/node:22-bookworm-slim \
+  sh -c 'corepack enable && pnpm install --frozen-lockfile'
+podman build -t localhost/grove-perf-git -f scripts/perf/git.Containerfile scripts/perf
+python3 scripts/perf/push-clone.py express "$EXPRESS_REPO" "$BASELINE" sql git git sql sql git git sql sql git
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" git sql sql git git sql sql git git sql
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" release sql sql release release sql
+python3 scripts/perf/push-clone.py --profile workerd "$WORKERD_REPO" "$BASELINE" pager sql sql pager pager sql
+```
+
+## Direct Node startup and publishing a checked pack (2026-12-12)
+
+This earlier experiment used a version of `publishPacks` that consumed the index as it
+counted checked ids. The current version preserves the index so that a rollback and retry
+can reuse it. The numbers here describe the earlier build.
+
+Ten concurrent express clones added about 44 MiB to an already warm server. Starting Node directly
+saved 43 MiB at peak, almost all of it before the clones started. On workerd, skipping redundant
+quarantine SQL saved 0.63 s per push. These are separate comparisons. The [full benchmark](benchmarks.md)
+used a different checkout and sampling interval.
+
+### Starting the server
+
+Medians in MiB across three fresh containers per command, with the original store in both.
+After pushing express, clone once, wait a second, then start ten clones together.
+
+| Container anonymous memory | npx tsx | Direct Node |
+| --- | ---: | ---: |
+| Idle before creating the repository | 171.23 | 111.48 |
+| Immediately before ten clones | 317.22 | 278.73 |
+| Peak during ten clones | 363.07 | 319.84 |
+| Increase during ten clones | 43.21 | 44.74 |
+
+The last row takes each run's peak minus its own starting value before taking the median.
+The ranges overlap (40.60–52.59 and 41.11–49.03 MiB). This gives little reason to change
+the per-clone buffers. The ten clones took 3.54 and 3.46 s respectively. Both commands
+use the same young heap limit. Direct Node loads tsx in the server process, so npm and the
+tsx CLI do not have to stay resident.
+
+### Publishing the workerd push
+
+Medians across five fresh containers per version, with direct Node in both.
+
+| Measure | Original SQL | Skip redundant SQL |
+| --- | ---: | ---: |
+| Push, wall ms | 13,422 | 12,794 |
+| Store the pack, log ms | 10,771 | 10,777 |
+| Check and move refs, log ms | 1,455 | 807 |
+| Push, container CPU ms | 19,437 | 18,461 |
+| Push, peak container anonymous MiB | 546.32 | 515.48 |
+
+The ref transaction took 1,374–1,470 ms before and 783–822 ms after. Peak memory ranges
+overlapped (534.87–556.28 and 508.99–537.42 MiB). For a large check,
+one existence query can replace a delete per 400 ids when the quarantine table is empty.
+If the successful moves checked every distinct id in the new pack, there is also no need
+to serialize the checked list and scan the pack for leftovers. The [Git tests](../packages/store/test/batches.test.ts)
+check the SQL for 4,002 objects and exercise a partially published pack with two refs at the same tip.
+
+### Keeping the check in Rust, experiment only
+
+In a separate build the pack stream owned the check until the last batch. It offered commit,
+tree and tag bodies directly to the Rust check and passed only object metadata to JavaScript.
+Both builds used direct startup and the new SQL. In three pairs the median workerd push went
+from 12,823 to 12,468 ms and the median peak from 524.70 to 518.27 MiB. The individual pushes
+saved 536, 24 and 269 ms. The memory ranges overlapped.
+
+The replay covers the two changes above. It excludes this fixture-only prototype, which used
+a fixed 64 MiB check budget and omitted the fallback when the check runs out of space while
+accepting offers. The saving is small enough to keep the current binding until that fallback
+and the transfer of ownership can be tested together.
+
+### Method and rerun
+
+[Individual runs and source hashes](push-clone-2026-12-12.json). Linux arm64, four CPUs, Git 2.53.0,
+Podman with a 3 GiB limit, Node 22.23.5 and RivetKit 3.1.1. Each pair reverses the order of the
+previous pair. The server runs in its own container with a fresh embedded engine. The client runs
+on the same machine outside the container. Sample cgroup v2 anonymous memory every 25 ms and at
+the endpoints. A short peak can fall between samples. Time the push and clones separately.
+Check the remote ref and each clone's HEAD against the source tip, then run `git fsck --full --strict`
+in every clone outside the timers.
+
+The original runners were temporary scripts. The JSON preserves each row, lists source tips
+once per workload and records the runner hashes where available. The launcher runner was
+revised before it was hashed. The maintained replay below was written later. It records
+the tip on every row and does not include the experimental binding.
+
+Run [the replay](../scripts/perf/push-clone.py) from this tree on Linux with Python 3, Podman,
+port 39781 free and a separate baseline directory. Prepare that directory at `06df19f` with
+`pnpm install --frozen-lockfile` and `scripts/build-addon.sh --release` for the container's platform.
+Set `EXPRESS_REPO` and `WORKERD_REPO` to local copies with master at `43fca52d` and main at
+`ca34b08b` respectively. The `sql` mode mounts the current store source over the baseline, so it tests the revised index.
+The replay also records the push log timings for express, which the first experiment omitted.
+
+```sh
+python3 scripts/perf/push-clone.py express "$EXPRESS_REPO" "$BASELINE" launcher direct direct launcher launcher direct
+python3 scripts/perf/push-clone.py workerd "$WORKERD_REPO" "$BASELINE" direct sql sql direct direct sql sql direct direct sql
+```
 
 ## Workspace actor on Apple M4 Pro (2026-12-11)
 

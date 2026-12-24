@@ -8,7 +8,7 @@ import vm from "node:vm";
 import { gzipSync } from "node:zlib";
 import { Admission, type Limits, Repository, type Sql, worstCase } from "grove-store";
 import { Git, memorySql } from "grove-store/testing";
-import { DELIM, FLUSH, NEGOTIATION_BYTES, pkt } from "grove-store/transport";
+import { BodyBytes, DELIM, FLUSH, NEGOTIATION_BYTES, pkt } from "grove-store/transport";
 import { type GitHttpResult, gitHttp } from "../src/git-http.js";
 import { BodyTimeoutError } from "grove-store/errors";
 import { readBody, rejectGzipRead } from "../src/http-body.js";
@@ -87,11 +87,22 @@ describe("store admission across shared repositories", () => {
   });
 
   for (const tail of ["error", "wire limit", "no deadline"] as const) {
-    it(`keeps the gzip refusal when the compressed tail hits ${tail}`, { timeout: 5000 }, async () => {
-      const maxBytes = 32 << 10;
+    it(`keeps the gzip refusal when the compressed tail hits ${tail}`, { timeout: 5000 }, async (t) => {
+      const maxBytes = (32 << 10) - 1;
       const kept = Buffer.alloc(maxBytes, 0x61);
       const compressed = gzipSync(Buffer.concat([kept, Buffer.from("extra")]));
       const events: string[] = [];
+
+      const full = Promise.withResolvers<void>();
+      const append = BodyBytes.prototype.append;
+      let written = 0;
+
+      t.mock.method(BodyBytes.prototype, "append", function (this: BodyBytes, bytes: Uint8Array) {
+        append.call(this, bytes);
+        written += bytes.length;
+
+        if (written === maxBytes) full.resolve();
+      });
 
       const body = new ReadableStream<Uint8Array>({
         start(ctl) {
@@ -100,7 +111,7 @@ describe("store admission across shared repositories", () => {
         async pull(ctl) {
           if (tail === "no deadline") return new Promise<void>(() => {});
 
-          await pause(100);
+          await full.promise;
           events.push(tail);
 
           if (tail === "error") ctl.error(new Error("client disconnected"));
@@ -117,7 +128,7 @@ describe("store admission across shared repositories", () => {
       } as RequestInit);
 
       const result = await readBody(request, {
-        maxBytes, plainOverflow: "cancel", deadline: tail === "no deadline" ? undefined : { totalMs: 500 },
+        maxBytes, plainOverflow: "cancel", deadline: tail === "no deadline" ? undefined : { totalMs: 4000 },
       });
 
       const expectedEvents = tail === "wire limit" ? [tail, "cancelled"] : tail === "error" ? [tail] : ["cancelled"];

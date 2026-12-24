@@ -149,7 +149,7 @@ describe("napi's own errors, for an argument of the wrong type", () => {
 });
 
 describe("the core's limits for a push", () => {
-  test("are the per-file limit and count as given, what the meter has left, and 256 MiB of bases", () => {
+  test("are the per-file limit and count as given, what the meter has left, and 16 MiB of bases", () => {
     const meter = meterOf({ bytes: 1 << 30 });
 
     meter.charge("bytes", 100);

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/objects.js";
+import { LimitError } from "../src/errors.js";
 import { unreachable } from "../src/select.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
@@ -81,6 +82,27 @@ describe("what a request reads", () => {
 
     assert.deepEqual(await repo.diff(dag, commit), [{ path: "note.txt", status: "added" }]);
     await assert.rejects(repo.diff(plain, commit), /over 262144 pkt-lines, refs, tree entries or commits/);
+  });
+
+  it("a diff whose paths come to over 64 MiB is refused, and one whose paths come to under it is answered", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const name = "n".repeat(249);
+    const empty = await commitOf(sql, await stored(sql, "tree", encodeTree([])));
+    let tree = await stored(sql, "tree", encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: await stored(sql, "blob", Buffer.from("leaf\n")) }]));
+    const tips: string[] = [];
+
+    for (let i = 1; i <= 15; i++) {
+      tree = await stored(sql, "tree", encodeTree(["a", "b"].map((n) => ({ mode: TREE_MODE, name: Buffer.from(n + name), oid: tree }))));
+
+      if (i >= 14) tips.push(await commitOf(sql, tree));
+    }
+
+    const [under = "", over = ""] = tips;
+
+    await repo.updateRefs([empty, under, over].map((to, i) => ({ name: `refs/heads/b${i}`, expect: null, to })));
+    assert.equal((await repo.diff(empty, under)).length, 2 ** 14);
+    await assert.rejects(repo.diff(empty, over), (e) => e instanceof LimitError && e.message === "the paths of this diff come to over 64 MiB together");
   });
 
   it("a fetch's negotiation looks at its first 256 distinct haves: a real commit after them is ignored", async () => {

@@ -5,6 +5,7 @@ import { checkWritesDoNotOverlapChanges } from "../src/commit.js";
 import type { StagedFile } from "../src/staged.js";
 import { ConflictError, InputError, LimitError, MissingObject, NotFoundError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
+import { bytesOf } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import { Git } from "./oracle.js";
@@ -61,6 +62,14 @@ describe("Repository: files", () => {
     assert.equal((await repo.log("main", { offset: 1 }))[0]?.oid, first.commit);
     assert.equal((await repo.readCommit(second.commit))?.author.startsWith("grove <grove@localhost>"), true);
     assert.equal(await repo.readBlob(second.commit), null, "a commit is not a blob");
+  });
+
+  it("keeps the U+FEFF a commit's message and its author's name start with, and every read gives it back", async () => {
+    const repo = await newRepo();
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "\ufeffmarked", author: { name: "\ufeffAda", email: "a@b" } });
+    const read = [await repo.readCommit(commit), ...(await repo.log("main"))];
+
+    assert.deepEqual(read.map((c) => [c?.message, c?.author.split(" ")[0]]), [["\ufeffmarked\n", "\ufeffAda"], ["\ufeffmarked\n", "\ufeffAda"]]);
   });
 
   it("refuses a commit onto a branch that moved, and leaves the branch alone", async () => {
@@ -172,6 +181,31 @@ describe("Repository: bundle and unbundle (a clone)", () => {
 
     await to.unbundle(reused());
     assert.equal(text(await to.read("main", "a")), "hello");
+  });
+
+  it("a bundle one of whose refs is refused moves none of them, whether its pack was stored before its refs or with them, and a whole one lands after it", async () => {
+    const from = await newRepo();
+    const { commit } = await from.commit({ expect: "any", changes: { a: "hello" }, message: "initial" });
+    const parts: Buffer[] = [];
+
+    for await (const part of await from.bundle()) parts.push(part);
+
+    const whole = Buffer.concat(parts);
+    const pack = whole.subarray(whole.indexOf("\n\n") + 2);
+    const partly = Buffer.concat([Buffer.from(`# v2 git bundle\n${commit} refs/heads/good\n${"1".repeat(40)} refs/heads/bad\n\n`), pack]);
+
+    for (const hooks of [{}, { beforeRefUpdate: async () => undefined }]) {
+      const to = new Repository(memorySql(), { limits: unlimited, hooks });
+
+      await to.init({ defaultBranch: "main" });
+      await assert.rejects(to.unbundle(bytesOf(partly)), /^Error: clone: refs\/heads\/bad: /);
+      assert.deepEqual(await to.refs(), new Map());
+      await to.unbundle(bytesOf(whole));
+      assert.deepEqual(await to.refs(), new Map([["refs/heads/main", commit]]));
+      assert.equal(text(await to.read("main", "a")), "hello");
+      await to.gc();
+      assert.equal((await to.metrics()).objects, 3);
+    }
   });
 
   it("a bundle over the clone cap (one push's limit) is refused before anything is stored, and frees its source", async () => {
@@ -298,6 +332,20 @@ describe("Repository: clear", () => {
 });
 
 describe("Repository: refs", () => {
+  it("a repeated move object reports the creation and the stale retry in input order", async () => {
+    const repo = await newRepo();
+    const { commit } = await repo.commit({ expect: "any", changes: { f: "1" }, message: "one" });
+    const name = "refs/heads/try";
+    const move = { name, expect: null, to: commit };
+    const change = { name, from: null, to: commit };
+
+    assert.deepEqual(await repo.updateRefs([move, move]), {
+      results: [{ name, ok: true, change }, { name, ok: false, reason: "stale info (ref moved)" }],
+      moved: [change],
+    });
+    assert.equal(await repo.resolve("try"), commit);
+  });
+
   it("creates, moves and deletes branches by compare-and-set, all or each", async () => {
     const repo = await newRepo();
     const { commit: a } = await repo.commit({ expect: "any", changes: { f: "1" }, message: "1" });

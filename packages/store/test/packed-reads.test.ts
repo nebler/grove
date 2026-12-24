@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
-import { CHAIN_ROW_BYTES } from "../src/limits.js";
+import { CACHED_OBJECT_BYTES, CHAIN_ROW_BYTES } from "../src/limits.js";
 import { hashObject } from "../src/format/addon.js";
 import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
@@ -39,7 +39,58 @@ function chainOfAppends(deltas: number) {
   return { packed: pack(entries), oid, data, commit: hashObject("commit", commit) };
 }
 
+function replacingDelta(base: Buffer, data: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([...varint(base.length), ...varint(data.length), data.length]), data]);
+}
+
+function commitOf(files: [string, Buffer][], parent?: string) {
+  const tree = Buffer.concat(files.flatMap(([name, data]) => [Buffer.from(`100644 ${name}\0`), Buffer.from(hashObject("blob", data), "hex")]));
+  const parents = parent === undefined ? "" : `parent ${parent}\n`;
+  const commit = Buffer.from(`tree ${hashObject("tree", tree)}\n${parents}author t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nc\n`);
+
+  return { id: hashObject("commit", commit), entries: [[entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, commit.length), deflateSync(commit)]] };
+}
+
+const lengthOf = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
+
+const onEntryBefore = (before: Buffer[], base: Buffer, data: Buffer) => {
+  const delta = replacingDelta(base, data);
+
+  return [entryHead(6, delta.length), ofsBytes(lengthOf(before)), deflateSync(delta)];
+};
+
+const onObject = (base: Buffer, data: Buffer) => {
+  const delta = replacingDelta(base, data);
+
+  return [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)];
+};
+
 describe("reads of packed objects", () => {
+  it("two packs' deltas on one base read whole when a delta between it and the first is in the cache and the base is too large to be", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const [base, cached, middle, first, other, second] = [Buffer.alloc(CACHED_OBJECT_BYTES + 1, "a"), Buffer.from("cached"), Buffer.from("middle"), Buffer.from("first"), Buffer.from("other"), Buffer.from("second")];
+    const baseEntry = blobEntry(base);
+    const cachedEntry = onEntryBefore(baseEntry, base, cached);
+    const middleEntry = onEntryBefore(cachedEntry, cached, middle);
+    const one = commitOf([["a", base], ["b", cached], ["c", middle], ["d", first]]);
+    const otherEntry = onObject(base, other);
+    const two = commitOf([["a", base], ["e", other], ["f", second]], one.id);
+
+    await repo.receive(pack([baseEntry, cachedEntry, middleEntry, onEntryBefore(middleEntry, middle, first), ...one.entries]), [{ name: "refs/heads/main", expect: null, to: one.id }]);
+    await repo.receive(pack([otherEntry, onEntryBefore(otherEntry, other, second), ...two.entries]), [{ name: "refs/heads/main", expect: one.id, to: two.id }]);
+
+    const db = new Db(gateOf(sql), meterOf(), new PackCache());
+
+    assert.deepEqual((await db.object(hashObject("blob", cached)))?.data, cached);
+
+    const read: string[] = [];
+
+    for await (const { data } of db.bodies(await db.lookUp([hashObject("blob", first), hashObject("blob", second)]))) read.push(data.toString());
+
+    assert.deepEqual(read.sort(), ["first", "second"]);
+  });
+
   it("a read that cannot admit a delta chain's index rows refuses before it holds them: none for no allowance, at most what 64 KiB pays for", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
@@ -360,6 +411,115 @@ describe("reads of packed objects", () => {
     assert.ok(largest < 1 << 20, `a row of ${largest} characters was selected`);
   });
 
+  it("a file of 6 MiB edited by one push after another reads as git has it after 11 pushes, before and after gc", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const lines = Array.from({ length: (6 << 20) / 64 }, () => randomBytes(47).toString("base64").slice(0, 63));
+    let had: string | null = null;
+
+    try {
+      for (let push = 0; push < 11; push++) {
+        lines[push * 97] = `edited by push ${push}`;
+        git.write("f", lines.join("\n"));
+
+        const tip = git.commit(`push ${push}`);
+
+        await repo.receive(git.pack(had === null ? [tip] : [tip, `^${had}`], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: had, to: tip }]);
+        had = tip;
+      }
+
+      assert.equal(hashObject("blob", (await repo.read("main", "f")) ?? Buffer.alloc(0)), git.run("rev-parse", "main:f"));
+      assert.deepEqual(await sql.execute("SELECT count(*) AS n FROM located WHERE type = 'blob' AND base IS NOT NULL").then((rows) => rows.map((r) => r.n)), [10]);
+      await repo.gc();
+      assert.equal(hashObject("blob", (await repo.read("main", "f")) ?? Buffer.alloc(0)), git.run("rev-parse", "main:f"));
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("the largest file a push may carry, 32 MiB that do not compress, reads as git has it, and so does the version a second push makes of it", async () => {
+    const git = new Git();
+    const repo = await newRepo();
+    const largest = randomBytes(32 << 20);
+    let had: string | null = null;
+
+    try {
+      for (const edit of ["first", "second"]) {
+        largest.write(edit, 1 << 20);
+        git.write("f", largest);
+
+        const tip = git.commit(edit);
+
+        assert.deepEqual((await repo.receive(git.pack(had === null ? [tip] : [tip, `^${had}`], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: had, to: tip }])).results.map((r) => r.ok), [true]);
+        had = tip;
+        assert.equal(hashObject("blob", (await repo.read("main", "f")) ?? Buffer.alloc(0)), git.run("rev-parse", "main:f"), edit);
+      }
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a read is charged what it returns, whether its delta chain is cold or its versions are in the object cache", async () => {
+    const git = new Git();
+    const sql = memorySql();
+
+    try {
+      editedVersions(git, "f.txt", 12);
+      await push(git, await newRepo(sql), ["main"]);
+
+      const oid = git.run("rev-parse", "main~11:f.txt");
+      const cache = new PackCache();
+      const charged: number[] = [];
+
+      for (let read = 0; read < 2; read++) {
+        const meter = meterOf({ bytes: 1 << 20 });
+
+        assert.deepEqual((await new Db(gateOf(sql), meter, cache).object(oid))?.data, git.bytes(Buffer.alloc(0), "cat-file", "blob", oid));
+        charged.push((1 << 20) - meter.left("bytes"));
+      }
+
+      const size = Number(git.run("cat-file", "-s", oid));
+
+      assert.equal(charged[1], size);
+      assert.ok((charged[0] ?? 0) - size <= 12 * CHAIN_ROW_BYTES, `${charged[0]} charged cold for ${size} bytes`);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a delta chain whose versions pass the work a read may do is refused from its index rows, with no byte of a pack read", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { packed, oid, data, commit } = chainOfAppends(1000);
+    let chunks = 0;
+
+    await repo.receive(packed, [{ name: "refs/heads/main", expect: null, to: commit }]);
+
+    const watched = spied(sql, (q) => (chunks += Number(q.includes("FROM pack_chunks") || q.includes("JOIN pack_chunks"))));
+
+    await assert.rejects(dbOf(watched, meterOf({ rebuilt: 400_000 })).object(oid), LimitError);
+    assert.equal(chunks, 0);
+    assert.deepEqual((await dbOf(watched, meterOf({ rebuilt: 600_000 })).object(oid))?.data, data);
+  });
+
+  it("a delta whose instructions inflate past the work a read may do is refused before they are inflated", async () => {
+    const instructions = Buffer.concat([Buffer.from([...varint(1), ...varint(1 << 20)]), ...Array.from({ length: Math.ceil((1 << 20) / 127) }, (_, i) => Buffer.concat([Buffer.from([Math.min(127, (1 << 20) - i * 127)]), Buffer.alloc(Math.min(127, (1 << 20) - i * 127), 98)]))]);
+    const base = blobEntry(Buffer.from("a"));
+    const made = Buffer.alloc(1 << 20, 98);
+    const oid = hashObject("blob", made);
+    const tree = Buffer.concat([Buffer.from("100644 f\0"), Buffer.from(oid, "hex")]);
+    const commit = Buffer.from(`tree ${hashObject("tree", tree)}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nm\n`);
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    const packed = pack([base, [entryHead(6, instructions.length), ofsBytes(base.reduce((n, b) => n + b.length, 0)), deflateSync(instructions)], [entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, commit.length), deflateSync(commit)]]);
+
+    assert.deepEqual((await repo.receive(packed, [{ name: "refs/heads/main", expect: null, to: hashObject("commit", commit) }])).results.map((r) => r.ok), [true]);
+    await assert.rejects(dbOf(sql, meterOf({ rebuilt: (3 << 20) / 2 })).object(oid), LimitError);
+    assert.deepEqual((await dbOf(sql, meterOf({ rebuilt: 3 << 20 })).object(oid))?.data, made);
+  });
+
   it("a read of the oldest of 41 versions, 16 deltas down git's chain, asks for the chain's index rows in one query, where one a level made 16", async () => {
     const git = new Git();
     const sql = memorySql();
@@ -520,6 +680,7 @@ describe("reads of packed objects", () => {
     await sql.execute("INSERT INTO packs (state, bytes) VALUES ('live', 0)");
     await sql.execute(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
       INSERT INTO located (pack, at, oid, type, size, len) SELECT 1, 12 + 10 * i, unhex(printf('%040x', i)), 'blob', 1, 10 FROM n`);
+    await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
     const gc = await collectGarbage(gateOf(sql), silent);
 

@@ -1,0 +1,483 @@
+{
+  "baseline": "12dee74851a07dad783b6bd145a372e8be607a3d",
+  "host": {
+    "os": "Linux",
+    "arch": "arm64",
+    "cpus": 4,
+    "containerMiB": 3072,
+    "git": "2.53.0",
+    "node": "22.23.5",
+    "rivetkit": "3.1.1",
+    "sampleMs": 25
+  },
+  "fields": {
+    "idle": "container anonymous MiB before creating the repository",
+    "operation": "push, warm (first clone) and ten (ten concurrent clones) each give wall ms, container CPU ms, initial anonymous MiB and peak anonymous MiB",
+    "stored": "push stored ms",
+    "checked": "push checked ms",
+    "ingest": "push stored counters. objects, transactions counting located batches, rereads, and peak delta base bytes (bases)."
+  },
+  "srcAddonSha256": "567e0383654aba830f8836ae07046f517d2915228abf247fa325c6d561cbcf66",
+  "description": "Workerd on the tuned engine. src, stock and original are the baseline. fresh is the release build with incremental hashing of every incoming whole object and scratch space initialized only when needed. skip and candidate are the scratch-only prototype. Each end-to-end row includes a tip check and git fsck --full --strict outside the timers. Each rowsSha256 covers the original JSON lines of the adjacent array, including final newlines. Isolated rows are compact JSON.",
+  "freshAddonSha256": "7076ab03240a23b15fd40d981f916d78570a6f4e2903d2100244e6b89df9f47a",
+  "freshInflaterSha256": "fd99562233287b291aca3cc7a0951ed8ecc2f6ab9d463510e9fc0610301cc70b",
+  "freshStreamSha256": "fb071f65c55000876a71f4c467706c9828f9a9012a33cbc39873f2766cec86c2",
+  "isolated": {
+    "description": "One process per sample. First 18 Node addon rows, then 18 Rust core rows, each in the order listed. Wall and process CPU in ms. CPU recorded only for Node. Both drivers read the same Git-generated pack from memory, answering rereads from that pack.",
+    "packSha256": "31d87d6c9fa959292c203f244c41316d8f0f098fa8dfc1f4536a4884287b6a5d",
+    "rust": "1.99.1",
+    "sources": {
+      "direct.rs": {
+        "sha256": "57a4a864dbacf5a73c7b2d92b948f0ce000ae4cb18ebd11e9e8622454c859ec5",
+        "text": "#![forbid(unsafe_code)]\nuse grove_format::pack::{Limits, Next, Stream};\nuse std::io::Read;\nuse std::time::Instant;\n\nconst CAP: usize = 128 << 20;\nconst STEP: usize = 8 << 20;\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n    let mut pack = Vec::new();\n    pack.try_reserve_exact(CAP)?;\n    let mut input = std::fs::File::open(\"workerd.pack\")?;\n    let size = usize::try_from(input.metadata()?.len())?;\n    if size > CAP {\n        return Err(\"pack too large\".into());\n    }\n    pack.resize(size, 0);\n    input.read_exact(&mut pack)?;\n    let start = Instant::now();\n    let mut stream = Stream::new(Limits {\n        max_pack_bytes: CAP,\n        max_object_bytes: 64 << 20,\n        max_objects: 250_000,\n        max_total_bytes: 8 << 30,\n        max_base_bytes: 16 << 20,\n    });\n    let mut pieces = pack.chunks(64 << 10);\n    let mut piece = pieces.next();\n    loop {\n        let batch = match piece {\n            Some(bytes) => {\n                let b = stream.feed(bytes, STEP)?;\n                let rest = bytes.get(b.used..).ok_or(\"bad count\")?;\n                piece = if rest.is_empty() && !matches!(b.next, Next::Read { .. }) {\n                    pieces.next()\n                } else {\n                    Some(rest)\n                };\n                b\n            }\n            None => stream.finish(STEP)?,\n        };\n        std::hint::black_box(&batch.objects);\n        match batch.next {\n            Next::More => {}\n            Next::Read { at, len } => {\n                let bytes = pack\n                    .get(at..)\n                    .and_then(|b| b.get(..len))\n                    .ok_or(\"bad read\")?;\n                stream.read(bytes)?;\n            }\n            Next::NeedBase(_) => return Err(\"thin pack\".into()),\n            Next::Done(n) => {\n                let ms = start.elapsed().as_millis();\n                let c = stream.counts();\n                println!(\n                    \"{{\\\"wall\\\":{ms},\\\"objects\\\":{n},\\\"peakBaseBytes\\\":{},\\\"rereads\\\":{},\\\"rereadBytes\\\":{}}}\",\n                    c.peak_base_bytes, c.rereads, c.reread_bytes\n                );\n                return Ok(());\n            }\n        }\n    }\n}\n"
+      },
+      "direct.mjs": {
+        "sha256": "a3d7f8502b66ff2f66f6854539112a57dd2fa15565abd273c82cfa4653b5a483",
+        "text": "import {readFileSync} from \"node:fs\";\nconst mode = process.argv[2];\nconst {PackStream} = await import(\"./\"+mode+\"/index.js\");\nconst pack = readFileSync(new URL(\"./workerd.pack\", import.meta.url));\nconst max=Number.MAX_SAFE_INTEGER;\nconst reader = new PackStream({maxPackBytes:max,maxObjectBytes:max,maxObjects:2**32-1,maxTotalBytes:max,maxBaseBytes:16<<20});\nconst reply = next => {\n  if (\"need\" in next) throw new Error(\"external base\");\n  if (\"read\" in next) reader.read(pack.subarray(next.read,next.read+next.len));\n  return \"read\" in next;\n};\nconst start=performance.now(), cpu=process.cpuUsage();\nfor(let from=0;from<pack.length;from+=65536){\n let rest=pack.subarray(from,from+65536);\n for(let again=true;rest.length||again;){\n  const batch=reader.feed(rest,8<<20);\n  rest=rest.subarray(batch.used);\n  again=reply(batch.next);\n }\n}\nfor (;;) {\n const {next}=reader.finish(8<<20);\n if (\"done\" in next){\n  const used=process.cpuUsage(cpu);\n  console.log(JSON.stringify({mode,wall:Math.round(performance.now()-start),cpu:Math.round((used.user+used.system)/1000),objects:next.done,...reader.counts()}));break;\n }\n reply(next);\n}\nreader.close();\n"
+      }
+    },
+    "order": [
+      "stock",
+      "skip",
+      "fresh",
+      "skip",
+      "fresh",
+      "stock",
+      "fresh",
+      "stock",
+      "skip",
+      "fresh",
+      "skip",
+      "stock",
+      "stock",
+      "fresh",
+      "skip",
+      "skip",
+      "stock",
+      "fresh"
+    ],
+    "rowsSha256": "b108d001ef2a6769f766682cd26344c6a7f0aebf1670dd532d711ab7d8b375de",
+    "rows": [
+      {"mode":"stock","wall":4038,"cpu":4083,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"skip","wall":3924,"cpu":3972,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"fresh","wall":4019,"cpu":4063,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"skip","wall":3936,"cpu":3977,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"fresh","wall":4007,"cpu":4048,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"stock","wall":4042,"cpu":4084,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"fresh","wall":4000,"cpu":4047,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"stock","wall":4035,"cpu":4082,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"skip","wall":3963,"cpu":4010,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"fresh","wall":4007,"cpu":4055,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"skip","wall":3966,"cpu":4009,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"stock","wall":4053,"cpu":4096,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"stock","wall":4058,"cpu":4101,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"fresh","wall":4075,"cpu":4122,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"skip","wall":3955,"cpu":4002,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"skip","wall":3971,"cpu":4015,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"stock","wall":4132,"cpu":4176,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"mode":"fresh","wall":4077,"cpu":4116,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3617,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3528,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3528,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3513,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3506,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3587,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3551,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3632,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3568,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3528,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3531,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3602,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3621,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3510,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3506,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3539,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3575,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452},
+      {"wall":3497,"objects":132563,"peakBaseBytes":16777216,"rereads":6718,"rereadBytes":7558452}
+    ]
+  },
+  "scratchOnly": {
+    "description": "Earlier experiments, before the incremental hashing change. The call counts are from a separate instrumented baseline core replay.",
+    "diff": "--- a/crates/format/src/pack/inflate.rs\n+++ b/crates/format/src/pack/inflate.rs\n@@ -43,7 +43,10 @@\n \n     pub(super) fn take(&mut self, z: &mut Decompress, input: &[u8]) -> Result<Taken, ZlibError> {\n         let mut used = 0usize;\n-        let mut scratch = [0u8; SCRATCH];\n+        let scratch: &mut [u8] = match self.sink {\n+            Sink::Keep(_) => &mut [],\n+            Sink::Hash(_) => &mut [0; SCRATCH],\n+        };\n \n         loop {\n             let rest = input.get(used..).ok_or(ZlibError::Invariant)?;\n",
+    "candidateAddonSha256": "bd6144409223034eef1fb09cf5c13b840020d218feea41d883adee4bf05584fd",
+    "candidateInflaterSha256": "922b89c5d1bf4f1772792e80422b30dc48bdc279dc4959882b708d2d15d40576",
+    "order": [
+      "src",
+      "candidate",
+      "candidate",
+      "src",
+      "src",
+      "candidate",
+      "candidate",
+      "src",
+      "src",
+      "candidate"
+    ],
+    "rowsSha256": "4b19b42ac0736b9a49bab61236a2dd26d1e6993f977a6f15f09d80c398c9fd63",
+    "isolated": {
+      "description": "Six pairs per experiment. One process per sample. Wall and process CPU in ms. CPU is only recorded by Node. stock and original are before, skip and skip/direct after. In the runtime comparison the core rows have no mode. All read the same Git-generated pack from memory, answering rereads from that pack. The take counts come from a separate instrumented core replay.",
+      "calls": {
+        "kept_calls": 141454,
+        "hash_calls": 0,
+        "charged": 2835879200,
+        "peak_base_bytes": 16777216,
+        "rereads": 6718,
+        "reread_bytes": 7558452
+      },
+      "nodeAddon": {
+        "rowsSha256": "09fe4ad845e6376458c2eadbebebaf665da7f8f631051a267504df2bcb657ba5",
+        "rows": [
+          {
+            "mode": "stock",
+            "wall": 4069,
+            "cpu": 4113,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 4037,
+            "cpu": 4083,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3969,
+            "cpu": 4016,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "stock",
+            "wall": 4044,
+            "cpu": 4098,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "stock",
+            "wall": 4054,
+            "cpu": 4097,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3962,
+            "cpu": 4010,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3947,
+            "cpu": 3987,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "stock",
+            "wall": 4036,
+            "cpu": 4077,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "stock",
+            "wall": 4029,
+            "cpu": 4076,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3928,
+            "cpu": 3970,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3998,
+            "cpu": 4042,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "stock",
+            "wall": 4082,
+            "cpu": 4128,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          }
+        ]
+      },
+      "optimizedCoreVsNode": {
+        "rowsSha256": "d912b72e3465af6480d3e16fce0fdb295d0b9fd71610f6fb6359c319f23e2b23",
+        "rows": [
+          {
+            "wall": 3500,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3983,
+            "cpu": 4032,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3993,
+            "cpu": 4038,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3519,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3484,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3926,
+            "cpu": 3969,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 3917,
+            "cpu": 3962,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3484,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3484,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 4046,
+            "cpu": 4100,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "mode": "skip",
+            "wall": 4026,
+            "cpu": 4071,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3520,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          }
+        ]
+      },
+      "rustCore": {
+        "rowsSha256": "2f64f9c0ba6455c5fcd3fe3546b7282c3e7d4428348a26ccbac5caf6d2abd469",
+        "rows": [
+          {
+            "wall": 3580,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3509,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3474,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3592,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3598,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3548,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3540,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3601,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3580,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3510,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3523,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          },
+          {
+            "wall": 3566,
+            "objects": 132563,
+            "peakBaseBytes": 16777216,
+            "rereads": 6718,
+            "rereadBytes": 7558452
+          }
+        ],
+        "order": [
+          "original",
+          "skip/direct",
+          "skip/direct",
+          "original",
+          "original",
+          "skip/direct",
+          "skip/direct",
+          "original",
+          "original",
+          "skip/direct",
+          "skip/direct",
+          "original"
+        ]
+      }
+    },
+    "rows": [
+      {"test": "workerd", "mode": "direct", "idle": 113.77, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12000, 16787, 119.09, 444.96], "stored": 10155, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 780, "warm": [6667, 2639, 398.22, 411.23]},
+      {"test": "workerd", "mode": "direct", "idle": 110.74, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11531, 16582, 115.1, 428.65], "stored": 9763, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 765, "warm": [6606, 2577, 407.16, 413.86]},
+      {"test": "workerd", "mode": "direct", "idle": 106.71, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11882, 17181, 112.04, 447.55], "stored": 10020, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 796, "warm": [6607, 2572, 410.99, 418.53]},
+      {"test": "workerd", "mode": "direct", "idle": 109.14, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12094, 17373, 113.53, 431.86], "stored": 10204, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 779, "warm": [6705, 2464, 411.47, 412.49]},
+      {"test": "workerd", "mode": "direct", "idle": 105.43, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11951, 16860, 110.83, 441.11], "stored": 10086, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 754, "warm": [6638, 2607, 411.25, 414.05]},
+      {"test": "workerd", "mode": "direct", "idle": 109.16, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11827, 17643, 113.54, 432.17], "stored": 9957, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 792, "warm": [6586, 2329, 389.85, 398.84]},
+      {"test": "workerd", "mode": "direct", "idle": 108.04, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11568, 16597, 113.54, 431.82], "stored": 9679, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 782, "warm": [6557, 2582, 403.95, 410.87]},
+      {"test": "workerd", "mode": "direct", "idle": 111.57, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11962, 17281, 116.98, 434.37], "stored": 10065, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 777, "warm": [6547, 2512, 409.8, 427.49]},
+      {"test": "workerd", "mode": "direct", "idle": 106.99, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12035, 17034, 91.38, 432.45], "stored": 10131, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 767, "warm": [6673, 2570, 396.54, 412.27]},
+      {"test": "workerd", "mode": "direct", "idle": 106.62, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11801, 16942, 111.96, 439.17], "stored": 9912, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 792, "warm": [6597, 2471, 394.71, 406.59]}
+    ]
+  },
+  "order": [
+    "src",
+    "fresh",
+    "fresh",
+    "src",
+    "src",
+    "fresh",
+    "fresh",
+    "src",
+    "src",
+    "fresh"
+  ],
+  "rowsSha256": "e88a69cb9e2b0a4a0a89a293cfe604607dab2129c22d0938d6876d84bdf61883",
+  "rows": [
+    {"test": "workerd", "mode": "direct", "idle": 105.82, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12089, 17422, 110.62, 428.74], "stored": 10169, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 784, "warm": [6568, 2577, 409.9, 411.0]},
+    {"test": "workerd", "mode": "direct", "idle": 111.33, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [11972, 17410, 115.75, 431.85], "stored": 10070, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 800, "warm": [6608, 2618, 407.87, 409.84]},
+    {"test": "workerd", "mode": "direct", "idle": 111.54, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12350, 18066, 115.95, 440.51], "stored": 10436, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 817, "warm": [6653, 2303, 370.8, 385.84]},
+    {"test": "workerd", "mode": "direct", "idle": 113.39, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12047, 17510, 118.49, 437.28], "stored": 10063, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 869, "warm": [6659, 2425, 362.14, 384.46]},
+    {"test": "workerd", "mode": "direct", "idle": 108.1, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12391, 17513, 113.38, 430.93], "stored": 10452, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 792, "warm": [6686, 2627, 402.45, 409.9]},
+    {"test": "workerd", "mode": "direct", "idle": 105.86, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12104, 16999, 110.73, 452.36], "stored": 10207, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 785, "warm": [6871, 2620, 413.96, 420.67]},
+    {"test": "workerd", "mode": "direct", "idle": 110.93, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12288, 17651, 115.96, 434.4], "stored": 10401, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 816, "warm": [6777, 2544, 413.12, 417.04]},
+    {"test": "workerd", "mode": "direct", "idle": 107.91, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12864, 18720, 113.99, 440.3], "stored": 10900, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 827, "warm": [6730, 2486, 407.34, 409.64]},
+    {"test": "workerd", "mode": "direct", "idle": 110.57, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12055, 17384, 114.41, 429.39], "stored": 10150, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 776, "warm": [6666, 2698, 414.0, 416.7]},
+    {"test": "workerd", "mode": "direct", "idle": 108.48, "tip": "ca34b08b7bb2187266fc5b7e93b46a11f7f0480c", "runner": "aef63499e614bcb203e4864b62d3361cb397d21391bf66487ee79b8f5dc12896", "image": "bea9efe10c6f25fd07a8e0f4adc508702a3873e731bd2a7582d78050fe32d575", "client": "git version 2.53.0", "server": "v22.23.5", "push": [12226, 17677, 113.97, 425.27], "stored": 10314, "ingest": {"objects": 132563, "transactions": 15, "rereads": 6718, "bases": 16777216}, "checked": 780, "warm": [6579, 2642, 400.94, 414.7]}
+  ]
+}

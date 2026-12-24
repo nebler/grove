@@ -15,7 +15,7 @@ import { exportPlan, held, readManyPlan, readPlan } from "../src/workspace-reque
 const BIN = "b769bc26c4bf7ffbb8b5e1ae9f752c6946331ac4";
 const UPPER_A = "f70f10e4db19068f79bc43844b49f3eece45c4e8";
 
-async function workspace(admission = new Admission(2 ** 30)) {
+async function workspace(admission = new Admission(2 ** 30), saveState: () => Promise<void> = async () => undefined) {
   const { actions, onRequest } = workspaceActor(admission, defaultLimits).config;
   const db = memorySql();
   const moved: BranchMoved[] = [];
@@ -31,7 +31,7 @@ async function workspace(admission = new Admission(2 ** 30)) {
   };
 
   // SAFETY: the fake supplies every context field the workspace's actions read.
-  const ctx = { ...context, db, key: ["ws"], vars: { repo: null }, saveState: async () => undefined } as UpkeepCtx & Parameters<typeof actions.commit>[0] & Parameters<typeof onRequest>[0];
+  const ctx = { ...context, db, key: ["ws"], vars: { repo: null }, saveState } as UpkeepCtx & Parameters<typeof actions.commit>[0] & Parameters<typeof onRequest>[0];
 
   const requests = {
     fetch: async (input: string, init?: RequestInit) => {
@@ -285,6 +285,16 @@ it("a body sent to /read-many that is not UTF-8 paths each ended by NUL is refus
     empty: [],
     read: ["a", null],
   });
+});
+
+it("a path that starts with U+FEFF names its own file in readMany, as it does in read, and not the file named without it", async () => {
+  const { client } = await workspace();
+  const paths = ["\ufeffnote", "note"];
+  const { commit } = await client.commit({ expect: null, message: "both", changes: { "\ufeffnote": "marked", note: "plain" }, bytes: {} });
+  const one = await Promise.all(paths.map((path) => client.read(commit, path)));
+  const many = await client.readMany(commit, paths);
+
+  assert.deepEqual([one, many].map((files) => files.map((b) => b && Buffer.from(b).toString())), [["marked", "plain"], ["marked", "plain"]]);
 });
 
 it("the paths of /read-many are read under the workspace's admission, 496 MiB held while they arrive, and within its fetch body deadline: busy with no room, a limit when the body stalls, and the room given back", async () => {
@@ -553,6 +563,24 @@ it("a workspace forks by Rivet's actor fork of its own actor, retried while Rive
     deep: "LimitError: workspace a is 16 forks deep, Rivet's fork depth: it can't be forked",
     taken: "ConflictError: workspace b moved: expected none, is id-b",
   });
+});
+
+it("concurrent workspace readers wait for one durable save and a failed save is retried", async () => {
+  let saves = 0;
+  const pending = Promise.withResolvers<void>();
+
+  const { actions, ctx } = await workspace(undefined, async () => {
+    if (++saves === 1) await pending.promise;
+  });
+
+  const first = codeOf(actions.readToken(ctx));
+  const second = codeOf(actions.readToken(ctx));
+
+  pending.reject(new Error("save failed"));
+  assert.deepEqual(await Promise.all([first, second]), ["Error: save failed", "Error: save failed"]);
+  const saved = await actions.readToken(ctx);
+
+  assert.deepEqual([saves, await actions.readToken(ctx) === saved], [2, true]);
 });
 
 const V2_ADVERTISEMENT = "001e# service=git-upload-pack\n0000000eversion 2\n0014agent=grove/0.1\n0013ls-refs=unborn\n000afetch\n0017object-format=sha1\n0000";

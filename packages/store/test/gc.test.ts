@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { gateOf } from "../src/sql.js";
+import { randomBytes } from "node:crypto";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock } from "../src/lock.js";
@@ -11,8 +12,100 @@ import { collectGarbage } from "../src/gc.js";
 import { GC_PAGE_ROWS } from "../src/limits.js";
 import { silent } from "../src/seams.js";
 import { gated, memorySql, spied } from "./sqlite.js";
+import v8 from "node:v8";
+import vm from "node:vm";
+
+v8.setFlagsFromString("--expose_gc");
+
+// SAFETY: --expose_gc exposes V8's global gc() function inside a new VM context.
+const collect = vm.runInNewContext("gc") as () => void;
+
+async function heldBuffers(): Promise<number> {
+  for (let i = 0; i < 3; i++) {
+    collect();
+    await nextTurn();
+  }
+
+  return process.memoryUsage().arrayBuffers;
+}
 
 describe("Repository: crashes and gc", () => {
+  it("gc deletes the verdicts of special files a refused push left, with the files, and keeps those of files still stored", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const verdicts = async () => (await sql.execute<{ oid: string }>("SELECT oid FROM special ORDER BY oid")).map((r) => r.oid);
+
+    try {
+      git.write(".gitattributes", "* text\n");
+      await push(git, repo, [git.commit("good")]);
+
+      const kept = git.run("rev-parse", "HEAD:.gitattributes");
+
+      git.write(".gitattributes", `${"x".repeat(2049)}\n`);
+
+      const bad = git.commit("bad");
+      const refused = git.run("rev-parse", "HEAD:.gitattributes");
+
+      assert.deepEqual((await repo.receive(git.pack([bad], "--delta-base-offset"), [{ name: "refs/heads/bad", expect: null, to: bad }])).results.map((r) => r.ok), [false]);
+      await sql.execute("INSERT INTO special (oid, kind, problem) VALUES (?, 'gitattributes', NULL)", "1".repeat(40));
+      assert.deepEqual(await verdicts(), ["1".repeat(40), kept, refused].sort());
+      await repo.gc();
+      assert.deepEqual(await verdicts(), [kept]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("gc, a seal and a clear leave none of the bytes the repository's reads had cached", async () => {
+    const cached = async (deleting: (repo: Repository) => Promise<object | void>) => {
+      const git = new Git();
+      const repo = await newRepo();
+
+      try {
+        git.write("f", randomBytes(12 << 20));
+        await push(git, repo, [`main=${git.commit("c")}`]);
+        await fetchInto(repo, [git.run("rev-parse", "HEAD")]);
+
+        const before = await heldBuffers();
+
+        await deleting(repo);
+
+        const freed = before - (await heldBuffers());
+
+        await repo.needsGc();
+
+        return freed >= 11 << 20;
+      } finally {
+        git.remove();
+      }
+    };
+
+    const freed = [];
+
+    for (const deleting of [(repo: Repository) => repo.gc(), (repo: Repository) => repo.seal({ readOnly: true, defaultBranchOnly: false }), (repo: Repository) => repo.clear()]) freed.push(await cached(deleting));
+
+    assert.deepEqual(freed, [true, true, true]);
+  });
+
+  it("gc reserves the repack scan before deleting even one loose object", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    await repo.commit({ expect: "any", changes: { f: "live" }, message: "one" });
+    await stored(sql, "blob", Buffer.from("dead"));
+
+    const writes: string[] = [];
+
+    const observed = spied(sql, (q) => {
+      if (/^\s*(DELETE|INSERT|UPDATE|REPLACE)/i.test(q)) writes.push(q);
+    });
+
+    await assert.rejects(collectGarbage(gateOf(observed), silent, undefined, 64 << 10), /pending changes/);
+    assert.deepEqual(writes, []);
+    assert.deepEqual((await sql.execute("SELECT count(*) AS n FROM objects")).map((r) => r.n), [4]);
+  });
+
   it("a push killed between its objects and its refs: its objects wait in quarantine; a restart sees them and its gc clears them", async () => {
     const git = source();
     const sql = memorySql();
@@ -106,6 +199,7 @@ describe("Repository: crashes and gc", () => {
 
       await sql.execute("DELETE FROM quarantine");
       await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", commit);
+      await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
       const read = () => Promise.all(modes.map(async (_, i) => text(await repo.read("main", `sub${i}`))));
 
@@ -121,7 +215,7 @@ describe("Repository: crashes and gc", () => {
     }
   });
 
-  it("gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed", async () => {
+  it("gc waits for a fetch under way, and a request that comes after it waits for its first turn only", async () => {
     const repo = await newRepo();
     const { commit: a } = await repo.commit({ expect: "any", changes: { a: "1" }, message: "1" });
     const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" });
@@ -147,7 +241,7 @@ describe("Repository: crashes and gc", () => {
 
     assert.ok("deleted" in done && done.deleted > 0, JSON.stringify(done));
     assert.equal(text(await read), "1");
-    assert.deepEqual(order, ["gc", "read"]);
+    assert.deepEqual(order, ["read", "gc"]);
   });
 
   it("a gc that waits longer than its limit for the requests under way gives up and holds nothing", async () => {
@@ -285,7 +379,8 @@ describe("Repository: gc lock wait", () => {
     t.mock.timers.tick(500);
     await chunks.return(undefined);
     assertCollected(await gc, { reachable: 3, deleted: 3, repacked: 0 });
-    assert.equal(await read, null);
+    assert.equal(await read, "commit");
+    assert.equal(await repo.typeOf(gone), null);
   });
 });
 
@@ -364,7 +459,7 @@ describe("Repository: gc excludes other requests", () => {
     }
   });
 
-  it("a ref deletion queued while gc waits leaves gcNeeded set for the next collection", async (t) => {
+  it("a ref deletion queued while gc waits lands before gc walks, which collects what it left", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const { repo, main, chunks } = await busyRepo();
     const gc = repo.gc();
@@ -373,12 +468,10 @@ describe("Repository: gc excludes other requests", () => {
     const change = { name, from: main, to: null };
 
     await chunks.return(undefined);
-    assertCollected(await gc, { reachable: 3, deleted: 3, repacked: 0 });
+    assertCollected(await gc, { reachable: 0, deleted: 6, repacked: 0 });
     assert.deepEqual(await dropping, { results: [{ name, ok: true, change }], moved: [change] });
     assert.deepEqual(await repo.refs(), new Map());
-    assert.equal(await repo.typeOf(main), "commit");
-    assert.equal(await repo.needsGc(), true);
-    assertCollected(await repo.gc(), { reachable: 0, deleted: 3, repacked: 0 });
+    assert.equal(await repo.typeOf(main), null);
     assert.equal(await repo.needsGc(), false);
   });
 });

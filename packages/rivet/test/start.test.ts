@@ -35,13 +35,36 @@ it("a start with no engine to use rejects with a ConfigError before it starts an
   assert.deepEqual({ code, out: out.trim() }, { code: 0, out: "ConfigError" });
 });
 
-it("startGrove caps the engine it starts at a block cache of 32 MiB, unless the cap is set already or GROVE_ENGINE_DEFAULTS=1 asks for RivetKit's default", () => {
+it("the embedded engine gets two arenas on small Linux hosts and honors independent cache and allocator overrides", () => {
+  const block = { RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" };
+  const allocator = { _RJEM_MALLOC_CONF: "dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2" };
+
   assert.deepEqual([
-    engineCaps({}),
-    engineCaps({ RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "1048576" }),
-    engineCaps({ GROVE_ENGINE_DEFAULTS: "1" }),
-    engineCaps({ GROVE_ENGINE_DEFAULTS: "0" }),
-  ], [{ RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" }, {}, {}, { RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" }]);
+    engineCaps({}, "linux", 4),
+    engineCaps({ GROVE_ENGINE_DEFAULTS: "0" }, "linux", 1),
+    engineCaps({ _RJEM_MALLOC_CONF: "narenas:8" }, "linux", 2),
+    engineCaps({ RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "1048576" }, "linux", 4),
+    engineCaps({ GROVE_ENGINE_DEFAULTS: "1" }, "linux", 4),
+    engineCaps({}, "linux", 8),
+    engineCaps({}, "darwin", 4),
+  ], [{ ...block, ...allocator }, { ...block, ...allocator }, block, allocator, {}, block, block]);
+});
+
+it("large Linux hosts can opt into two engine arenas without overriding the operator's allocator settings", () => {
+  const block = { RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES: "33554432" };
+  const small = { ...block, _RJEM_MALLOC_CONF: "dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2" };
+  const engine = { GROVE_LOW_MEMORY: "engine" };
+
+  assert.deepEqual([
+    engineCaps(engine, "linux", 8),
+    engineCaps(engine, "linux", 12),
+    engineCaps({ ...engine, _RJEM_MALLOC_CONF: "" }, "linux", 12),
+    engineCaps({ ...engine, _RJEM_MALLOC_CONF: "narenas:4" }, "linux", 8),
+    engineCaps({ ...engine, GROVE_ENGINE_DEFAULTS: "1" }, "linux", 12),
+    engineCaps({ GROVE_LOW_MEMORY: "pager" }, "linux", 8),
+    engineCaps({ GROVE_LOW_MEMORY: "1" }, "linux", 8),
+    engineCaps(engine, "darwin", 12),
+  ], [small, small, block, block, {}, block, block, block]);
 });
 
 it("the demo's registry runs only the workspace actor", () => {

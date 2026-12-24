@@ -139,13 +139,23 @@ describe("CPU bounds", () => {
   });
 
   it("a ref name over 4,096 bytes is refused before its place (20,000 directories) is looked up", async () => {
-    let lookups = 0;
-    const repo = await newRepo(spied(memorySql(), (q) => void (lookups += q.includes("FROM refs WHERE name IN") ? 1 : 0)));
-    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
-    const { results } = await repo.updateRefs([{ name: `refs/tags/${"a/".repeat(20_000)}z`, expect: null, to: commit }]);
+    const lookups: string[] = [];
 
-    assert.deepEqual(results.map((r) => r.ok || r.reason), ["invalid ref name"]);
-    assert.equal(lookups, 1, "only the first commit's branch was looked up");
+    const repo = await newRepo(spied(memorySql(), (q) => {
+      if (q.includes("FROM refs WHERE name")) lookups.push(q);
+    }));
+
+    const { commit } = await repo.commit({ expect: "any", changes: { a: "a" }, message: "a" });
+
+    lookups.length = 0;
+    const names = [`refs/tags/${"a/".repeat(20_000)}z`, `refs/tags/${"é".repeat(2044)}`];
+    const moves = names.map((name, i) => ({ name, expect: null, to: i === 0 ? commit : null }));
+
+    assert.deepEqual(await repo.updateRefs(moves), {
+      results: names.map((name) => ({ name, ok: false, reason: "invalid ref name" })),
+      moved: [],
+    });
+    assert.deepEqual(lookups, []);
   });
 
   it("a ref name that is not well-formed, a lone surrogate in it, is refused in every mode, for a move and a commit's branch, and no ref is stored", async () => {

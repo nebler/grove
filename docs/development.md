@@ -9,14 +9,16 @@ Needs Node 22, 23 or 24 (`node:sqlite` backs the tests; the store's queries use 
 ```sh
 pnpm install
 scripts/build-addon.sh
-cd packages/rivet && npx tsx src/server.ts            # git on http://localhost:8787/<namespace>/<repo>.git
+cd packages/rivet && node --require tsx/preflight --import tsx src/server.ts  # git on http://localhost:8787/<namespace>/<repo>.git
 ```
 
 The workspace demo uses `startWorkspaces(endpoint, port, host)` from `grove-rivet/start`. It registers only the workspace actor and opens its read-only git route. Use `createClient<WorkspaceRegistry>(grove.engine)` with its result. Both startup functions return the same `Grove` handle.
 
 `src/server.ts` runs `startGrove(endpoint, port, host)` from `grove-rivet/start`. It starts grove's registry on the engine `endpoint` names (with none, outside production, on the local engine RivetKit spawns), waits until the registry has registered, listens for git on `host:port`, and gives the registry, its client and the git front door that one engine; if the registry does not become ready or the port is taken, it shuts down what it started and rejects, and `close()` frees the port and shuts the registry down, stopping a local engine. RivetKit also acts on its own in three ways `startGrove` cannot prevent: when its serve fails (an engine that answers `/health` but refuses the node pool, say) it calls `process.exit(1)`, sometimes before `startGrove` settles; on SIGINT and SIGTERM it drains and ends the process; and after its registry shuts down, the process can stay alive, for seconds or until killed ([notes](rivet-notes.md#a-failed-serve-ends-the-process)).
 
-`GROVE_REQUEST_MEMORY_MIB` sets the process-wide request admission budget (`packages/store/src/admission.ts`, `packages/rivet/src/admission.ts`); it defaults to `3072` (3 GiB) on an 8 GB host.
+`GROVE_REQUEST_MEMORY_MIB` sets the process-wide request admission budget (`packages/store/src/admission.ts`, `packages/rivet/src/admission.ts`); it defaults to `3072` (3 GiB) for direct Node starts. With the standard limits the minimum is 884 MiB.
+
+`scripts/dev.sh` sets `GROVE_REQUEST_MEMORY_MIB=1152` by default for both `start` and `restart`. This leaves 896 MiB of the default 2 GiB container for Node, the engine and caches. The benchmark limits need at least 1,098 MiB of request budget. If you change `GROVE_MEMORY`, set `GROVE_REQUEST_MEMORY_MIB` separately in whole MiB to leave room for that overhead.
 
 In a second terminal, from `packages/rivet`:
 
@@ -29,6 +31,37 @@ npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list
 npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's reads, in its shapes
 ```
 
+## Memory settings
+
+`GROVE_LOW_MEMORY` takes one value. The modes are mutually exclusive.
+In particular, `1` changes SQLite settings only. On Linux the embedded
+engine automatically uses two allocator arenas when Node sees at most
+four CPUs. On larger Linux hosts, choose `engine` to try the same policy.
+[Check clone latency on your workload](clone-memory.md) before keeping it.
+
+| `GROVE_LOW_MEMORY` | Embedded engine on Linux above four CPUs | SQLite overrides added by `scripts/dev.sh` |
+| --- | --- | --- |
+| Unset or `0` | Keep allocator defaults | None beyond the usual 1,024 VFS pages |
+| `engine` | Two arenas, 500 ms dirty decay, zero muzzy decay | Same as unset |
+| `pager` | Same as unset | 48 MiB process pager budget |
+| `1` | Same as unset | 32 MiB process pager budget, 1 MiB per database, 1 s staging lifetime |
+
+A direct Node start reads `engine`. The two SQLite modes require
+`scripts/dev.sh`, which also handles `engine`. `scripts/bench-server.sh`
+forwards the choice. To combine the 48 MiB pager with two arenas on a
+larger host, set `GROVE_LOW_MEMORY=pager` and pass
+`GROVE_ENV='-e _RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2'`
+to `scripts/dev.sh`.
+
+An existing `_RJEM_MALLOC_CONF` in the server environment wins, even
+when empty. `GROVE_ENGINE_DEFAULTS=1` skips Grove's allocator and block
+cache settings. It leaves operator settings intact. A server connecting
+to an external engine cannot tune it. `GROVE_SQLITE_DEFAULTS=1` removes
+the SQLite overrides from `scripts/dev.sh`, including the VFS setting.
+
+The [seven startup checks](clone-memory.md#verify-the-startup-option)
+record what the engine inherited after a push.
+
 ## Browser demo
 
 The [fork replay](https://nebler.github.io/grove/) is a static copy of one run of the
@@ -38,6 +71,9 @@ there and compare `git log --oneline` with the three fork commits and the shared
 
 GitHub Pages serves the root of `gh-pages`. To publish a reviewed revision from the repository root,
 use `git subtree push --prefix=demo/replay origin gh-pages`. Only the replay directory goes on that branch.
+
+`demo/replay/fix-everywhere/index.html` is a recording of the [fix-everywhere demo](../demo/fix-everywhere/README.md#a-recording). Record it again when that
+demo's `page.html` changes.
 
 ## The Rust format layer in the store
 
@@ -124,10 +160,18 @@ can run manually, including the fuzz job in the Rust workflow.
 
 - **`pnpm verify:workspace`** runs four tests from [workspace-engine.test.ts](../packages/rivet/test/workspace-engine.test.ts) with a temporary local engine. The rewind test checks both branches before and after a rejected move. The fork test edits the same file independently on each side. The restart test checks branches, bytes and tokens on disk after the process exits. The clone test compares both histories to commits made by git and runs `git fsck --full --strict` on both clones. Warnings about a stale tip, a taken branch or a duplicate actor key come from deliberate conflict cases.
 
+- **`pnpm test`** runs all TypeScript tests in the root suite. Node runs separate files in parallel.
+  - `pnpm test:fast` runs everything except the workspace engine and benchmark script tests. `pnpm check:fast` runs typechecking and lint first.
+  - The workspace engine tests keep the engine's storage in a temporary directory named after their process. A run killed before it cleans up leaves that directory behind, up to a few hundred MB; the next run removes every one whose process has exited.
+  - `pnpm test:slow` runs the other files, named `workspace-engine*.test.ts` and `bench-scripts*.test.ts`. Each file uses its own temporary directory and ports. A crash test reopens the same storage after restarting its engine.
+
+  Rivet also listens one and ten ports above its configured port. [The test helper](../packages/rivet/test/engine-port.ts) checks all three ports and holds a fourth in the same block for the life of the worker, so another test cannot claim the block during a restart.
+
 - **`pnpm check`:** strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests. Requires the addon (`scripts/build-addon.sh`).
   - `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions.
+  - `pnpm lint` runs Oxlint on two threads: on a 12-core machine that is faster than its default of one thread per core and leaves the other cores to tests that agents run at the same time.
   - Real git is the oracle for hostile objects, names and trees. The `git` on the path must be recent: the suite passes with git 2.47.3 (Debian trixie) and 2.50.1 (macOS), and fails with 2.39 (Debian bookworm), whose fsck lacks rules the checks follow and which cannot keep refs in a table.
-  - Two real-engine tests send `SIGKILL` inside a commit and a rewind, then reopen the same storage and check the branches and file contents. A third interrupts a streamed push, checks the quarantined chunks before and after scheduled gc, and retries with Git. Run all three with `pnpm exec tsx --test --test-name-pattern=SIGKILL packages/rivet/test/workspace-engine.test.ts`.
+  - Two real-engine tests send `SIGKILL` inside a commit and a rewind, then reopen the same storage and check the branches and file contents. A third interrupts a streamed push, checks the quarantined chunks before and after scheduled gc, and retries with Git. Three others interrupt publication of a push, deletion of dead pack entries and the swap of packs during a repack. They verify the recovered state and clone with Git. Run all six with `pnpm exec tsx --test --test-name-pattern=SIGKILL 'packages/rivet/test/workspace-engine-crash-*.test.ts'`.
   - The unit tests include the addon interface suite (`test/bindings`) and `crates/format-napi/test`. The allocation count test (`crates/format-napi/test/allocations.test.ts`) skips until `scripts/build-addon.sh --counting` has built its addon.
   - `pnpm --filter grove-format-napi test` runs `test/bindings` and `crates/format-napi/test` alone.
 - **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests. The 74 cases in `select-vectors.bin` have two kinds of expectations. A byte of 0 after the input identifies the 42 unchanged TypeScript recordings with exact order, plan, counts and lookups. A 1 identifies 32 cases with two sorted sets of ids from git, the pack from `git pack-objects --revs --sparse` (with `--include-tag` when requested) and `git rev-list --objects` of the haves. `walk_select_git.rs` checks both sets against git on every native run. `select_vectors.rs` checks the selection and planned ids against the pack plus three explicit ids from the old recordings that grove also sends in seeded 34 and 49.
@@ -147,6 +191,9 @@ can run manually, including the fuzz job in the Rust workflow.
 - **`scripts/e2e.sh`:** real git and curl against a running instance, including a push stopped at a hook and a server killed during it. The [archived run](../e2e-result.txt) covers `a9f8032` on Linux arm64 on 2026-11-18. Rerun the script to check another revision.
 - **On a server, with Podman:** set `GROVE_HOST` for SSH and run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh` (which builds the release addon in a Rust container before starting grove). Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server (`BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once).
 - **`scripts/perf.sh`:** compares an isolated instance with plain git. See [the method and rerun instructions](perf.md). Its `profile` mode stops `perf record` with an interrupt, which perf re-raises as it exits: exit 130 is a recording that finished (perf 6.1, measured), and any other failure is a failed step though the data file has bytes in it.
+- [Paired pushes and clones](perf.md#paired-git-runs-and-memory-after-a-push-2026-12-12) use `scripts/perf/push-clone.py` to alternate between Grove and plain Git on one machine. Use `--profile` to sample memory for twelve seconds before the first clone.
+- To compare [engine memory](perf.md#embedded-engine-memory-after-a-push-2026-12-12), alternate `sql` and `engine`. Both use the current store. Only `engine` also mounts the current Rivet startup code. On Linux with at most four available CPUs, set `_RJEM_MALLOC_CONF` to an empty string in the server environment to keep jemalloc defaults while retaining the 32 MiB block cache.
+- See [memory settings](#memory-settings) for the embedded engine and SQLite choices and [clone measurements](clone-memory.md) for their limits.
 - **`scripts/bench.sh`:** runs perf.sh, `scripts/sessions.sh` and the workerd-sized run against a quickstart or dev.sh grove, with one summary. See [the benchmarks](benchmarks.md).
 - **`scripts/bench-page.sh <results directory>`:** writes the figures of [the benchmarks](benchmarks.md) and the README's measurements from a whole run's `summary.md`, so no figure on the page is copied by hand.
   The benchmark scripts share `scripts/bench-lib.sh` and are clean under `shellcheck`; `scripts/.shellcheckrc` turns off SC2016 and SC2029, because their helpers pass shell text that is meant to expand inside grove's container or here before ssh sends it, and SC2329, because `bench-lib.sh`'s `finish` calls a script's `on_finish` by name.
@@ -229,7 +276,7 @@ Every core error carries `blame` (`CodedError`):
 
 ### gc's marking (`format/marked.ts`)
 
-`mark` drives `ReachWalk` (`Scope::Everything`) unmetered while gc holds the repository lock alone:
+`mark` drives `ReachWalk` (`Scope::Everything`) unmetered while other requests run (design.md, gc), and walks on from the refs of the moment (`more`) once gc holds the repository lock:
 
 1. Hands refs in pages of 2,000, steps 400 ids at a time (`lookUp`), answers blobs without reading them (`b`), inflates commits/trees/tags into `Answers` (up to `RUN_BYTES`), and marks absent ids missing.
 2. Pages stored objects, loose and each live pack's index rows (with `type`, asked via `walk.mark`), the outside bases packed deltas name, and quarantine (asked via `walk.reached`).

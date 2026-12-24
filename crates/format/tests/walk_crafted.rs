@@ -1141,3 +1141,30 @@ fn a_walk_over_history_unfinished_or_broken_gives_no_verdict() {
     assert_eq!(broken.mark(&T, ObjectType::Tree), Err(WalkError::Broken));
     assert_eq!(broken.check_marking(), Err(WalkError::Broken));
 }
+
+#[test]
+fn over_everything_a_finished_walk_goes_on_from_new_tips_and_asks_for_nothing_twice() {
+    let mut reach = walk(Scope::Everything, &[], A);
+
+    assert_eq!(look(&mut reach, 400), [A]);
+    reach
+        .answer(A, Found::Body(Read::Commit, &commit(T, &[])))
+        .unwrap();
+    assert_eq!(look(&mut reach, 400), [T]);
+    finish(&mut reach, &[T]);
+    assert_eq!(reached(&reach, &[A, T, B, C]), [true, true, false, false]);
+
+    assert_eq!(reach.tips(&[A, B]), Ok(false));
+    assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
+    assert_eq!(look(&mut reach, 400), [B]);
+    reach
+        .answer(B, Found::Body(Read::Commit, &commit(C, &[A])))
+        .unwrap();
+    assert_eq!(look(&mut reach, 400), [C]);
+    finish(&mut reach, &[C]);
+    assert_eq!(reached(&reach, &[A, T, B, C]), [true; 4]);
+
+    assert_eq!(reach.tips(&[A]), Ok(false));
+    assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reached(&reach, &[A, T, B, C]), [true; 4]);
+}

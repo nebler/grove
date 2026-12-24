@@ -1,12 +1,12 @@
-import { MAX_REF_NAME_BYTES } from "./limits.js";
-import { type PushedObjects, publish, publishPacks, storeOf } from "./connected.js";
+import { MAX_REF_NAME_BYTES, READ_BATCH_IDS } from "./limits.js";
+import { type PushedObjects, dropCopies, publish, publishPacks, storeOf } from "./connected.js";
 import type { Tx } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { OID_HEX_BYTES, ZERO, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
-import { HEADS, markGcNeeded, settleClean } from "./storage.js";
+import { HEADS, forgetClean, markGcNeeded } from "./storage.js";
 
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
@@ -39,8 +39,6 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
 }
 
 async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks, unpublished: Map<string, number>): Promise<Checked> {
-  if (!validRefName(m.name, m.to === null)) return { ok: false, reason: "invalid ref name" };
-
   if (current !== m.expect) return { ok: false, reason: "stale info (ref moved)" };
 
   if (m.to === null) return { ok: true, checked: [], parents: [], oldReached: false };
@@ -81,42 +79,63 @@ export async function moveRefs(tx: Tx, moves: RefMove[], options: MoveOptions = 
 }
 
 export async function observedMoves(tx: Tx, moves: RefMove[], { pushed, check = { make: checks }, readInThisTransaction }: MoveOptions = {}): Promise<Observed[]> {
-  const results = new Map<RefMove, Observed>();
-  const checked: string[] = [];
+  const results: Observed[] = [];
+  const checked = new Set<string>();
   const unpublished = new Map<string, number>();
-  let orphans = false;
+  const left = new Set<string>();
 
   await withCheck(check, async (graph) => {
-    for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
+    const indexed = Array.from(moves.entries());
+
+    for (const [index, m] of [...indexed.filter(([, x]) => x.to === null), ...indexed.filter(([, x]) => x.to !== null)]) {
+      if (!validRefName(m.name, m.to === null)) {
+        results[index] = { result: { name: m.name, ok: false, reason: "invalid ref name" }, current: null };
+        continue;
+      }
+
       const known = readInThisTransaction?.get(m.name);
       const current = known === undefined ? await tx.ref(m.name) : known;
       const r = await checkMove(tx, m, current, pushed, graph, unpublished);
 
       if (!r.ok) {
-        results.set(m, { result: { name: m.name, ok: false, reason: r.reason }, current });
+        results[index] = { result: { name: m.name, ok: false, reason: r.reason }, current };
         continue;
       }
 
       await publish(tx, r.checked, r.parents);
 
-      for (const oid of r.checked) checked.push(oid);
+      for (const oid of r.checked) checked.add(oid);
 
       if (m.to === null) await tx.sql.write("deleteRef", m.name);
       else await tx.sql.write("setRef", m.name, m.to);
 
-      if (current !== null && current !== m.to && !r.oldReached) orphans = true;
+      if (current !== null && current !== m.to && !r.oldReached) left.add(current);
 
-      results.set(m, { result: { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } }, current });
+      results[index] = { result: { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } }, current };
     }
   });
 
   const livened = await publishPacks(tx, checked, pushed, unpublished);
 
-  if (orphans) await markGcNeeded(tx);
+  await dropCopies(tx, livened);
 
-  await settleClean(tx, orphans, livened);
+  if (await leftBehind(tx, [...left], results)) {
+    await markGcNeeded(tx);
+    await forgetClean(tx);
+  }
 
-  return moves.map((m) => results.get(m) ?? { result: { name: m.name, ok: false, reason: "not applied" }, current: null });
+  return results;
+}
+
+async function leftBehind(tx: Tx, tips: string[], results: Observed[]): Promise<boolean> {
+  if (tips.length === 0) return false;
+
+  if (tips.length > READ_BATCH_IDS) return true;
+
+  const movedTo = results.flatMap(({ result }) => (result.ok && result.change.to !== null ? [result.change.name] : []));
+  const reached = await tx.sql.fixed("tipsStillReached", tips, movedTo.slice(0, READ_BATCH_IDS));
+
+  return reached.length < tips.length;
 }
 
 export const changesOf = (results: RefResult[]): RefChange[] =>

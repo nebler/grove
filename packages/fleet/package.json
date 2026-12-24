@@ -1,0 +1,21 @@
+{
+  "name": "grove-fleet",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Many grove-store repositories in one SQLite database, each object stored once",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "tsx --test 'test/**/*.test.ts'"
+  },
+  "peerDependencies": {
+    "grove-store": "*"
+  },
+  "devDependencies": {
+    "grove-git": "workspace:*",
+    "grove-store": "workspace:*"
+  }
+}

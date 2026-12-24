@@ -8,7 +8,7 @@ const FIRST_ROOM: usize = 1 << 20;
 
 pub(super) enum Sink {
     Keep(Vec<u8>),
-    Hash(Sha1),
+    Whole(Sha1, Option<Vec<u8>>),
 }
 
 pub(super) struct Inflating {
@@ -36,27 +36,30 @@ impl Inflating {
 
     pub(super) fn bytes(&self) -> usize {
         match &self.sink {
-            Sink::Keep(data) => data.capacity(),
-            Sink::Hash(_) => 0,
+            Sink::Keep(data) | Sink::Whole(_, Some(data)) => data.capacity(),
+            Sink::Whole(_, None) => 0,
         }
     }
 
     pub(super) fn take(&mut self, z: &mut Decompress, input: &[u8]) -> Result<Taken, ZlibError> {
         let mut used = 0usize;
-        let mut scratch = [0u8; SCRATCH];
+        let scratch: &mut [u8] = match self.sink {
+            Sink::Keep(_) | Sink::Whole(_, Some(_)) => &mut [],
+            Sink::Whole(_, None) => &mut [0; SCRATCH],
+        };
 
         loop {
             let rest = input.get(used..).ok_or(ZlibError::Invariant)?;
             let before = (z.total_in(), z.total_out());
             let status = match &mut self.sink {
-                Sink::Keep(out) if out.len() >= self.size => {
+                Sink::Keep(out) | Sink::Whole(_, Some(out)) if out.len() >= self.size => {
                     z.decompress(rest, &mut [0], FlushDecompress::None)
                 }
-                Sink::Keep(out) => {
+                Sink::Keep(out) | Sink::Whole(_, Some(out)) => {
                     room_in(out, self.size)?;
                     z.decompress_vec(rest, out, FlushDecompress::None)
                 }
-                Sink::Hash(_) => {
+                Sink::Whole(_, None) => {
                     let left = self
                         .size
                         .checked_sub(self.made)
@@ -72,15 +75,19 @@ impl Inflating {
             let read = since(z.total_in(), before.0)?;
             let wrote = since(z.total_out(), before.1)?;
 
-            self.made = self
-                .made
+            let start = self.made;
+            self.made = start
                 .checked_add(wrote)
                 .filter(|&made| made <= self.size)
                 .ok_or(ZlibError::TooLarge { size: self.size })?;
             used = used.checked_add(read).ok_or(ZlibError::Invariant)?;
 
-            if let Sink::Hash(sha) = &mut self.sink {
-                sha.update(scratch.get(..wrote).ok_or(ZlibError::Invariant)?);
+            if let Sink::Whole(sha, data) = &mut self.sink {
+                let piece = match data {
+                    Some(out) => out.get(start..self.made),
+                    None => scratch.get(..wrote),
+                };
+                sha.update(piece.ok_or(ZlibError::Invariant)?);
             }
 
             let status = status.map_err(|_| self.broken())?;
@@ -154,8 +161,8 @@ mod tests {
 
     fn kept(sink: Sink) -> Vec<u8> {
         match sink {
-            Sink::Keep(data) => data,
-            Sink::Hash(_) => Vec::new(),
+            Sink::Keep(data) | Sink::Whole(_, Some(data)) => data,
+            Sink::Whole(_, None) => Vec::new(),
         }
     }
 
@@ -181,7 +188,11 @@ mod tests {
     #[test]
     fn refuses_a_stream_that_makes_more_or_less_than_its_size() {
         let four = deflate(b"four").unwrap();
-        let sinks: [fn() -> Sink; 2] = [|| Sink::Keep(Vec::new()), || Sink::Hash(Sha1::new())];
+        let sinks: [fn() -> Sink; 3] = [
+            || Sink::Keep(Vec::new()),
+            || Sink::Whole(Sha1::new(), None),
+            || Sink::Whole(Sha1::new(), Some(Vec::new())),
+        ];
 
         for sink in sinks {
             let mut z = Decompress::new(true);

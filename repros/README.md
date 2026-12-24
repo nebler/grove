@@ -152,7 +152,7 @@ The line the notes cite, `const requestBody = await request.arrayBuffer()` in
 ("serverless is disabled in this version", `index.ts:47-49`), so it does not run in 3.1.1. The client's
 `handle.fetch` does read a `ReadableStream` body whole before sending (`prepareRetryableInit`,
 `src/client/raw-utils.ts:17-28`). A handler that calls `req.arrayBuffer()` reads it whole by its own
-choice, as grove's `git-http.ts` does.
+choice. Grove's [git-http.ts](../packages/git/src/git-http.ts) streams the pack from a bounded `PushBody`.
 
 `node 03b-request-timeout.mjs`: an actor with `actionTimeout: 3000` whose `onRequest` and whose action
 each take 6 s.

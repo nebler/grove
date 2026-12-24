@@ -1,4 +1,5 @@
 import type { AddressInfo } from "node:net";
+import { availableParallelism } from "node:os";
 import { createClient } from "rivetkit/client";
 import { listenFrontDoor } from "./front-door.js";
 import { KEPT_LINKS, LINK_ANSWER_MS, LINK_IDLE_MS, type NamespaceLink, keptRoutes, linkState } from "./kept-routes.js";
@@ -10,10 +11,20 @@ export { ConfigError, testLimitsLine };
 const ENGINE_BLOCK_CACHE_KEY = "RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES";
 const ENGINE_BLOCK_CACHE_BYTES = 32 << 20;
 
-export function engineCaps(env: NodeJS.ProcessEnv): Partial<Record<typeof ENGINE_BLOCK_CACHE_KEY, string>> {
-  if (env.GROVE_ENGINE_DEFAULTS === "1" || env[ENGINE_BLOCK_CACHE_KEY] !== undefined) return {};
+export function engineCaps(env: NodeJS.ProcessEnv, platform = process.platform, cpus = availableParallelism()) {
+  const caps: Partial<Record<typeof ENGINE_BLOCK_CACHE_KEY | "_RJEM_MALLOC_CONF", string>> = {};
 
-  return { [ENGINE_BLOCK_CACHE_KEY]: String(ENGINE_BLOCK_CACHE_BYTES) };
+  if (env.GROVE_ENGINE_DEFAULTS === "1") return caps;
+
+  if (env[ENGINE_BLOCK_CACHE_KEY] === undefined) caps[ENGINE_BLOCK_CACHE_KEY] = String(ENGINE_BLOCK_CACHE_BYTES);
+
+  const twoArenas = cpus <= 4 || env.GROVE_LOW_MEMORY === "engine";
+
+  if (platform === "linux" && twoArenas && env._RJEM_MALLOC_CONF === undefined) {
+    caps._RJEM_MALLOC_CONF = "dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2";
+  }
+
+  return caps;
 }
 
 export interface Engine {
@@ -37,7 +48,7 @@ export function startWorkspaces(endpoint: string | undefined, port: number, host
 }
 
 async function start(endpoint: string | undefined, port: number, host: string, mode: "full" | "workspaces"): Promise<Grove> {
-  Object.assign(process.env, engineCaps(process.env));
+  if (!endpoint && !process.env.RIVET_ENDPOINT) Object.assign(process.env, engineCaps(process.env));
 
   const registry = mode === "full" ? createRegistry(process.env.GROVE_REQUEST_MEMORY_MIB, endpoint) : createWorkspaceRegistry(endpoint);
   const config = registry.parseConfig();

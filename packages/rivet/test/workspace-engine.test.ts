@@ -1,151 +1,22 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
-import { type AddressInfo, createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { after, before, it } from "node:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { before, it } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import type { ExportedFile } from "grove-store";
-import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
 import type { Registry } from "../src/registry.js";
-import type { Engine } from "../src/start.js";
 import { forkWorkspace, workspaceRemote } from "../src/workspace.js";
 import { type WorkspaceClient, workspaceClient } from "../src/workspace-client.js";
+import { BIG_BYTES, type Client, WHEN, WHO, clientOf, dir, engineRunning, git, gitCommit, gitLine, gitRepo, grove, outcome, restart, twoCommits, workspace } from "./workspace-engine.js";
 
-const START = fileURLToPath(new URL("../src/start.ts", import.meta.url));
-const BIG_BYTES = 20 << 20;
 const RACERS = 8;
 const FORKS_UNDER_WRITES = 4;
-const WHEN = { seconds: 1_700_000_000, offset: 0 };
-const WHO = { name: "t", email: "t@t" };
-const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_AUTHOR_DATE: "1700000000 +0000", GIT_COMMITTER_DATE: "1700000000 +0000" };
-
-const run = promisify(execFile);
-const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, env: { ...process.env, ...GIT_ENV }, encoding: "buffer", maxBuffer: 4 * BIG_BYTES })).stdout;
-const gitLine = async (cwd: string, ...args: string[]) => (await git(cwd, ...args)).toString().trim();
-
-type Client = ReturnType<typeof createClient<Registry>>;
-
-interface Running {
-  blockCache: string;
-  port: number;
-  engine: Engine;
-  client: Client;
-  recovery: Promise<unknown[]>;
-  stopped: Promise<unknown[]>;
-  stop(): Promise<void>;
-}
-
-const GROVE = `
-  const { startGrove } = await import(${JSON.stringify(START)});
-  const grove = await startGrove(undefined, 0, "127.0.0.1");
-  console.log("block cache " + process.env.RIVET__STORAGE__COLD_STORE__BLOCK_CACHE_BYTES);
-  console.log("started " + grove.port + " " + JSON.stringify(grove.engine));
-  process.stdin.resume();
-  process.stdin.on("end", async () => { await grove.close(); process.exit(0); });
-`;
-
-let dir = "";
-let enginePort = 0;
-let running: Running | null = null;
-
-async function freePort(): Promise<number> {
-  const server = createServer().listen(0, "127.0.0.1");
-
-  await once(server, "listening");
-
-  // SAFETY: a server listening on a TCP host and port has an AddressInfo address.
-  const { port } = server.address() as AddressInfo;
-
-  server.close();
-
-  return port;
-}
-
-const PROBE = `await import(${JSON.stringify(new URL("./engine-probe.ts", import.meta.url))});`;
-
-type Probe = `refs/heads/${string}` | "chunks" | "recovery";
-
-async function startGroveProcess(probe?: Probe): Promise<Running> {
-  const script = probe === undefined ? GROVE : PROBE + GROVE;
-
-  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
-    stdio: ["pipe", "pipe", "ignore", "ipc"],
-    env: { ...process.env, GROVE_TEST_PROBE: probe, RIVET_ENDPOINT: "", RIVETKIT_STORAGE_PATH: join(dir, "engine"), RIVET_RUN_ENGINE_PORT: String(enginePort), RIVET_RUN_SERVICES: "0" },
-  });
-
-  const { stdin, stdout } = child;
-
-  assert.ok(stdin && stdout);
-
-  const exited = once(child, "exit");
-  const snapshots: unknown[] = [];
-  const recovery = Promise.withResolvers<unknown[]>();
-
-  child.on("message", (snapshot) => {
-    if (snapshots.length === 2) return;
-
-    snapshots.push(snapshot);
-
-    if (snapshots.length === 2) recovery.resolve(snapshots);
-  });
-
-  const [blockCache = "", port = "", printed = ""] = await new Promise<string[]>((started, failed) => {
-    let out = "";
-
-    stdout.on("data", (d: Buffer) => {
-      out += d.toString();
-
-      const line = /^block cache (\S+)\nstarted (\d+) (\{.*\})$/m.exec(out);
-
-      if (line) started(line.slice(1));
-    });
-    void exited.then(() => failed(new Error(`grove exited before it started: ${out}`)));
-  });
-
-  // SAFETY: the child prints startGrove's Engine as JSON.
-  const engine = JSON.parse(printed) as Engine;
-  const client = createClient<Registry>(engine);
-
-  return {
-    blockCache,
-    port: Number(port),
-    engine,
-    client,
-    recovery: recovery.promise,
-    stopped: exited,
-    stop: async () => {
-      await client.dispose();
-      stdin.end();
-      await exited;
-    },
-  };
-}
-
-const engineRunning = (): Running => {
-  assert.ok(running);
-
-  return running;
-};
-
-const grove = (): Client => engineRunning().client;
 
 let named = 0;
-const clientOf = (name: string) => workspaceClient(grove().workspace.get([name]));
 
-function workspace(name = `ws-${++named}`) {
-  const handle = grove().workspace.getOrCreate([name]);
-
-  return { name, handle, client: workspaceClient(handle) };
-}
-
-const outcome = (p: Promise<unknown>) => p.then(() => "landed", (e: Error) => (RivetError.isRivetError(e) ? `${e.group}.${e.code}: ${e.message}` : `${e.constructor.name}: ${e.message}`));
+before(() => restart());
 
 async function exported(client: WorkspaceClient, ref: string) {
   const { commit, files } = await client.exportFiles(ref);
@@ -156,53 +27,12 @@ async function exported(client: WorkspaceClient, ref: string) {
   return { commit, files: all };
 }
 
-async function gitCommit(repo: string, files: Record<string, Buffer | string | null>, message: string, executable: string[] = []) {
-  for (const [path, bytes] of Object.entries(files)) {
-    if (bytes === null) await unlink(join(repo, path));
-    else {
-      await mkdir(dirname(join(repo, path)), { recursive: true });
-      await writeFile(join(repo, path), bytes, { mode: executable.includes(path) ? 0o755 : 0o644 });
-    }
-  }
-
-  await git(repo, "add", "-A");
-  await git(repo, "commit", "-qm", message);
-
-  return gitLine(repo, "rev-parse", "HEAD");
-}
-
 async function gitExport(repo: string, ref: string) {
   const entries = (await gitLine(repo, "-c", "core.quotePath=false", "ls-tree", "-r", ref)).split("\n").map((l) => /^(\d+) blob \S+\t(.*)$/.exec(l) ?? []);
   const files = await Promise.all(entries.map(async ([, mode = "", path = ""]) => ({ path, mode, bytes: await git(repo, "cat-file", "blob", `${ref}:${path}`) })));
 
   return { commit: await gitLine(repo, "rev-parse", ref), files };
 }
-
-async function gitRepo(name: string) {
-  const repo = join(dir, name);
-
-  await git(dir, "init", "-q", "-b", "main", repo);
-
-  return repo;
-}
-
-before(async () => {
-  dir = await mkdtemp(join(tmpdir(), "grove-workspace-engine-"));
-
-  for (let tries = 1; running === null; tries++) {
-    enginePort = await freePort();
-    running = await startGroveProcess().catch((e: Error) => {
-      if (tries === 3) throw e;
-
-      return null;
-    });
-  }
-});
-
-after(async () => {
-  await running?.stop();
-  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-});
 
 const BIG = randomBytes(BIG_BYTES);
 const ODD = "dir/ü ?&#%+.txt";
@@ -249,13 +79,6 @@ async function gitCommitInfo(repo: string, oid: string) {
   const field = (name: string) => head.split("\n").flatMap((l) => (l.startsWith(`${name} `) ? [l.slice(name.length + 1)] : []));
 
   return { oid, tree: field("tree")[0], parents: field("parent"), author: field("author")[0], committer: field("committer")[0], message };
-}
-
-async function twoCommits(client: WorkspaceClient) {
-  const first = await client.commit({ expect: null, message: "start", author: WHO, committer: WHO, time: WHEN, changes: { "a.txt": "a\n", "dir/b.txt": "b\n" }, bytes: {} });
-  const second = await client.commit({ expect: first.commit, message: "next", author: WHO, committer: WHO, time: WHEN, changes: { "a.txt": "A\n", "dir/b.txt": null }, bytes: { "c.bin": "AID/" } });
-
-  return [first.commit, second.commit];
 }
 
 async function gitTwoCommits(name: string) {
@@ -326,7 +149,6 @@ it("gc over a real engine after commits and a rewind deletes nothing a branch re
   await client.rewind("main", { expect: b, to: a, keepAs: "before" });
 
   const ran = await client.gc();
-  const { repo } = await gitTwoCommits("gc");
 
   assert.ok(!("deferred" in ran));
   assert.deepEqual({
@@ -334,7 +156,7 @@ it("gc over a real engine after commits and a rewind deletes nothing a branch re
     a: await client.readMany(a, ["a.txt", "dir/b.txt"]),
     b: await exported(client, b),
   }, {
-    gc: { reachable: (await gitLine(repo, "rev-list", "--objects", "--all")).split("\n").length, deleted: 0, repacked: 0, ms: 0 },
+    gc: { reachable: null, deleted: 0, repacked: 0, ms: 0 },
     a: [Buffer.from("a\n"), Buffer.from("b\n")],
     b: { commit: b, files: [{ path: "a.txt", mode: "100644", bytes: Buffer.from("A\n") }, { path: "c.bin", mode: "100644", bytes: Buffer.from([0x00, 0x80, 0xff]) }] },
   });
@@ -578,79 +400,6 @@ it("a workspace the engine puts to sleep with an export open finishes the export
   });
 });
 
-async function restart(probe?: Probe) {
-  await running?.stop();
-  running = null;
-  running = await startGroveProcess(probe);
-}
-
-async function interrupted(write: Promise<unknown>, onRestart?: Probe) {
-  const host = engineRunning();
-  const finished = outcome(write);
-
-  assert.deepEqual(await Promise.race([host.stopped, setTimeout(30_000, "no crash", { ref: false })]), [null, "SIGKILL"]);
-  await host.client.dispose();
-  running = null;
-  await restart(onRestart);
-  await finished;
-}
-
-it("a SIGKILL during a streamed push leaves a quarantined batch that wake-time gc collects before git retries", { timeout: 120_000 }, async () => {
-  const src = await gitRepo("interrupted-push");
-
-  await git(src, "config", "core.compression", "0");
-
-  const tip = await gitCommit(src, { "big.bin": BIG.subarray(0, 9 << 20) }, "push");
-
-  await restart("chunks");
-
-  const { token, id } = await grove().namespace.getOrCreate(["recovery"]).create("push");
-  const remote = () => `http://x:${token}@127.0.0.1:${engineRunning().port}/recovery/push.git`;
-
-  await interrupted(git(src, "push", "-q", remote(), "main"), "recovery");
-
-  const repo = grove().repo.get(["recovery", id]);
-  const { refs, objects } = await repo.info();
-  const recovery = await Promise.race([engineRunning().recovery, setTimeout(15_000, "no cleanup", { ref: false })]);
-
-  assert.deepEqual({ refs, objects, recovery }, { refs: {}, objects: 0, recovery: [
-    { gc: [{ due: 1 }], packs: ["quarantine"], chunks: 32 },
-    { gc: [{ due: 0 }], packs: [], chunks: 0 },
-  ] });
-  await git(src, "push", "-q", remote(), "main");
-  assert.equal(await gitLine(src, "ls-remote", remote(), "refs/heads/main"), tip + "\trefs/heads/main");
-});
-
-it("a SIGKILL after the first ref write of a rewind leaves only the original branch on disk", { timeout: 120_000 }, async () => {
-  await restart("refs/heads/saved");
-
-  const { name, client } = workspace();
-  const [a = "", b = ""] = await twoCommits(client);
-
-  await interrupted(client.rewind("main", { expect: b, to: a, keepAs: "saved" }));
-
-  const recovered = clientOf(name);
-
-  assert.deepEqual({ branches: await recovered.branches(), file: await recovered.read("main", "a.txt") }, {
-    branches: [{ name: "main", ref: "refs/heads/main", oid: b }], file: Buffer.from("A\n"),
-  });
-});
-
-it("a SIGKILL after writing a commit's ref rolls back the new branch and leaves main readable", { timeout: 120_000 }, async () => {
-  await restart("refs/heads/draft");
-
-  const { name, client } = workspace();
-  const [, b] = await twoCommits(client);
-
-  await interrupted(client.commit({ branch: "draft", expect: null, message: "draft", changes: { draft: "unfinished" }, bytes: {} }));
-
-  const recovered = clientOf(name);
-
-  assert.deepEqual({ branches: await recovered.branches(), file: await recovered.read("main", "a.txt") }, {
-    branches: [{ name: "main", ref: "refs/heads/main", oid: b }], file: Buffer.from("A\n"),
-  });
-});
-
 it("a workspace's branches, files, fork and read tokens outlive grove's process: restarted on the same storage, every actor wakes with what it had", { timeout: 120_000 }, async () => {
   const { name, client } = workspace();
   const [a = "", b = ""] = await twoCommits(client);
@@ -738,19 +487,4 @@ it("branches made, moved and deleted over a real engine are what the workspace's
     kept: { name: "refs/heads/before-rewind-1", from: b, to: null },
     branches: [{ name: "main", ref: "refs/heads/main", oid: a }, { name: "side", ref: "refs/heads/side", oid: b }],
   });
-});
-
-it("the engine rolls back 129 MiB in one transaction, accepts it split, and returns admission on unread, cancelled and idle streams", { timeout: 120_000 }, async () => {
-  const script = fileURLToPath(new URL("./engine-limits.ts", import.meta.url));
-  const port = await freePort();
-
-  const { stdout } = await run(process.execPath, ["--import", "tsx", script], {
-    timeout: 110_000,
-    env: { ...process.env, RIVET_ENDPOINT: "", RIVETKIT_STORAGE_PATH: join(dir, "limits"), RIVET_RUN_ENGINE_PORT: String(port), RIVET_RUN_SERVICES: "0" },
-  });
-
-  assert.deepEqual(stdout.split("\n").filter((line) => /^(boundary|readers) /.test(line)), [
-    'boundary {"rejected":true,"rolledBack":[{"n":0}],"split":[{"n":129}]}',
-    'readers {"returned":0,"streaming":201392128,"cancelled":0,"aborted":0,"held":21037056,"stillHeld":21037056,"idle":0}',
-  ]);
 });

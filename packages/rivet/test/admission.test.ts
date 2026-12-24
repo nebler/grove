@@ -173,7 +173,7 @@ describe("rivet process admission", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);
 
     assert.equal(DEFAULT_REQUEST_MEMORY_MIB, 3072);
-    assert.equal(minMiB, 824);
+    assert.equal(minMiB, 884);
     assert.equal(requestMemoryBytes(undefined), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes("   "), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes(String(minMiB)), minMiB * 2 ** 20);
@@ -187,18 +187,18 @@ describe("rivet process admission", () => {
     assert.ok(createRegistry("2048"));
   });
 
-  it("holds the app actor's limits too: with the repo actor's limits lowered until its minimum is 754 MiB, a budget under the app actor's 758 MiB is refused", () => {
-    const lowered = limitsFrom({ GROVE_TEST_MAX_PUSH_BYTES: "1", GROVE_TEST_MAX_OBJECTS: "1" });
+  it("holds the app actor's limits too: a budget below the app minimum is refused even when the repo needs less", () => {
+    const lowered = { ...limitsFrom({ GROVE_TEST_MAX_PUSH_BYTES: "1", GROVE_TEST_MAX_OBJECTS: "1" }), maxFileBytes: 10 << 20 };
 
-    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 754);
-    assert.throws(() => requestMemoryBytes("757", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 758 MiB (clone plus incoming bundle), got "757"'));
-    assert.equal(requestMemoryBytes("758", lowered), 758 * 2 ** 20);
+    assert.equal(Math.ceil(minBudget(lowered) / 2 ** 20), 704);
+    assert.throws(() => requestMemoryBytes("773", lowered), new ConfigError('GROVE_REQUEST_MEMORY_MIB must be at least 774 MiB (clone plus incoming bundle), got "773"'));
+    assert.equal(requestMemoryBytes("774", lowered), 774 * 2 ** 20);
   });
 
   it("does not fail on import with a bad setting, and fails server start with one clear line", () => {
     const imported = spawnSync(
-      "npx",
-      ["tsx", "-e", 'import("./packages/rivet/src/registry.ts").then(() => console.log("ok"))'],
+      process.execPath,
+      ["--import", "tsx", "-e", 'import("./packages/rivet/src/registry.ts").then(() => console.log("ok"))'],
       { cwd: ROOT, env: { ...process.env, GROVE_REQUEST_MEMORY_MIB: "bogus" }, encoding: "utf8" },
     );
 
@@ -207,8 +207,8 @@ describe("rivet process admission", () => {
 
     for (const bad of ["bogus", "500", "1e308"]) {
       const started = spawnSync(
-        "npx",
-        ["tsx", SERVER],
+        process.execPath,
+        ["--import", "tsx", SERVER],
         { cwd: ROOT, env: { ...process.env, GROVE_REQUEST_MEMORY_MIB: bad }, encoding: "utf8" },
       );
 
@@ -497,11 +497,11 @@ describe("test-only limits read at start", () => {
     }
   });
 
-  it("reserve what Cloudflare's limits reserve unless set, and more for workerd's: a push 225,952,384 bytes or 253,152,384", () => {
+  it("reserve more for workerd's larger push and object limits", () => {
     const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
 
-    assert.deepEqual(reserved({}), [225_952_384, 293_061_248, 578_273_920]);
-    assert.deepEqual(reserved(RAISED), [253_152_384, 521_587_840, 806_800_512]);
+    assert.deepEqual(reserved({}), [289_129_088, 356_237_952, 641_450_624]);
+    assert.deepEqual(reserved(RAISED), [316_329_088, 584_764_544, 869_977_216]);
   });
 
   it("reach the repository a request opens", async () => {
