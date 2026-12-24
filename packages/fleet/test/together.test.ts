@@ -8,7 +8,7 @@ import { withLiterals } from "../src/together.js";
 import { type Trips, runningSeveral } from "./several.js";
 
 const outcome = (p: Promise<string>) => p.then((v) => v, (e: Error) => `failed: ${e.message}`);
-const EVERY_KIND: SqlValue[] = ["", "it's; ?1 -- \"x\"", "x'00'", "$& $1 \\", "two\nlines", "żółć 🦀", 0, -1, 7, Number.MAX_SAFE_INTEGER, -5n, 999_999_999_999_999_999n, null, Buffer.alloc(0), Buffer.from([0, 39, 59, 63, 255]), new Uint8Array([1, 2, 3, 4]).subarray(1, 3)];
+const EVERY_KIND: SqlValue[] = ["", "it's; ?1 -- \"x\"", "x'00'", "$& $1 \\", "two\nlines", "żółć 🦀", 0, -1, 7, Number.MAX_SAFE_INTEGER, -5n, 999_999_999_999_999_999n, null, Buffer.from([0, 39, 59, 63, 255]), new Uint8Array([1, 2, 3, 4]).subarray(1, 3)];
 
 async function table() {
   const inner = memorySql();
@@ -157,7 +157,7 @@ it("a value written into a statement is the value a parameter would be", async (
 });
 
 it("a value that cannot be written into a statement, or is large, stays a parameter", () => {
-  for (const value of ["a\0b", 1.5, Number.NaN, 2 ** 60, 2n ** 62n, Buffer.alloc(33 << 10), "x".repeat(65 << 10)]) assert.equal(withLiterals({ text: "SELECT ?1", params: [value] }), undefined);
+  for (const value of [Buffer.alloc(0), "a\0b", 1.5, Number.NaN, 2 ** 60, 2n ** 62n, Buffer.alloc(33 << 10), "x".repeat(65 << 10)]) assert.equal(withLiterals({ text: "SELECT ?1", params: [value] }), undefined);
   assert.equal(withLiterals({ text: "SELECT ?1, ?2", params: ["only one"] }), undefined);
 });
 

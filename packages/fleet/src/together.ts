@@ -26,7 +26,8 @@ const bytesOf = (params: SqlValue[]) => params.reduce<number>((n, p) => n + (p i
 function literal(value: SqlValue): string | undefined {
   if (value === null) return "NULL";
 
-  if (value instanceof Uint8Array) return `x'${Buffer.from(value.buffer, value.byteOffset, value.length).toString("hex")}'`;
+  // An empty blob stays a parameter: some node:sqlite builds bind it as NULL, so x'' would not be the value a parameter is.
+  if (value instanceof Uint8Array) return value.length === 0 ? undefined : `x'${Buffer.from(value.buffer, value.byteOffset, value.length).toString("hex")}'`;
 
   const text = String(value);
 
